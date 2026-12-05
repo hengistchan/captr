@@ -26,8 +26,10 @@ pub use windows::MacWindowDetector;
 
 use std::cell::RefCell;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use captr_core::coords::PhysicalSize;
+use captr_core::settings::{CaptureHotkeyPreset, ResolvedLanguage};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager as NativeHotKeyManager, HotKeyState};
 use objc2::rc::Retained;
@@ -37,7 +39,7 @@ use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSImage, NSMenu, NSSquareStatusItemLength,
     NSStatusBar, NSStatusBarButton, NSStatusItem, NSView,
 };
-use objc2_foundation::{NSData, NSObject, NSPoint, NSSize, NSString};
+use objc2_foundation::{NSData, NSLocale, NSObject, NSPoint, NSSize, NSString};
 use tray_icon::menu::{ContextMenu, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 
 use crate::error::PlatformError;
@@ -51,9 +53,118 @@ pub struct MacShellGuard {
     _hotkeys: MacGlobalHotkeyManager,
 }
 
+static ACTIVE_CAPTURE_HOTKEY_ID: AtomicU32 = AtomicU32::new(0);
+
+struct LiveCaptureHotkey {
+    manager: NativeHotKeyManager,
+    current: HotKey,
+    current_preset: CaptureHotkeyPreset,
+    current_lang: ResolvedLanguage,
+    capture_menu_item: MenuItem,
+    unlock_pins_item: MenuItem,
+    preferences_item: MenuItem,
+    quit_item: MenuItem,
+}
+
+fn tray_labels(
+    lang: ResolvedLanguage,
+    preset: CaptureHotkeyPreset,
+) -> (String, &'static str, &'static str, &'static str) {
+    match lang {
+        ResolvedLanguage::En => (
+            format!("Capture Area ({})", preset.display_label()),
+            "Unlock Click-Through Pins",
+            "Preferences…",
+            "Quit Captr",
+        ),
+        ResolvedLanguage::ZhCn => (
+            format!("截取区域 ({})", preset.display_label()),
+            "解除贴图穿透",
+            "偏好设置…",
+            "退出 Captr",
+        ),
+    }
+}
+
 thread_local! {
     static ESCAPE_HOTKEY_MANAGER: RefCell<Option<(NativeHotKeyManager, bool)>> =
         const { RefCell::new(None) };
+    static LIVE_CAPTURE_HOTKEY: RefCell<Option<LiveCaptureHotkey>> =
+        const { RefCell::new(None) };
+}
+
+fn preset_to_hotkey(preset: CaptureHotkeyPreset) -> HotKey {
+    match preset {
+        CaptureHotkeyPreset::CmdShiftX => {
+            HotKey::new(Some(Modifiers::META | Modifiers::SHIFT), Code::KeyX)
+        }
+        CaptureHotkeyPreset::CmdShift4 => {
+            HotKey::new(Some(Modifiers::META | Modifiers::SHIFT), Code::Digit4)
+        }
+        CaptureHotkeyPreset::CmdShiftA => {
+            HotKey::new(Some(Modifiers::META | Modifiers::SHIFT), Code::KeyA)
+        }
+        CaptureHotkeyPreset::AltShiftX => {
+            HotKey::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyX)
+        }
+        CaptureHotkeyPreset::CtrlShiftX => {
+            HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyX)
+        }
+    }
+}
+
+/// Re-registers the global capture shortcut live on the macOS main thread and
+/// updates the menu-bar `"Capture Area (...)"` label.
+pub(crate) fn set_capture_hotkey(preset: CaptureHotkeyPreset) -> Result<(), PlatformError> {
+    let _mtm = MainThreadMarker::new().ok_or(PlatformError::NotMainThread)?;
+    let next = preset_to_hotkey(preset);
+
+    LIVE_CAPTURE_HOTKEY.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(live) = guard.as_mut() else {
+            return Ok(());
+        };
+        if live.current.id() == next.id() {
+            return Ok(());
+        }
+        let _ = live.manager.unregister(live.current);
+        if let Err(err) = live.manager.register(next) {
+            // Roll back to previous shortcut if macOS rejects the new combo.
+            let _ = live.manager.register(live.current);
+            return Err(PlatformError::Hotkey(err.to_string()));
+        }
+        live.current = next;
+        live.current_preset = preset;
+        ACTIVE_CAPTURE_HOTKEY_ID.store(next.id(), Ordering::Release);
+        let (capture_text, _, _, _) = tray_labels(live.current_lang, preset);
+        live.capture_menu_item.set_text(capture_text);
+        tracing::info!(
+            hotkey = preset.display_label(),
+            hotkey_id = next.id(),
+            "updated global capture hotkey live"
+        );
+        Ok(())
+    })
+}
+
+/// Updates the macOS menu-bar context menu labels live when display language changes.
+pub(crate) fn set_shell_language(lang: ResolvedLanguage) -> Result<(), PlatformError> {
+    let _mtm = MainThreadMarker::new().ok_or(PlatformError::NotMainThread)?;
+
+    LIVE_CAPTURE_HOTKEY.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(live) = guard.as_mut() else {
+            return Ok(());
+        };
+        live.current_lang = lang;
+        let (capture_text, unlock_text, prefs_text, quit_text) =
+            tray_labels(lang, live.current_preset);
+        live.capture_menu_item.set_text(capture_text);
+        live.unlock_pins_item.set_text(unlock_text);
+        live.preferences_item.set_text(prefs_text);
+        live.quit_item.set_text(quit_text);
+        Ok(())
+    })
 }
 
 fn capture_escape_hotkey() -> HotKey {
@@ -96,13 +207,50 @@ pub(crate) fn set_capture_escape_hotkey_enabled(enabled: bool) -> Result<(), Pla
 /// Initializes macOS menu-bar-only mode, tray icon, and event-driven hotkey +
 /// menu callbacks (0% idle CPU, sub-millisecond trigger latency).
 pub fn init_macos_shell(
+    initial_hotkey: CaptureHotkeyPreset,
+    initial_language: ResolvedLanguage,
     on_event: Arc<dyn Fn(ShellEvent) + Send + Sync>,
 ) -> Result<MacShellGuard, PlatformError> {
     configure_menu_bar_only_app()?;
 
-    let tray = MacTrayManager::new()?;
-    let mut hotkeys = MacGlobalHotkeyManager::new()?;
-    let capture_hotkey_id = hotkeys.register_capture_hotkey().ok();
+    let tray = MacTrayManager::new(initial_hotkey, initial_language)?;
+    let hotkeys = MacGlobalHotkeyManager::new()?;
+
+    let live_manager =
+        NativeHotKeyManager::new().map_err(|err| PlatformError::Hotkey(err.to_string()))?;
+    let initial = preset_to_hotkey(initial_hotkey);
+    if let Err(err) = live_manager.register(initial) {
+        tracing::warn!(
+            error = %err,
+            hotkey = initial_hotkey.display_label(),
+            "failed to register initial global capture hotkey"
+        );
+    } else {
+        ACTIVE_CAPTURE_HOTKEY_ID.store(initial.id(), Ordering::Release);
+        tracing::info!(
+            hotkey = initial_hotkey.display_label(),
+            hotkey_id = initial.id(),
+            "registered global capture hotkey"
+        );
+    }
+
+    let capture_menu_item = tray.capture_item.clone();
+    let unlock_pins_item = tray.unlock_pins_item.clone();
+    let preferences_item = tray.preferences_item.clone();
+    let quit_item = tray.quit_item.clone();
+    LIVE_CAPTURE_HOTKEY.with(|cell| {
+        *cell.borrow_mut() = Some(LiveCaptureHotkey {
+            manager: live_manager,
+            current: initial,
+            current_preset: initial_hotkey,
+            current_lang: initial_language,
+            capture_menu_item,
+            unlock_pins_item,
+            preferences_item,
+            quit_item,
+        });
+    });
+
     let escape_hotkey_id = capture_escape_hotkey().id();
 
     let hotkey_cb = Arc::clone(&on_event);
@@ -110,7 +258,8 @@ pub fn init_macos_shell(
         if event.state() != HotKeyState::Pressed {
             return;
         }
-        if capture_hotkey_id.is_some_and(|id| event.id() == id) {
+        let active_capture_id = ACTIVE_CAPTURE_HOTKEY_ID.load(Ordering::Acquire);
+        if active_capture_id != 0 && event.id() == active_capture_id {
             hotkey_cb(ShellEvent::Capture);
         } else if event.id() == escape_hotkey_id {
             hotkey_cb(ShellEvent::CancelCapture);
@@ -137,6 +286,14 @@ pub fn init_macos_shell(
         _tray: tray,
         _hotkeys: hotkeys,
     })
+}
+
+/// Queries macOS `NSLocale::preferredLanguages` for the user's primary OS
+/// display language (e.g. `"zh-Hans-CN"` or `"en-US"`).
+#[must_use]
+pub fn preferred_system_locale() -> Option<String> {
+    let langs = NSLocale::preferredLanguages();
+    langs.firstObject().map(|s| s.to_string())
 }
 
 /// Switches the current macOS process to menu-bar-only (`Accessory`) mode so
@@ -260,6 +417,10 @@ pub struct MacTrayManager {
     status_item: Retained<NSStatusItem>,
     _click_target: Option<Retained<StatusItemClickTarget>>,
     _menu: Menu,
+    capture_item: MenuItem,
+    unlock_pins_item: MenuItem,
+    preferences_item: MenuItem,
+    quit_item: MenuItem,
     capture_id: MenuId,
     unlock_pins_id: MenuId,
     preferences_id: MenuId,
@@ -276,15 +437,21 @@ impl MacTrayManager {
     /// Creates the Captr menu-bar status item and native `NSMenu` dropdown.
     ///
     /// Must be called on the macOS main thread after `NSApplication` is initialized.
-    pub fn new() -> Result<Self, PlatformError> {
+    pub fn new(
+        initial_hotkey: CaptureHotkeyPreset,
+        initial_language: ResolvedLanguage,
+    ) -> Result<Self, PlatformError> {
         let mtm = MainThreadMarker::new().ok_or(PlatformError::NotMainThread)?;
 
+        let (capture_text, unlock_text, prefs_text, quit_text) =
+            tray_labels(initial_language, initial_hotkey);
+
         let menu = Menu::new();
-        let capture_item = MenuItem::new("Capture Area (⌘⇧X)", true, None);
-        let unlock_pins_item = MenuItem::new("Unlock Click-Through Pins", true, None);
-        let preferences_item = MenuItem::new("Preferences…", true, None);
+        let capture_item = MenuItem::new(capture_text, true, None);
+        let unlock_pins_item = MenuItem::new(unlock_text, true, None);
+        let preferences_item = MenuItem::new(prefs_text, true, None);
         let separator = PredefinedMenuItem::separator();
-        let quit_item = MenuItem::new("Quit Captr", true, None);
+        let quit_item = MenuItem::new(quit_text, true, None);
 
         let capture_id = capture_item.id().clone();
         let unlock_pins_id = unlock_pins_item.id().clone();
@@ -334,6 +501,10 @@ impl MacTrayManager {
             status_item,
             _click_target: click_target,
             _menu: menu,
+            capture_item,
+            unlock_pins_item,
+            preferences_item,
+            quit_item,
             capture_id,
             unlock_pins_id,
             preferences_id,

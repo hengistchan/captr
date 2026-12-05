@@ -1,6 +1,7 @@
 //! Native `NSWindow` overlay and Smart Pin configuration via `raw-window-handle`.
 
 use captr_core::coords::{LogicalRect, appkit_rect_to_top_left, top_left_rect_to_appkit};
+use captr_core::settings::{CaptureHotkeyPreset, ResolvedLanguage};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
     NSColor, NSFloatingWindowLevel, NSPanel, NSScreen, NSScreenSaverWindowLevel, NSView,
@@ -203,5 +204,13 @@ impl WindowOverlayExt for MacWindowOverlayExt {
 
     fn set_capture_escape_enabled(&self, enabled: bool) -> Result<(), PlatformError> {
         crate::macos::set_capture_escape_hotkey_enabled(enabled)
+    }
+
+    fn set_capture_hotkey(&self, preset: CaptureHotkeyPreset) -> Result<(), PlatformError> {
+        crate::macos::set_capture_hotkey(preset)
+    }
+
+    fn set_shell_language(&self, lang: ResolvedLanguage) -> Result<(), PlatformError> {
+        crate::macos::set_shell_language(lang)
     }
 }

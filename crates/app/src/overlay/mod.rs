@@ -32,10 +32,13 @@ use self::canvas::{
 };
 use self::registry::OverlayWindowRegistry;
 use self::toolbar::render_inline_toolbar;
+use crate::i18n::{fmt_copied_hex, fmt_copied_text, fmt_ocr_ready, resolve_language, strings};
 use crate::pin::registry::PinWindowRegistry;
 use crate::pin::spawn_smart_pin;
+use crate::settings::SharedSettings;
 
 const TOAST_AUTO_DISMISS_MS: u64 = 1_800;
+const UI_ELEMENT_PROBE_INTERVAL: Duration = Duration::from_millis(32);
 
 /// Interactive capture overlay view mounted inside a single display's borderless window.
 pub struct CaptureOverlayView {
@@ -56,6 +59,9 @@ pub struct CaptureOverlayView {
     focus_handle: FocusHandle,
     registry: OverlayWindowRegistry,
     pin_registry: PinWindowRegistry,
+    settings: SharedSettings,
+    last_ui_probe: Option<Instant>,
+    cached_ui_rect: Option<LogicalRect>,
     pointer_seen: bool,
     status_toast: Option<String>,
     toast_seq: u64,
@@ -72,6 +78,7 @@ impl CaptureOverlayView {
         services: PlatformServices,
         registry: OverlayWindowRegistry,
         pin_registry: PinWindowRegistry,
+        settings: SharedSettings,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -98,6 +105,9 @@ impl CaptureOverlayView {
             focus_handle,
             registry,
             pin_registry,
+            settings,
+            last_ui_probe: None,
+            cached_ui_rect: None,
             pointer_seen: false,
             status_toast: None,
             toast_seq: 0,
@@ -173,11 +183,9 @@ impl CaptureOverlayView {
         if let Some(layer) = &mut self.ocr_layer {
             layer.reproject(sel.rect());
             let count = layer.len();
+            let lang = resolve_language(self.settings.get().language);
             self.ocr_active = true;
-            self.show_toast(
-                format!("{count} text blocks — drag to select, ⌘C to copy"),
-                cx,
-            );
+            self.show_toast(fmt_ocr_ready(lang, count), cx);
             return;
         }
 
@@ -185,9 +193,10 @@ impl CaptureOverlayView {
             return;
         }
 
+        let lang = resolve_language(self.settings.get().language);
         self.ocr_active = true;
         self.ocr_loading = true;
-        self.show_persistent_toast("Recognizing text…", cx);
+        self.show_persistent_toast(strings(lang).toast_recognizing, cx);
 
         let frame = Arc::clone(&self.frame);
         let annotations = self.annotations.items().to_vec();
@@ -216,10 +225,12 @@ impl CaptureOverlayView {
 
             let _ = this.update(cx, |overlay, cx| {
                 overlay.ocr_loading = false;
+                let lang = resolve_language(overlay.settings.get().language);
+                let t = strings(lang);
                 match result {
                     Ok(blocks) if blocks.is_empty() => {
                         overlay.ocr_active = false;
-                        overlay.show_toast("No text detected in selection", cx);
+                        overlay.show_toast(t.toast_no_text, cx);
                     }
                     Ok(blocks) => {
                         let normalized: Vec<NormalizedTextBlock> = blocks
@@ -242,15 +253,12 @@ impl CaptureOverlayView {
                             elapsed_ms = started.elapsed().as_millis(),
                             "in-selection Vision OCR complete"
                         );
-                        overlay.show_toast(
-                            format!("{count} text blocks — drag to select, ⌘C to copy"),
-                            cx,
-                        );
+                        overlay.show_toast(fmt_ocr_ready(lang, count), cx);
                     }
                     Err(err) => {
                         tracing::error!(error = %err, "in-selection Vision OCR failed");
                         overlay.ocr_active = false;
-                        overlay.show_toast("OCR failed", cx);
+                        overlay.show_toast(t.toast_ocr_failed, cx);
                     }
                 }
             });
@@ -283,7 +291,8 @@ impl CaptureOverlayView {
         if close_after {
             self.close_session(cx);
         } else {
-            self.show_toast(format!("Copied text ({count} blocks)"), cx);
+            let lang = resolve_language(self.settings.get().language);
+            self.show_toast(fmt_copied_text(lang, count), cx);
         }
     }
 
@@ -311,6 +320,7 @@ impl CaptureOverlayView {
         );
         let services = self.services.clone();
         let pin_registry = self.pin_registry.clone();
+        let lang = resolve_language(self.settings.get().language);
 
         self.close_session(cx);
 
@@ -339,6 +349,7 @@ impl CaptureOverlayView {
                     global_bounds,
                     services,
                     pin_registry,
+                    lang,
                     cx,
                 );
             }
@@ -459,8 +470,45 @@ impl CaptureOverlayView {
         let prev_snap = self.session.hovered_snap();
         let prev_sel = self.session.selection();
 
-        self.session
-            .on_pointer_move(pos, &self.window_snapshot, Some(self.own_pid), None);
+        let ui_element_rect = if self.session.phase() == CapturePhase::HoverSnap
+            && self.settings.get().ui_element_snap
+        {
+            let now = Instant::now();
+            let should_probe = self
+                .last_ui_probe
+                .is_none_or(|prev| now.duration_since(prev) >= UI_ELEMENT_PROBE_INTERVAL);
+            if should_probe {
+                self.last_ui_probe = Some(now);
+                let global_pt = LogicalPoint::new(
+                    self.frame.display.bounds.x + pos.x,
+                    self.frame.display.bounds.y + pos.y,
+                );
+                self.cached_ui_rect = self
+                    .services
+                    .ui_elements
+                    .hit_test_element(global_pt)
+                    .ok()
+                    .flatten()
+                    .map(|rect| {
+                        LogicalRect::new(
+                            rect.x - self.frame.display.bounds.x,
+                            rect.y - self.frame.display.bounds.y,
+                            rect.width,
+                            rect.height,
+                        )
+                    });
+            }
+            self.cached_ui_rect
+        } else {
+            None
+        };
+
+        self.session.on_pointer_move(
+            pos,
+            &self.window_snapshot,
+            Some(self.own_pid),
+            ui_element_rect,
+        );
 
         if newly_active
             || self.session.cursor_physical() != prev_phys
@@ -626,7 +674,8 @@ impl CaptureOverlayView {
             return;
         }
         tracing::info!(hex = %hex, "copied pixel hex color to clipboard");
-        self.show_toast(format!("Copied {hex}"), cx);
+        let lang = resolve_language(self.settings.get().language);
+        self.show_toast(fmt_copied_hex(lang, &hex), cx);
     }
 
     pub(super) fn copy_selection_and_close(&mut self, cx: &mut Context<Self>) {
@@ -685,7 +734,7 @@ impl CaptureOverlayView {
         let annotations = self.annotations.items().to_vec();
         let selection_origin = LogicalPoint::new(sel.rect().x, sel.rect().y);
         let scale_factor = self.frame.display.scale_factor;
-        let path = default_save_path();
+        let path = default_save_path(&self.settings);
 
         // Dismiss all overlay windows immediately and write PNG off the main thread.
         self.close_session(cx);
@@ -949,6 +998,7 @@ impl Render for CaptureOverlayView {
                 .ocr_layer
                 .as_ref()
                 .map_or(0, OcrLayerState::selected_count);
+            let lang = resolve_language(self.settings.get().language);
             root = root.child(render_inline_toolbar(
                 sel.rect(),
                 display_size,
@@ -959,6 +1009,7 @@ impl Render for CaptureOverlayView {
                 self.ocr_active,
                 ocr_has_results,
                 ocr_selected_count,
+                lang,
                 cx,
             ));
         }
@@ -991,17 +1042,11 @@ impl Render for CaptureOverlayView {
     }
 }
 
-fn default_save_path() -> PathBuf {
+fn default_save_path(settings: &SharedSettings) -> PathBuf {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let filename = format!("Captr-{ts}.png");
-    if let Ok(home) = std::env::var("HOME") {
-        let desktop = PathBuf::from(home).join("Desktop");
-        if desktop.is_dir() {
-            return desktop.join(filename);
-        }
-    }
-    PathBuf::from(filename)
+    settings.save_directory().join(filename)
 }

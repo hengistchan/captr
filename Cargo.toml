@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.0.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/captr-app/captr"
@@ -79,6 +79,7 @@ objc2-foundation = { version = "0.3", features = [
     "NSDictionary",
     "NSError",
     "NSGeometry",
+    "NSLocale",
     "NSString",
 ] }
 objc2-screen-capture-kit = "0.3.2"

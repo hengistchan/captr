@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Builds a release macOS .app bundle for Captr (menu-bar-only LSUIElement app)
+# at target/bundle/Captr.app and applies ad-hoc codesigning so macOS privacy
+# permissions (Screen Recording / Accessibility) persist cleanly across launches.
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+APP_NAME="Captr"
+BUNDLE_ID="com.captr.app"
+VERSION="$(awk -F'"' '/^version = / { print $2; exit }' "$ROOT_DIR/Cargo.toml")"
+OUT_DIR="$ROOT_DIR/target/bundle"
+APP_DIR="$OUT_DIR/${APP_NAME}.app"
+CONTENTS_DIR="$APP_DIR/Contents"
+MACOS_DIR="$CONTENTS_DIR/MacOS"
+RESOURCES_DIR="$CONTENTS_DIR/Resources"
+
+echo "==> Building ${APP_NAME} v${VERSION} (release)..."
+cargo build --release -p captr-app --manifest-path "$ROOT_DIR/Cargo.toml"
+
+echo "==> Assembling ${APP_DIR}..."
+rm -rf "$APP_DIR"
+mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
+
+cp "$ROOT_DIR/target/release/captr-app" "$MACOS_DIR/$APP_NAME"
+chmod +x "$MACOS_DIR/$APP_NAME"
+
+cat > "$CONTENTS_DIR/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleExecutable</key>
+    <string>${APP_NAME}</string>
+    <key>CFBundleIdentifier</key>
+    <string>${BUNDLE_ID}</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>${APP_NAME}</string>
+    <key>CFBundleDisplayName</key>
+    <string>${APP_NAME}</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>${VERSION}</string>
+    <key>CFBundleVersion</key>
+    <string>${VERSION}</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Captr needs Screen Recording permission to freeze displays and capture crisp Retina screenshots.</string>
+    <key>NSAccessibilityUsageDescription</key>
+    <string>Captr optionally uses Accessibility permission for fine-grained UI-element Smart Snap.</string>
+</dict>
+</plist>
+EOF
+
+if command -v codesign >/dev/null 2>&1; then
+    echo "==> Ad-hoc signing ${APP_DIR}..."
+    codesign --force --deep --sign - "$APP_DIR"
+fi
+
+echo "==> Done! Bundle created at:"
+echo "    ${APP_DIR}"
+echo "    Run: open \"${APP_DIR}\""

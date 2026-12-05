@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use captr_core::coords::{LogicalPoint, LogicalRect, LogicalSize, PhysicalSize};
 use captr_core::ocr::{NormalizedTextBlock, OcrLayerState};
 use captr_core::pin::PinState;
+use captr_core::settings::ResolvedLanguage;
 use captr_platform::{OverlayWindowMode, PlatformServices};
 use gpui_kit::{
     App, AppContext, AsyncApp, Bounds, ClickEvent, Context, DisplayId, FocusHandle, Focusable,
@@ -25,6 +26,7 @@ use gpui_kit::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use self::registry::PinWindowRegistry;
+use crate::i18n::{fmt_copied_text, fmt_pin_ocr_ready, fmt_pin_opacity, strings};
 use crate::overlay::canvas::paint_ocr_layer;
 
 const TOAST_AUTO_DISMISS_MS: u64 = 1_600;
@@ -38,6 +40,7 @@ pub struct SmartPinView {
     render_image: Arc<RenderImage>,
     services: PlatformServices,
     pin_registry: PinWindowRegistry,
+    lang: ResolvedLanguage,
     raw_handle: Option<RawWindowHandle>,
     state: PinState,
     ocr_layer: Option<OcrLayerState>,
@@ -69,6 +72,7 @@ impl SmartPinView {
         base_size: LogicalSize,
         services: PlatformServices,
         pin_registry: PinWindowRegistry,
+        lang: ResolvedLanguage,
         raw_handle: Option<RawWindowHandle>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -83,6 +87,7 @@ impl SmartPinView {
             render_image,
             services,
             pin_registry,
+            lang,
             raw_handle,
             state: PinState::new(base_size),
             ocr_layer: None,
@@ -107,7 +112,7 @@ impl SmartPinView {
     pub fn set_click_through_state(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.state.set_click_through(enabled);
         if !enabled {
-            self.show_toast("Unlocked", cx);
+            self.show_toast(strings(self.lang).pin_unlocked, cx);
         } else {
             cx.notify();
         }
@@ -212,18 +217,19 @@ impl SmartPinView {
 
     fn adjust_opacity(&mut self, delta: f64, cx: &mut Context<Self>) {
         self.state.adjust_opacity(delta);
-        self.show_toast(format!("{}% alpha", self.state.opacity_percent()), cx);
+        self.show_toast(fmt_pin_opacity(self.lang, self.state.opacity_percent()), cx);
         self.apply_native_pin_config(None, false, cx);
     }
 
     fn toggle_click_through(&mut self, cx: &mut Context<Self>) {
         let enabled = self.state.toggle_click_through();
+        let t = strings(self.lang);
         if enabled {
             self.hovered = false;
             self.menu_open = false;
-            self.show_toast("Pass-through ON", cx);
+            self.show_toast(t.pin_pass_on, cx);
         } else {
-            self.show_toast("Pass-through OFF", cx);
+            self.show_toast(t.pin_pass_off, cx);
         }
         self.apply_native_pin_config(None, !enabled, cx);
     }
@@ -246,7 +252,7 @@ impl SmartPinView {
             layer.reproject(LogicalRect::new(0.0, 0.0, cur.width, cur.height));
             let count = layer.len();
             self.state.set_ocr_active(true);
-            self.show_toast(format!("{count} blocks · ⌘C"), cx);
+            self.show_toast(fmt_pin_ocr_ready(self.lang, count), cx);
             return;
         }
 
@@ -256,7 +262,7 @@ impl SmartPinView {
 
         self.ocr_loading = true;
         self.state.set_ocr_active(true);
-        self.show_persistent_toast("OCR…", cx);
+        self.show_persistent_toast(strings(self.lang).pin_ocr_loading, cx);
 
         let rgba = Arc::clone(&self.rgba);
         let phys_size = self.phys_size;
@@ -271,10 +277,11 @@ impl SmartPinView {
 
             let _ = this.update(cx, |pin, cx| {
                 pin.ocr_loading = false;
+                let t = strings(pin.lang);
                 match result {
                     Ok(blocks) if blocks.is_empty() => {
                         pin.state.set_ocr_active(false);
-                        pin.show_toast("No text detected", cx);
+                        pin.show_toast(t.pin_no_text, cx);
                     }
                     Ok(blocks) => {
                         let normalized: Vec<NormalizedTextBlock> = blocks
@@ -297,12 +304,12 @@ impl SmartPinView {
                             elapsed_ms = started.elapsed().as_millis(),
                             "Smart Pin Vision OCR complete"
                         );
-                        pin.show_toast(format!("{count} blocks · ⌘C"), cx);
+                        pin.show_toast(fmt_pin_ocr_ready(pin.lang, count), cx);
                     }
                     Err(err) => {
                         tracing::error!(error = %err, "Smart Pin Vision OCR failed");
                         pin.state.set_ocr_active(false);
-                        pin.show_toast("OCR failed", cx);
+                        pin.show_toast(t.toast_ocr_failed, cx);
                     }
                 }
             });
@@ -324,7 +331,7 @@ impl SmartPinView {
                         } else {
                             layer.len()
                         };
-                        self.show_toast(format!("Copied text ({count} blocks)"), cx);
+                        self.show_toast(fmt_copied_text(self.lang, count), cx);
                     }
                     Err(err) => {
                         tracing::error!(error = %err, "failed to copy OCR text from Smart Pin");
@@ -337,7 +344,7 @@ impl SmartPinView {
         let rgba = Arc::clone(&self.rgba);
         let phys_size = self.phys_size;
         let clipboard = Arc::clone(&self.services.clipboard);
-        self.show_toast("Copied image", cx);
+        self.show_toast(strings(self.lang).pin_copied_image, cx);
 
         cx.background_executor()
             .spawn(async move {
@@ -616,55 +623,69 @@ impl Render for SmartPinView {
 
         if !self.state.is_click_through() {
             if self.menu_open {
-                root = root.child(
-                    div()
-                        .id("pin-micro-toolbar")
-                        .absolute()
-                        .top(px(6.0))
-                        .right(px(6.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(2.0))
-                        .p(px(3.0))
-                        .rounded(px(8.0))
-                        .bg(rgba(0x111827E8))
-                        .border_1()
-                        .border_color(rgba(0xFFFFFF2E))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(pin_icon_btn(
-                            "pin-ocr",
-                            "icons/scan-text.svg",
-                            ocr_active,
-                            cx.listener(|this, _, _, cx| {
-                                this.menu_open = false;
-                                this.toggle_ocr(cx);
-                            }),
-                        ))
-                        .child(pin_icon_btn(
-                            "pin-pass",
-                            "icons/ghost.svg",
-                            self.state.is_click_through(),
-                            cx.listener(|this, _, _, cx| {
-                                this.menu_open = false;
-                                this.toggle_click_through(cx);
-                            }),
-                        ))
-                        .child(pin_icon_btn(
-                            "pin-copy",
-                            "icons/copy.svg",
-                            false,
-                            cx.listener(|this, _, _, cx| {
-                                this.menu_open = false;
-                                this.copy_action(cx);
-                            }),
-                        ))
-                        .child(pin_icon_btn(
-                            "pin-close",
-                            "icons/x.svg",
-                            false,
-                            cx.listener(|this, _, _, cx| this.close_pin(cx)),
-                        )),
-                );
+                let is_transformed =
+                    self.state.scale_percent() != 100 || self.state.opacity_percent() != 100;
+                let mut bar = div()
+                    .id("pin-micro-toolbar")
+                    .absolute()
+                    .top(px(6.0))
+                    .right(px(6.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .p(px(3.0))
+                    .rounded(px(8.0))
+                    .bg(rgba(0x0F172AE8))
+                    .border_1()
+                    .border_color(rgba(0xFFFFFF2E))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(pin_icon_btn(
+                        "pin-ocr",
+                        "icons/scan-text.svg",
+                        ocr_active,
+                        cx.listener(|this, _, _, cx| {
+                            this.menu_open = false;
+                            this.toggle_ocr(cx);
+                        }),
+                    ))
+                    .child(pin_icon_btn(
+                        "pin-pass",
+                        "icons/ghost.svg",
+                        self.state.is_click_through(),
+                        cx.listener(|this, _, _, cx| {
+                            this.menu_open = false;
+                            this.toggle_click_through(cx);
+                        }),
+                    ))
+                    .child(pin_icon_btn(
+                        "pin-copy",
+                        "icons/copy.svg",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.menu_open = false;
+                            this.copy_action(cx);
+                        }),
+                    ));
+
+                if is_transformed {
+                    bar = bar.child(pin_icon_btn(
+                        "pin-reset",
+                        "icons/rotate-ccw.svg",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.menu_open = false;
+                            this.apply_zoom(PinState::reset_transform, cx);
+                            this.apply_native_pin_config(None, false, cx);
+                        }),
+                    ));
+                }
+
+                root = root.child(bar.child(pin_icon_btn(
+                    "pin-close",
+                    "icons/x.svg",
+                    false,
+                    cx.listener(|this, _, _, cx| this.close_pin(cx)),
+                )));
             } else if self.hovered {
                 // Keep the pinned image unobstructed on hover: show only a tiny,
                 // low-profile trigger dot (right-click anywhere also opens actions).
@@ -762,6 +783,7 @@ pub fn spawn_smart_pin(
     global_bounds: LogicalRect,
     services: PlatformServices,
     pin_registry: PinWindowRegistry,
+    lang: ResolvedLanguage,
     cx: &mut AsyncApp,
 ) {
     let base_size = LogicalSize::new(global_bounds.width, global_bounds.height);
@@ -807,6 +829,7 @@ pub fn spawn_smart_pin(
                     base_size,
                     svc,
                     reg.clone(),
+                    lang,
                     raw_handle,
                     window,
                     cx,

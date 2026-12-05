@@ -22,10 +22,12 @@ use gpui_kit::{
 use raw_window_handle::HasWindowHandle;
 use tracing_subscriber::EnvFilter;
 
+use captr_app::i18n::resolve_language;
 use captr_app::overlay::CaptureOverlayView;
 use captr_app::overlay::canvas::build_render_image;
 use captr_app::overlay::registry::OverlayWindowRegistry;
 use captr_app::pin::registry::PinWindowRegistry;
+use captr_app::settings::{PreferencesWindowRegistry, SharedSettings, apply_theme_preference};
 
 fn main() {
     init_tracing();
@@ -52,9 +54,15 @@ fn bootstrap_app(cx: &mut App) {
         }
     };
 
+    let settings = SharedSettings::load_default();
+    apply_theme_preference(settings.get().theme, None, cx);
+
     let (tx, rx) = async_channel::unbounded::<ShellEvent>();
     let active_overlays = OverlayWindowRegistry::default();
     let active_pins = PinWindowRegistry::default();
+    let prefs_window = PreferencesWindowRegistry::default();
+    let initial_hotkey = settings.get().capture_hotkey;
+    let initial_lang = resolve_language(settings.get().language);
 
     cx.spawn(async move |cx| {
         // Wait one brief tick after `applicationDidFinishLaunching` so macOS
@@ -65,7 +73,7 @@ fn bootstrap_app(cx: &mut App) {
             .await;
 
         let shell_handle = cx.update(|_| {
-            init_platform_shell(move |event| {
+            init_platform_shell(initial_hotkey, initial_lang, move |event| {
                 let _ = tx.try_send(event);
             })
         });
@@ -77,7 +85,10 @@ fn bootstrap_app(cx: &mut App) {
             }
         };
 
-        tracing::info!("Captr menu-bar shell ready (event-driven, Cmd+Shift+X to capture)");
+        tracing::info!(
+            hotkey = initial_hotkey.display_label(),
+            "Captr menu-bar shell ready (event-driven)"
+        );
 
         while let Ok(event) = rx.recv().await {
             match event {
@@ -85,7 +96,8 @@ fn bootstrap_app(cx: &mut App) {
                     let services = services.clone();
                     let registry = active_overlays.clone();
                     let pins = active_pins.clone();
-                    cx.update(|cx| start_capture_session(services, registry, pins, cx));
+                    let settings = settings.clone();
+                    cx.update(|cx| start_capture_session(services, registry, pins, settings, cx));
                 }
                 ShellEvent::CancelCapture => {
                     let services = services.clone();
@@ -98,9 +110,10 @@ fn bootstrap_app(cx: &mut App) {
                     cx.update(|cx| pins.unlock_all_click_through(services.overlay.as_ref(), cx));
                 }
                 ShellEvent::OpenPreferences => {
-                    tracing::info!(
-                        "tray Preferences clicked (Stage 5 will open gpui-component settings)"
-                    );
+                    let services = services.clone();
+                    let settings = settings.clone();
+                    let prefs = prefs_window.clone();
+                    cx.update(|cx| prefs.open_or_focus(settings, services, cx));
                 }
                 ShellEvent::Quit => {
                     tracing::info!("tray Quit clicked, shutting down Captr");
@@ -117,6 +130,7 @@ fn start_capture_session(
     services: PlatformServices,
     registry: OverlayWindowRegistry,
     pin_registry: PinWindowRegistry,
+    settings: SharedSettings,
     cx: &mut App,
 ) {
     // Prevent overlapping ScreenCaptureKit snapshots on rapid double-presses.
@@ -238,6 +252,7 @@ fn start_capture_session(
 
                 let reg = registry.clone();
                 let pins = pin_registry.clone();
+                let cfg = settings.clone();
                 let snap = Arc::clone(&window_snapshot);
                 let svc = services.clone();
                 let mut raw_handle = None;
@@ -255,6 +270,7 @@ fn start_capture_session(
                             svc,
                             reg,
                             pins,
+                            cfg,
                             window,
                             cx,
                         )

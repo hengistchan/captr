@@ -20,6 +20,7 @@ pub use error::PlatformError;
 pub use export::{encode_rgba_to_png, save_rgba_as_png};
 pub use services::{
     PlatformServices, PlatformShellHandle, ShellEvent, default_services, init_platform_shell,
+    system_locale,
 };
 pub use traits::{
     CapturedFrame, ClipboardProvider, GlobalHotkeyManager, HotkeySpec, OcrBlock, OcrEngine,

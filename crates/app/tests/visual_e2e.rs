@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use captr_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, LogicalSize, PhysicalSize};
+use captr_core::settings::{AppSettings, LanguagePreference, ResolvedLanguage};
 use captr_core::window::{WindowInfo, WindowSnapshot};
 use captr_platform::{
     CapturedFrame, ClipboardProvider, OcrBlock, OcrEngine, OverlayWindowMode, PermissionChecker,
@@ -28,6 +29,10 @@ use captr_app::overlay::canvas::build_render_image;
 use captr_app::overlay::registry::OverlayWindowRegistry;
 use captr_app::pin::SmartPinView;
 use captr_app::pin::registry::PinWindowRegistry;
+use captr_app::settings::{
+    PreferencesTab, PreferencesView, PreferencesWindowRegistry, SharedSettings,
+    apply_theme_preference,
+};
 
 #[derive(Default)]
 struct MockClipboard {
@@ -303,6 +308,7 @@ fn e2e_overlay_visual_and_interaction_flows() {
     let (services, clipboard) = mock_services();
     let registry = OverlayWindowRegistry::default();
     let pin_registry = PinWindowRegistry::default();
+    let settings = SharedSettings::default();
 
     let window_handle: gpui_kit::AnyWindowHandle = cx
         .open_offscreen_window(size(px(1280.0), px(800.0)), |window, cx| {
@@ -314,6 +320,7 @@ fn e2e_overlay_visual_and_interaction_flows() {
                     services,
                     registry.clone(),
                     pin_registry,
+                    settings,
                     window,
                     cx,
                 )
@@ -430,6 +437,7 @@ fn e2e_multimonitor_loupe_exclusivity_and_fullscreen_toolbar() {
     let (services, _) = mock_services();
     let registry = OverlayWindowRegistry::default();
     let pin_registry = PinWindowRegistry::default();
+    let settings = SharedSettings::default();
 
     let win1: gpui_kit::AnyWindowHandle = cx
         .open_offscreen_window(size(px(1280.0), px(800.0)), |window, cx| {
@@ -441,6 +449,7 @@ fn e2e_multimonitor_loupe_exclusivity_and_fullscreen_toolbar() {
                     services.clone(),
                     registry.clone(),
                     pin_registry.clone(),
+                    settings.clone(),
                     window,
                     cx,
                 )
@@ -460,6 +469,7 @@ fn e2e_multimonitor_loupe_exclusivity_and_fullscreen_toolbar() {
                     services,
                     registry.clone(),
                     pin_registry,
+                    settings,
                     window,
                     cx,
                 )
@@ -507,6 +517,7 @@ fn e2e_stage4_ocr_and_smart_pin_flows() {
     let (services, clipboard) = mock_services();
     let registry = OverlayWindowRegistry::default();
     let pin_registry = PinWindowRegistry::default();
+    let settings = SharedSettings::default();
 
     let window_handle: gpui_kit::AnyWindowHandle = cx
         .open_offscreen_window(size(px(1280.0), px(800.0)), |window, cx| {
@@ -518,6 +529,7 @@ fn e2e_stage4_ocr_and_smart_pin_flows() {
                     services.clone(),
                     registry.clone(),
                     pin_registry.clone(),
+                    settings.clone(),
                     window,
                     cx,
                 )
@@ -575,6 +587,7 @@ fn e2e_stage4_ocr_and_smart_pin_flows() {
                     pin_size,
                     services.clone(),
                     pin_registry.clone(),
+                    ResolvedLanguage::En,
                     None,
                     window,
                     cx,
@@ -620,4 +633,56 @@ fn e2e_stage4_ocr_and_smart_pin_flows() {
     cx.dispatch_keystroke(pin_win, Keystroke::parse("escape").unwrap());
     cx.run_until_parked();
     assert_eq!(pin_registry.count(), 0);
+
+    // Render native macOS-style PreferencesView in both Light and Dark modes to
+    // verify zero overflow and crisp contrast across themes.
+    let light_settings = SharedSettings::in_memory(AppSettings {
+        theme: captr_core::settings::ThemePreference::Light,
+        language: LanguagePreference::English,
+        ..AppSettings::default()
+    });
+    let prefs_reg = PreferencesWindowRegistry::default();
+    let prefs_win_light: gpui_kit::AnyWindowHandle = cx
+        .open_offscreen_window(size(px(560.0), px(430.0)), |window, cx| {
+            apply_theme_preference(light_settings.get().theme, Some(window), cx);
+            cx.new(|cx| {
+                PreferencesView::new(
+                    light_settings,
+                    services.clone(),
+                    prefs_reg.clone(),
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("open Light PreferencesView")
+        .into();
+    cx.run_until_parked();
+    maybe_save_snapshot(&mut cx, prefs_win_light, "08_preferences_light.png");
+
+    let dark_settings = SharedSettings::in_memory(AppSettings {
+        theme: captr_core::settings::ThemePreference::Dark,
+        language: LanguagePreference::SimplifiedChinese,
+        ..AppSettings::default()
+    });
+    let mut prefs_entity = None;
+    let prefs_win_dark: gpui_kit::AnyWindowHandle = cx
+        .open_offscreen_window(size(px(560.0), px(430.0)), |window, cx| {
+            apply_theme_preference(dark_settings.get().theme, Some(window), cx);
+            let view =
+                cx.new(|cx| PreferencesView::new(dark_settings, services, prefs_reg, window, cx));
+            prefs_entity = Some(view.clone());
+            view
+        })
+        .expect("open Dark PreferencesView")
+        .into();
+    cx.run_until_parked();
+    maybe_save_snapshot(&mut cx, prefs_win_dark, "09_preferences_dark.png");
+
+    let prefs = prefs_entity.expect("prefs entity created");
+    cx.update_entity(&prefs, |view, cx| {
+        view.select_tab(PreferencesTab::Permissions, cx);
+    });
+    cx.run_until_parked();
+    maybe_save_snapshot(&mut cx, prefs_win_dark, "10_preferences_permissions.png");
 }

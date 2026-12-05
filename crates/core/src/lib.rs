@@ -12,4 +12,5 @@ pub mod image;
 pub mod ocr;
 pub mod pin;
 pub mod selection;
+pub mod settings;
 pub mod window;

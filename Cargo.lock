@@ -922,7 +922,7 @@ dependencies = [
 
 [[package]]
 name = "captr-app"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -938,14 +938,14 @@ dependencies = [
 
 [[package]]
 name = "captr-core"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "captr-platform"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "block2 0.6.2",
  "captr-core",

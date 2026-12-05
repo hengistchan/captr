@@ -1,0 +1,362 @@
+//! Compile-time checked multi-language UI string catalog (`English` and
+//! `简体中文`), resolved from [`LanguagePreference`] and the host OS locale.
+
+use std::sync::OnceLock;
+
+use captr_core::settings::{LanguagePreference, ResolvedLanguage, SaveLocation, ThemePreference};
+
+static SYSTEM_LOCALE: OnceLock<Option<String>> = OnceLock::new();
+
+/// Resolves a [`LanguagePreference`] using the host machine's native preferred
+/// language (`NSLocale::preferredLanguages` on macOS, falling back to `LC_ALL` / `LANG`).
+#[must_use]
+pub fn resolve_language(pref: LanguagePreference) -> ResolvedLanguage {
+    let locale = SYSTEM_LOCALE.get_or_init(captr_platform::system_locale);
+    pref.resolve_with_locale(locale.as_deref())
+}
+
+/// Complete set of user-facing strings for a single [`ResolvedLanguage`].
+#[derive(Debug, Clone, Copy)]
+pub struct Strings {
+    // Preferences window
+    pub prefs_window_title: &'static str,
+    pub prefs_subtitle: &'static str,
+    pub nav_general: &'static str,
+    pub nav_permissions: &'static str,
+    pub nav_shortcuts: &'static str,
+    pub nav_general_desc: &'static str,
+    pub nav_permissions_desc: &'static str,
+    pub nav_shortcuts_desc: &'static str,
+    pub capture_shortcut: &'static str,
+    pub capture_shortcut_desc: &'static str,
+    pub save_location: &'static str,
+    pub save_location_desc: &'static str,
+    pub appearance: &'static str,
+    pub appearance_desc: &'static str,
+    pub language: &'static str,
+    pub language_desc: &'static str,
+    pub lang_system: &'static str,
+    pub lang_en: &'static str,
+    pub lang_zh_cn: &'static str,
+    pub theme_dark: &'static str,
+    pub theme_light: &'static str,
+    pub theme_system: &'static str,
+    pub save_desktop: &'static str,
+    pub save_pictures: &'static str,
+    pub save_downloads: &'static str,
+    pub screen_recording: &'static str,
+    pub screen_recording_desc: &'static str,
+    pub ui_element_snap: &'static str,
+    pub ui_element_snap_desc: &'static str,
+    pub badge_granted: &'static str,
+    pub badge_required: &'static str,
+    pub badge_opt_in: &'static str,
+    pub btn_refresh: &'static str,
+    pub btn_grant: &'static str,
+    pub ax_needed_hint: &'static str,
+    pub btn_grant_ax: &'static str,
+    pub shortcuts_capture_group: &'static str,
+    pub shortcuts_pin_group: &'static str,
+    pub sc_ocr: &'static str,
+    pub sc_pin: &'static str,
+    pub sc_color: &'static str,
+    pub sc_copy: &'static str,
+    pub sc_save: &'static str,
+    pub sc_undo: &'static str,
+    pub sc_exit: &'static str,
+    pub sc_pin_zoom: &'static str,
+    pub sc_pin_opacity: &'static str,
+    pub sc_pin_pass: &'static str,
+    pub sc_pin_reset: &'static str,
+    pub sc_pin_menu: &'static str,
+    pub note_ax_needed: &'static str,
+    pub note_ui_snap_on: &'static str,
+    pub note_ui_snap_off: &'static str,
+    pub note_ax_prompted: &'static str,
+
+    // Inline overlay toolbar & toasts
+    pub tb_ocr: &'static str,
+    pub tb_pin: &'static str,
+    pub tb_save: &'static str,
+    pub tb_copy: &'static str,
+    pub tb_copy_text: &'static str,
+    pub toast_recognizing: &'static str,
+    pub toast_no_text: &'static str,
+    pub toast_ocr_failed: &'static str,
+
+    // Smart Pin toasts
+    pub pin_ocr_loading: &'static str,
+    pub pin_no_text: &'static str,
+    pub pin_unlocked: &'static str,
+    pub pin_pass_on: &'static str,
+    pub pin_pass_off: &'static str,
+    pub pin_copied_image: &'static str,
+}
+
+const EN: Strings = Strings {
+    prefs_window_title: "Captr Preferences",
+    prefs_subtitle: "Fast desktop screenshot & OCR",
+    nav_general: "General",
+    nav_permissions: "Permissions",
+    nav_shortcuts: "Shortcuts",
+    nav_general_desc: "Capture shortcut, save destination, theme, and language",
+    nav_permissions_desc: "Progressive macOS privacy permissions & Smart Snap",
+    nav_shortcuts_desc: "Keyboard and mouse gestures for Overlay and Smart Pin",
+    capture_shortcut: "Capture Shortcut",
+    capture_shortcut_desc: "Global hotkey to freeze all active displays",
+    save_location: "Save Location",
+    save_location_desc: "Default folder for PNG exports",
+    appearance: "Appearance",
+    appearance_desc: "Theme for Preferences chrome",
+    language: "Language",
+    language_desc: "Display language (System follows macOS)",
+    lang_system: "System",
+    lang_en: "English",
+    lang_zh_cn: "简体中文",
+    theme_dark: "Dark",
+    theme_light: "Light",
+    theme_system: "Auto",
+    save_desktop: "Desktop",
+    save_pictures: "Pictures",
+    save_downloads: "Downloads",
+    screen_recording: "Screen Recording",
+    screen_recording_desc: "Required for ScreenCaptureKit & window snap",
+    ui_element_snap: "UI-Element Smart Snap",
+    ui_element_snap_desc: "Optional AXUIElement control snap (degrades cleanly)",
+    badge_granted: "Granted",
+    badge_required: "Required",
+    badge_opt_in: "Opt-in",
+    btn_refresh: "Refresh",
+    btn_grant: "Grant",
+    ax_needed_hint: "Accessibility permission is needed for UI-element snap.",
+    btn_grant_ax: "Grant Accessibility",
+    shortcuts_capture_group: "Capture Overlay",
+    shortcuts_pin_group: "Smart Pin",
+    sc_ocr: "In-selection OCR",
+    sc_pin: "Pin to screen",
+    sc_color: "Copy pixel HEX",
+    sc_copy: "Copy image / text",
+    sc_save: "Save PNG",
+    sc_undo: "Undo annotation",
+    sc_exit: "Exit mode / cancel",
+    sc_pin_zoom: "Zoom pin (or drag edge)",
+    sc_pin_opacity: "Adjust opacity",
+    sc_pin_pass: "Toggle click-through",
+    sc_pin_reset: "Reset 100% scale & alpha",
+    sc_pin_menu: "Open actions menu",
+    note_ax_needed: "Grant Accessibility permission below to activate UI-element Smart Snap",
+    note_ui_snap_on: "UI-element Smart Snap enabled",
+    note_ui_snap_off: "Using fast window-level Smart Snap",
+    note_ax_prompted: "Opened macOS Accessibility permission prompt",
+
+    tb_ocr: "OCR",
+    tb_pin: "Pin",
+    tb_save: "Save",
+    tb_copy: "Copy",
+    tb_copy_text: "Copy Text",
+    toast_recognizing: "Recognizing text…",
+    toast_no_text: "No text detected in selection",
+    toast_ocr_failed: "OCR failed",
+
+    pin_ocr_loading: "OCR…",
+    pin_no_text: "No text detected",
+    pin_unlocked: "Unlocked",
+    pin_pass_on: "Pass-through ON",
+    pin_pass_off: "Pass-through OFF",
+    pin_copied_image: "Copied image",
+};
+
+const ZH_CN: Strings = Strings {
+    prefs_window_title: "Captr 偏好设置",
+    prefs_subtitle: "极速原生截图、OCR 与悬浮贴图",
+    nav_general: "通用",
+    nav_permissions: "权限与吸附",
+    nav_shortcuts: "快捷键",
+    nav_general_desc: "全局截图快捷键、保存路径、外观主题与语言",
+    nav_permissions_desc: "渐进式 macOS 隐私权限与智能吸附配置",
+    nav_shortcuts_desc: "截图遮罩层与悬浮贴图的快捷操作一览",
+    capture_shortcut: "截图快捷键",
+    capture_shortcut_desc: "全局触发并冻结当前所有显示器画面",
+    save_location: "保存位置",
+    save_location_desc: "保存 PNG 截图时的默认目录",
+    appearance: "外观主题",
+    appearance_desc: "偏好设置窗口的外观风格",
+    language: "界面语言",
+    language_desc: "默认跟随 macOS 系统首选语言",
+    lang_system: "跟随系统",
+    lang_en: "English",
+    lang_zh_cn: "简体中文",
+    theme_dark: "深色",
+    theme_light: "浅色",
+    theme_system: "自动",
+    save_desktop: "桌面",
+    save_pictures: "图片",
+    save_downloads: "下载",
+    screen_recording: "屏幕录制权限",
+    screen_recording_desc: "ScreenCaptureKit 截屏与窗口吸附所需",
+    ui_element_snap: "控件级智能吸附",
+    ui_element_snap_desc: "可选 AXUIElement 控件吸附（未授权自动降级）",
+    badge_granted: "已授权",
+    badge_required: "必需",
+    badge_opt_in: "按需开启",
+    btn_refresh: "刷新",
+    btn_grant: "授权",
+    ax_needed_hint: "开启控件级吸附需要授予 macOS 辅助功能权限。",
+    btn_grant_ax: "前往授权",
+    shortcuts_capture_group: "截图遮罩",
+    shortcuts_pin_group: "悬浮贴图",
+    sc_ocr: "选区内离线 OCR",
+    sc_pin: "贴图置顶",
+    sc_color: "复制像素 HEX 色值",
+    sc_copy: "复制图片 / 选中文字",
+    sc_save: "保存为 PNG",
+    sc_undo: "撤销标注",
+    sc_exit: "退出模式 / 取消截图",
+    sc_pin_zoom: "缩放贴图（或拖边角）",
+    sc_pin_opacity: "调节透明度",
+    sc_pin_pass: "切换鼠标穿透",
+    sc_pin_reset: "恢复 100% 大小与透明度",
+    sc_pin_menu: "展开操作菜单",
+    note_ax_needed: "请在下方授予「辅助功能」权限以启用控件级吸附",
+    note_ui_snap_on: "已开启控件级智能吸附",
+    note_ui_snap_off: "已切换为极速窗口级吸附",
+    note_ax_prompted: "已弹出 macOS 辅助功能授权提示",
+
+    tb_ocr: "OCR",
+    tb_pin: "贴图",
+    tb_save: "保存",
+    tb_copy: "复制",
+    tb_copy_text: "复制文字",
+    toast_recognizing: "正在识别文字…",
+    toast_no_text: "选区内未检测到文字",
+    toast_ocr_failed: "OCR 识别失败",
+
+    pin_ocr_loading: "识别中…",
+    pin_no_text: "未检测到文字",
+    pin_unlocked: "已解除穿透",
+    pin_pass_on: "已开启穿透",
+    pin_pass_off: "已关闭穿透",
+    pin_copied_image: "已复制图片",
+};
+
+/// Returns the static localized [`Strings`] table for `lang`.
+#[must_use]
+pub const fn strings(lang: ResolvedLanguage) -> &'static Strings {
+    match lang {
+        ResolvedLanguage::En => &EN,
+        ResolvedLanguage::ZhCn => &ZH_CN,
+    }
+}
+
+impl Strings {
+    /// Localized label for a [`LanguagePreference`] option.
+    #[must_use]
+    pub const fn language_label(&self, pref: LanguagePreference) -> &'static str {
+        match pref {
+            LanguagePreference::System => self.lang_system,
+            LanguagePreference::English => self.lang_en,
+            LanguagePreference::SimplifiedChinese => self.lang_zh_cn,
+        }
+    }
+
+    /// Localized label for a [`ThemePreference`] option.
+    #[must_use]
+    pub const fn theme_label(&self, pref: ThemePreference) -> &'static str {
+        match pref {
+            ThemePreference::Dark => self.theme_dark,
+            ThemePreference::Light => self.theme_light,
+            ThemePreference::System => self.theme_system,
+        }
+    }
+
+    /// Localized label for a [`SaveLocation`] option.
+    #[must_use]
+    pub const fn save_location_label(&self, loc: SaveLocation) -> &'static str {
+        match loc {
+            SaveLocation::Desktop => self.save_desktop,
+            SaveLocation::Pictures => self.save_pictures,
+            SaveLocation::Downloads => self.save_downloads,
+        }
+    }
+}
+
+/// Formats localized `"Copy (N)"` button text.
+#[must_use]
+pub fn fmt_copy_count(lang: ResolvedLanguage, count: usize) -> String {
+    match lang {
+        ResolvedLanguage::En => format!("Copy ({count})"),
+        ResolvedLanguage::ZhCn => format!("复制 ({count})"),
+    }
+}
+
+/// Formats localized `"N text blocks — drag to select, ⌘C to copy"`.
+#[must_use]
+pub fn fmt_ocr_ready(lang: ResolvedLanguage, count: usize) -> String {
+    match lang {
+        ResolvedLanguage::En => format!("{count} text blocks — drag to select, ⌘C to copy"),
+        ResolvedLanguage::ZhCn => format!("识别到 {count} 处文字 — 拖拽选字，⌘C 复制"),
+    }
+}
+
+/// Formats localized compact Smart Pin OCR ready toast.
+#[must_use]
+pub fn fmt_pin_ocr_ready(lang: ResolvedLanguage, count: usize) -> String {
+    match lang {
+        ResolvedLanguage::En => format!("{count} blocks · ⌘C"),
+        ResolvedLanguage::ZhCn => format!("{count} 处文字 · ⌘C"),
+    }
+}
+
+/// Formats localized `"Copied text (N blocks)"`.
+#[must_use]
+pub fn fmt_copied_text(lang: ResolvedLanguage, count: usize) -> String {
+    match lang {
+        ResolvedLanguage::En => format!("Copied text ({count} blocks)"),
+        ResolvedLanguage::ZhCn => format!("已复制文字（{count} 处）"),
+    }
+}
+
+/// Formats localized `"Copied #RRGGBB"`.
+#[must_use]
+pub fn fmt_copied_hex(lang: ResolvedLanguage, hex: &str) -> String {
+    match lang {
+        ResolvedLanguage::En => format!("Copied {hex}"),
+        ResolvedLanguage::ZhCn => format!("已复制 {hex}"),
+    }
+}
+
+/// Formats localized Smart Pin opacity toast.
+#[must_use]
+pub fn fmt_pin_opacity(lang: ResolvedLanguage, pct: u32) -> String {
+    match lang {
+        ResolvedLanguage::En => format!("{pct}% alpha"),
+        ResolvedLanguage::ZhCn => format!("透明度 {pct}%"),
+    }
+}
+
+/// Formats localized Preferences status note when shortcut changes.
+#[must_use]
+pub fn fmt_hotkey_updated(lang: ResolvedLanguage, label: &str) -> String {
+    match lang {
+        ResolvedLanguage::En => format!("Capture shortcut updated to {label}"),
+        ResolvedLanguage::ZhCn => format!("截图快捷键已更新为 {label}"),
+    }
+}
+
+/// Formats localized Preferences status note when shortcut registration fails.
+#[must_use]
+pub fn fmt_hotkey_failed(lang: ResolvedLanguage, label: &str) -> String {
+    match lang {
+        ResolvedLanguage::En => format!("Could not register {label} (may conflict with macOS)"),
+        ResolvedLanguage::ZhCn => format!("无法注册 {label}（可能与系统快捷键冲突）"),
+    }
+}
+
+/// Formats localized Preferences status note when save location changes.
+#[must_use]
+pub fn fmt_save_updated(lang: ResolvedLanguage, subdir: &str) -> String {
+    match lang {
+        ResolvedLanguage::En => format!("Screenshots will save to ~/{subdir}"),
+        ResolvedLanguage::ZhCn => format!("截图将保存至 ~/{subdir}"),
+    }
+}

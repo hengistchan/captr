@@ -1,6 +1,7 @@
 //! Cross-platform OS capability traits and DTOs.
 
 use captr_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalSize};
+use captr_core::settings::{CaptureHotkeyPreset, ResolvedLanguage};
 use captr_core::window::WindowSnapshot;
 use raw_window_handle::RawWindowHandle;
 
@@ -171,6 +172,18 @@ pub trait WindowOverlayExt: Send + Sync {
     /// ensures pressing `Esc` always cancels the capture session without
     /// leaking the keystroke to the background app.
     fn set_capture_escape_enabled(&self, _enabled: bool) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    /// Re-registers the system-wide capture shortcut live (and updates the
+    /// menu-bar label) without restarting Captr.
+    fn set_capture_hotkey(&self, _preset: CaptureHotkeyPreset) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    /// Updates native OS shell labels (e.g. menu-bar dropdown items) live when
+    /// the user changes the display language.
+    fn set_shell_language(&self, _lang: ResolvedLanguage) -> Result<(), PlatformError> {
         Ok(())
     }
 }

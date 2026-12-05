@@ -6,6 +6,8 @@
 
 use std::sync::Arc;
 
+use captr_core::settings::{CaptureHotkeyPreset, ResolvedLanguage};
+
 use crate::error::PlatformError;
 use crate::traits::{
     ClipboardProvider, OcrEngine, PermissionChecker, ScreenCapturer, UiElementDetector,
@@ -79,19 +81,42 @@ pub fn default_services() -> Result<PlatformServices, PlatformError> {
 /// Initializes the menu-bar-only app policy, system tray, and event-driven
 /// global hotkey listener, pushing [`ShellEvent`]s immediately to `on_event`.
 pub fn init_platform_shell(
+    initial_hotkey: CaptureHotkeyPreset,
+    initial_language: ResolvedLanguage,
     on_event: impl Fn(ShellEvent) + Send + Sync + 'static,
 ) -> Result<PlatformShellHandle, PlatformError> {
     #[cfg(target_os = "macos")]
     {
-        let _macos_shell = crate::macos::init_macos_shell(Arc::new(on_event))?;
+        let _macos_shell =
+            crate::macos::init_macos_shell(initial_hotkey, initial_language, Arc::new(on_event))?;
         Ok(PlatformShellHandle { _macos_shell })
     }
 
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = on_event;
+        let _ = (initial_hotkey, initial_language, on_event);
         Err(PlatformError::Unimplemented(
             "platform shell not yet implemented for this OS",
         ))
     }
+}
+
+/// Returns the host machine's preferred UI locale (e.g. `"zh-Hans-CN"` or
+/// `"en-US"`).
+///
+/// On macOS, queries `NSLocale::preferredLanguages` so `.app` bundles launched
+/// from Finder/Spotlight accurately detect the system language even when shell
+/// `LANG`/`LC_ALL` variables are unset.
+#[must_use]
+pub fn system_locale() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(locale) = crate::macos::preferred_system_locale() {
+            return Some(locale);
+        }
+    }
+    std::env::var("LC_ALL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("LANG").ok().filter(|s| !s.is_empty()))
 }
