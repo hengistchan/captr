@@ -1,0 +1,157 @@
+//! Cross-platform OS capability traits and DTOs.
+
+use captr_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalSize};
+use captr_core::window::WindowSnapshot;
+use raw_window_handle::RawWindowHandle;
+
+use crate::error::PlatformError;
+
+/// A frozen RGBA8 frame captured from a single physical display.
+#[derive(Debug, Clone)]
+pub struct CapturedFrame {
+    /// Display that produced this frame.
+    pub display: DisplayInfo,
+    /// Native physical dimensions of the pixel buffer.
+    pub size: PhysicalSize,
+    /// Tightly packed RGBA8 pixel data (`size.width * size.height * 4` bytes).
+    pub rgba: Vec<u8>,
+}
+
+/// Captures frozen display frames at each display's native physical resolution.
+pub trait ScreenCapturer: Send + Sync {
+    /// Enumerates all currently active displays in top-left logical coordinates.
+    fn list_displays(&self) -> Result<Vec<DisplayInfo>, PlatformError>;
+
+    /// Captures all active displays synchronously or via blocking bridge before
+    /// overlay windows are displayed.
+    fn capture_all_displays(&self) -> Result<Vec<CapturedFrame>, PlatformError>;
+}
+
+/// Snapshots Z-ordered desktop window geometry at capture trigger time.
+pub trait WindowDetector: Send + Sync {
+    /// Returns a front-to-back snapshot of visible desktop windows.
+    fn snapshot_windows(&self) -> Result<WindowSnapshot, PlatformError>;
+}
+
+/// Optional UI-element detector (e.g. `AXUIElement` on macOS) for fine-grained
+/// Smart Snap when Accessibility permission is granted.
+pub trait UiElementDetector: Send + Sync {
+    /// Returns the bounding rectangle of the UI control under `global_point`,
+    /// or `None` if unavailable or permission is not granted.
+    fn hit_test_element(
+        &self,
+        global_point: LogicalPoint,
+    ) -> Result<Option<LogicalRect>, PlatformError>;
+}
+
+/// A recognized line or block of text returned by [`OcrEngine`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct OcrBlock {
+    /// Recognized text content.
+    pub text: String,
+    /// Normalized bounding box in `[0.0, 1.0]` relative to the cropped image
+    /// (top-left origin, Y downward).
+    pub normalized_bounds: LogicalRect,
+    /// Recognition confidence score in `[0.0, 1.0]`.
+    pub confidence: f32,
+}
+
+/// Offline OCR engine (e.g. Apple Vision `VNRecognizeTextRequest` on macOS).
+pub trait OcrEngine: Send + Sync {
+    /// Recognizes text in an RGBA8 image buffer.
+    fn recognize_rgba(
+        &self,
+        rgba: &[u8],
+        size: PhysicalSize,
+    ) -> Result<Vec<OcrBlock>, PlatformError>;
+}
+
+/// Writes captured images and recognized text to the OS clipboard.
+pub trait ClipboardProvider: Send + Sync {
+    /// Copies an RGBA8 image to the system clipboard.
+    fn write_image_rgba(&self, rgba: &[u8], size: PhysicalSize) -> Result<(), PlatformError>;
+
+    /// Copies UTF-8 plain text to the system clipboard.
+    fn write_text(&self, text: &str) -> Result<(), PlatformError>;
+}
+
+/// Platform-agnostic global hotkey specification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotkeySpec {
+    /// Human-readable accelerator label (e.g. `"Cmd+Shift+A"`).
+    pub label: String,
+}
+
+/// Registers and manages system-wide keyboard shortcuts.
+pub trait GlobalHotkeyManager {
+    /// Registers the primary capture hotkey and returns its opaque identifier.
+    fn register_capture_hotkey(&mut self) -> Result<u32, PlatformError>;
+
+    /// Non-blocking poll for whether the capture hotkey was triggered.
+    fn poll_capture_triggered(&self) -> bool;
+}
+
+/// Actions emitted by the system menu-bar / tray icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAction {
+    /// Trigger an immediate screenshot capture.
+    Capture,
+    /// Open the Preferences window.
+    OpenPreferences,
+    /// Quit Captr.
+    Quit,
+}
+
+/// Manages the menu-bar / system tray icon and its context menu.
+pub trait TrayManager {
+    /// Non-blocking poll for the next pending tray menu action.
+    fn poll_action(&self) -> Option<TrayAction>;
+}
+
+/// Window presentation modes applied through [`WindowOverlayExt`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayWindowMode {
+    /// Full-screen capture overlay above Dock, menu bar, and full-screen apps.
+    CaptureOverlay,
+    /// Borderless always-on-top floating Smart Pin window.
+    SmartPin {
+        /// When `true`, mouse events pass through to underlying windows.
+        click_through: bool,
+    },
+}
+
+/// Configures native OS window attributes (window level, Spaces behavior,
+/// click-through) without leaking OS types into `captr-app`.
+pub trait WindowOverlayExt: Send + Sync {
+    /// Applies overlay or Smart Pin behavior to an existing native window.
+    fn configure_window(
+        &self,
+        handle: RawWindowHandle,
+        mode: OverlayWindowMode,
+    ) -> Result<(), PlatformError>;
+}
+
+/// Current authorization status for a progressive OS permission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionStatus {
+    /// Permission is granted.
+    Granted,
+    /// Permission is not granted yet or was denied.
+    Denied,
+}
+
+/// Queries and requests OS privacy permissions progressively.
+pub trait PermissionChecker: Send + Sync {
+    /// Checks Screen Recording permission without blocking.
+    fn screen_recording_status(&self) -> PermissionStatus;
+
+    /// Requests Screen Recording permission (or guides user to System Settings).
+    fn request_screen_recording(&self) -> Result<(), PlatformError>;
+
+    /// Checks Accessibility permission (`AXUIElement`) **without** prompting.
+    fn accessibility_status(&self) -> PermissionStatus;
+
+    /// Explicitly prompts for Accessibility permission (called only when the
+    /// user enables UI-element Smart Snap in Preferences).
+    fn request_accessibility(&self) -> Result<(), PlatformError>;
+}

@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  core-pure-rust:
+    name: Pure Rust Core (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy captr-core
+        run: cargo clippy -p captr-core --all-targets -- -D warnings
+      - name: Test captr-core
+        run: cargo test -p captr-core
+      - name: Verify captr-core has zero GPUI or OS dependencies
+        run: |
+          TREE=$(cargo tree -p captr-core)
+          echo "$TREE"
+          if echo "$TREE" | grep -E "gpui|objc2|core-graphics|raw-window-handle"; then
+            echo "ERROR: captr-core must remain 100% pure Rust without GPUI or OS crates."
+            exit 1
+          fi
+
+  macos-workspace:
+    name: Workspace Check & Test (macOS)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test workspace
+        run: cargo test --workspace
+      - name: Check gpui-fast feature
+        run: cargo check --workspace --features gpui-fast

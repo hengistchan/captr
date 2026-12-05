@@ -1,0 +1,150 @@
+//! Optional UI-element Smart Snap via macOS Accessibility (`AXUIElement`).
+//!
+//! Silently returns `Ok(None)` whenever Accessibility permission has not been
+//! granted, ensuring zero unsolicited OS prompts and graceful degradation to
+//! window-level Smart Snap.
+
+use std::ffi::c_void;
+use std::ptr;
+
+use captr_core::coords::{LogicalPoint, LogicalRect};
+use objc2_core_foundation::{CFRetained, CFString, CGPoint, CGSize};
+
+use crate::error::PlatformError;
+use crate::macos::permissions::MacPermissionChecker;
+use crate::traits::{PermissionChecker, PermissionStatus, UiElementDetector};
+
+type AXError = i32;
+type AXValueType = u32;
+
+const AX_ERROR_SUCCESS: AXError = 0;
+const AX_VALUE_CGPOINT_TYPE: AXValueType = 1;
+const AX_VALUE_CGSIZE_TYPE: AXValueType = 2;
+
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn AXUIElementCreateSystemWide() -> *const c_void;
+    fn AXUIElementCopyElementAtPosition(
+        application: *const c_void,
+        x: f32,
+        y: f32,
+        element: *mut *const c_void,
+    ) -> AXError;
+    fn AXUIElementCopyAttributeValue(
+        element: *const c_void,
+        attribute: *const c_void,
+        value: *mut *const c_void,
+    ) -> AXError;
+    fn AXValueGetValue(value: *const c_void, value_type: AXValueType, out: *mut c_void) -> bool;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRelease(cf: *const c_void);
+}
+
+/// macOS [`UiElementDetector`] backed by `AXUIElementCopyElementAtPosition`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MacUiElementDetector;
+
+impl UiElementDetector for MacUiElementDetector {
+    fn hit_test_element(
+        &self,
+        global_point: LogicalPoint,
+    ) -> Result<Option<LogicalRect>, PlatformError> {
+        if MacPermissionChecker.accessibility_status() != PermissionStatus::Granted {
+            return Ok(None);
+        }
+
+        // SAFETY: `AXUIElementCreateSystemWide` returns a newly created CF object
+        // that we release via `CFRelease` before returning.
+        let system = unsafe { AXUIElementCreateSystemWide() };
+        if system.is_null() {
+            return Ok(None);
+        }
+
+        let mut element: *const c_void = ptr::null();
+        // SAFETY: `system` is non-null and `element` is a valid out-pointer.
+        let err = unsafe {
+            AXUIElementCopyElementAtPosition(
+                system,
+                global_point.x as f32,
+                global_point.y as f32,
+                &mut element,
+            )
+        };
+        // SAFETY: `system` was created by `AXUIElementCreateSystemWide`.
+        unsafe { CFRelease(system) };
+
+        if err != AX_ERROR_SUCCESS || element.is_null() {
+            return Ok(None);
+        }
+
+        let rect = read_element_frame(element);
+        // SAFETY: `element` was returned with +1 retain count by `AXUIElementCopyElementAtPosition`.
+        unsafe { CFRelease(element) };
+
+        Ok(rect.filter(|r| !r.is_empty()))
+    }
+}
+
+fn read_element_frame(element: *const c_void) -> Option<LogicalRect> {
+    let pos_attr = CFString::from_static_str("AXPosition");
+    let size_attr = CFString::from_static_str("AXSize");
+
+    let mut pos_val: *const c_void = ptr::null();
+    let mut size_val: *const c_void = ptr::null();
+
+    // SAFETY: `element` and `pos_attr` are valid CF objects; `pos_val` is an out-pointer.
+    let pos_ok = unsafe {
+        AXUIElementCopyAttributeValue(
+            element,
+            CFRetained::as_ptr(&pos_attr).as_ptr().cast(),
+            &mut pos_val,
+        ) == AX_ERROR_SUCCESS
+            && !pos_val.is_null()
+    };
+    if !pos_ok {
+        return None;
+    }
+
+    // SAFETY: `element` and `size_attr` are valid CF objects; `size_val` is an out-pointer.
+    let size_ok = unsafe {
+        AXUIElementCopyAttributeValue(
+            element,
+            CFRetained::as_ptr(&size_attr).as_ptr().cast(),
+            &mut size_val,
+        ) == AX_ERROR_SUCCESS
+            && !size_val.is_null()
+    };
+    if !size_ok {
+        // SAFETY: `pos_val` was retained by `AXUIElementCopyAttributeValue`.
+        unsafe { CFRelease(pos_val) };
+        return None;
+    }
+
+    let mut origin = CGPoint::default();
+    let mut size = CGSize::default();
+
+    // SAFETY: `pos_val` and `size_val` are valid `AXValueRef` objects; `origin`
+    // and `size` match `kAXValueCGPointType` and `kAXValueCGSizeType`.
+    let decoded = unsafe {
+        AXValueGetValue(
+            pos_val,
+            AX_VALUE_CGPOINT_TYPE,
+            ptr::from_mut(&mut origin).cast(),
+        ) && AXValueGetValue(
+            size_val,
+            AX_VALUE_CGSIZE_TYPE,
+            ptr::from_mut(&mut size).cast(),
+        )
+    };
+
+    // SAFETY: Both `pos_val` and `size_val` were retained by `AXUIElementCopyAttributeValue`.
+    unsafe {
+        CFRelease(pos_val);
+        CFRelease(size_val);
+    }
+
+    decoded.then(|| LogicalRect::new(origin.x, origin.y, size.width, size.height))
+}

@@ -1,0 +1,186 @@
+//! macOS 15+ native backend for `captr-platform`.
+//!
+//! Stage 1 implements:
+//! - Menu-bar-only activation policy (`NSApplicationActivationPolicy::Accessory`)
+//! - Global capture hotkey registration (`Cmd+Shift+4`-style / `Cmd+Shift+X`)
+//! - System menu-bar tray icon & menu (`Capture`, `Preferences`, `Quit`)
+//!
+//! Stage 2–4 will flesh out `ScreenCaptureKit`, `CGWindowList`, `AXUIElement`,
+//! `NSWindow` overlay/pin configuration, and Apple Vision OCR under this module.
+
+pub mod accessibility;
+pub mod capture;
+pub mod clipboard;
+pub mod overlay;
+pub mod permissions;
+pub mod windows;
+
+pub use accessibility::MacUiElementDetector;
+pub use capture::MacScreenCapturer;
+pub use clipboard::{MacClipboardProvider, encode_rgba_to_png, save_rgba_as_png};
+pub use overlay::MacWindowOverlayExt;
+pub use permissions::MacPermissionChecker;
+pub use windows::MacWindowDetector;
+
+use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager as NativeHotKeyManager};
+use objc2::MainThreadMarker;
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+
+use crate::error::PlatformError;
+use crate::traits::{GlobalHotkeyManager, TrayAction, TrayManager};
+
+/// Switches the current macOS process to menu-bar-only (`Accessory`) mode so
+/// no Dock icon appears even when running locally via `cargo run`.
+///
+/// Must be invoked on the macOS main thread.
+pub fn configure_menu_bar_only_app() -> Result<(), PlatformError> {
+    let mtm = MainThreadMarker::new().ok_or(PlatformError::NotMainThread)?;
+    let app = NSApplication::sharedApplication(mtm);
+    let applied = app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    if !applied {
+        tracing::warn!("macOS refused NSApplicationActivationPolicy::Accessory");
+    }
+    Ok(())
+}
+
+/// macOS global hotkey manager backed by `global-hotkey`.
+pub struct MacGlobalHotkeyManager {
+    manager: NativeHotKeyManager,
+    capture_hotkey_id: Option<u32>,
+}
+
+impl MacGlobalHotkeyManager {
+    /// Creates a new macOS global hotkey manager (must be created on the main thread).
+    pub fn new() -> Result<Self, PlatformError> {
+        let manager =
+            NativeHotKeyManager::new().map_err(|err| PlatformError::Hotkey(err.to_string()))?;
+        Ok(Self {
+            manager,
+            capture_hotkey_id: None,
+        })
+    }
+}
+
+impl GlobalHotkeyManager for MacGlobalHotkeyManager {
+    fn register_capture_hotkey(&mut self) -> Result<u32, PlatformError> {
+        // Default development capture shortcut: Cmd + Shift + X (avoids conflicting
+        // with macOS system Cmd + Shift + 4 during development; configurable in Stage 5).
+        let hotkey = HotKey::new(Some(Modifiers::META | Modifiers::SHIFT), Code::KeyX);
+        self.manager
+            .register(hotkey)
+            .map_err(|err| PlatformError::Hotkey(err.to_string()))?;
+        let id = hotkey.id();
+        self.capture_hotkey_id = Some(id);
+        tracing::info!(
+            hotkey_id = id,
+            "registered default capture hotkey Cmd+Shift+X"
+        );
+        Ok(id)
+    }
+
+    fn poll_capture_triggered(&self) -> bool {
+        let Some(expected_id) = self.capture_hotkey_id else {
+            return false;
+        };
+        let receiver = GlobalHotKeyEvent::receiver();
+        let mut triggered = false;
+        while let Ok(event) = receiver.try_recv() {
+            if event.id() == expected_id && event.state() == global_hotkey::HotKeyState::Pressed {
+                triggered = true;
+            }
+        }
+        triggered
+    }
+}
+
+/// macOS menu-bar tray icon and context menu manager.
+pub struct MacTrayManager {
+    _tray_icon: TrayIcon,
+    capture_id: MenuId,
+    preferences_id: MenuId,
+    quit_id: MenuId,
+}
+
+impl MacTrayManager {
+    /// Creates the Captr menu-bar status item and dropdown menu.
+    ///
+    /// Must be called on the macOS main thread after NSApplication is initialized.
+    pub fn new() -> Result<Self, PlatformError> {
+        let menu = Menu::new();
+        let capture_item = MenuItem::new("Capture Area (⌘⇧X)", true, None);
+        let preferences_item = MenuItem::new("Preferences…", true, None);
+        let separator = PredefinedMenuItem::separator();
+        let quit_item = MenuItem::new("Quit Captr", true, None);
+
+        let capture_id = capture_item.id().clone();
+        let preferences_id = preferences_item.id().clone();
+        let quit_id = quit_item.id().clone();
+
+        menu.append_items(&[&capture_item, &preferences_item, &separator, &quit_item])
+            .map_err(|err| PlatformError::Tray(err.to_string()))?;
+
+        let icon = build_template_icon()?;
+        let tray_icon = TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_tooltip("Captr — Fast Desktop Screenshot")
+            .with_icon_templated(icon)
+            .build()
+            .map_err(|err| PlatformError::Tray(err.to_string()))?;
+
+        Ok(Self {
+            _tray_icon: tray_icon,
+            capture_id,
+            preferences_id,
+            quit_id,
+        })
+    }
+}
+
+impl TrayManager for MacTrayManager {
+    fn poll_action(&self) -> Option<TrayAction> {
+        let receiver = MenuEvent::receiver();
+        while let Ok(event) = receiver.try_recv() {
+            if event.id == self.capture_id {
+                return Some(TrayAction::Capture);
+            }
+            if event.id == self.preferences_id {
+                return Some(TrayAction::OpenPreferences);
+            }
+            if event.id == self.quit_id {
+                return Some(TrayAction::Quit);
+            }
+        }
+        None
+    }
+}
+
+/// Builds a crisp 18x18 monochrome viewfinder template icon for the macOS menu bar.
+fn build_template_icon() -> Result<Icon, PlatformError> {
+    const SIZE: usize = 18;
+    let mut rgba = vec![0u8; SIZE * SIZE * 4];
+
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let on_border = (x == 2 || x == SIZE - 3) && (2..=SIZE - 3).contains(&y)
+                || (y == 2 || y == SIZE - 3) && (2..=SIZE - 3).contains(&x);
+            let corner_cut = ((6..=11).contains(&x) && (y == 2 || y == SIZE - 3))
+                || ((6..=11).contains(&y) && (x == 2 || x == SIZE - 3));
+            let center_cross = (x == 8 || x == 9) && (7..=10).contains(&y)
+                || (y == 8 || y == 9) && (7..=10).contains(&x);
+
+            if (on_border && !corner_cut) || center_cross {
+                let idx = (y * SIZE + x) * 4;
+                rgba[idx] = 0;
+                rgba[idx + 1] = 0;
+                rgba[idx + 2] = 0;
+                rgba[idx + 3] = 255;
+            }
+        }
+    }
+
+    Icon::from_rgba(rgba, SIZE as u32, SIZE as u32)
+        .map_err(|err| PlatformError::Tray(err.to_string()))
+}

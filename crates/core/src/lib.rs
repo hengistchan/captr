@@ -1,0 +1,12 @@
+//! Pure Rust domain logic for Captr.
+//!
+//! This crate intentionally has **zero** dependencies on GPUI or OS-specific
+//! frameworks so that all coordinate conversions, selection state machines,
+//! and Z-order hit-testing remain 100% unit-testable on any platform.
+
+pub mod capture;
+pub mod coords;
+pub mod error;
+pub mod image;
+pub mod selection;
+pub mod window;

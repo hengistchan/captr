@@ -1,0 +1,103 @@
+//! Progressive macOS privacy permission checks (Screen Recording & Accessibility).
+
+use std::ffi::c_void;
+use std::ptr;
+
+use objc2_core_foundation::{CFBoolean, CFDictionary, CFRetained, CFString};
+use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
+
+use crate::error::PlatformError;
+use crate::traits::{PermissionChecker, PermissionStatus};
+
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
+}
+
+/// macOS implementation of [`PermissionChecker`].
+///
+/// Follows Captr's progressive authorization policy:
+/// - Screen Recording is checked via `CGPreflightScreenCaptureAccess()` and
+///   requested only when capture is triggered.
+/// - Accessibility (`AXUIElement`) is checked silently (`prompt = false`) and
+///   only prompted when the user explicitly opts in via Settings.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MacPermissionChecker;
+
+impl PermissionChecker for MacPermissionChecker {
+    fn screen_recording_status(&self) -> PermissionStatus {
+        if CGPreflightScreenCaptureAccess() {
+            PermissionStatus::Granted
+        } else {
+            PermissionStatus::Denied
+        }
+    }
+
+    fn request_screen_recording(&self) -> Result<(), PlatformError> {
+        let granted = CGRequestScreenCaptureAccess();
+        if granted {
+            Ok(())
+        } else {
+            Err(PlatformError::PermissionDenied("Screen Recording"))
+        }
+    }
+
+    fn accessibility_status(&self) -> PermissionStatus {
+        if check_accessibility(false) {
+            PermissionStatus::Granted
+        } else {
+            PermissionStatus::Denied
+        }
+    }
+
+    fn request_accessibility(&self) -> Result<(), PlatformError> {
+        if check_accessibility(true) {
+            Ok(())
+        } else {
+            Err(PlatformError::PermissionDenied("Accessibility"))
+        }
+    }
+}
+
+fn check_accessibility(prompt: bool) -> bool {
+    let key = CFString::from_static_str("AXTrustedCheckOptionPrompt");
+    let value_opt: Option<&CFBoolean> = if prompt {
+        // SAFETY: `kCFBooleanTrue` is an immutable CoreFoundation global constant.
+        unsafe { objc2_core_foundation::kCFBooleanTrue }
+    } else {
+        // SAFETY: `kCFBooleanFalse` is an immutable CoreFoundation global constant.
+        unsafe { objc2_core_foundation::kCFBooleanFalse }
+    };
+    let Some(value) = value_opt else {
+        // SAFETY: Passing NULL checks trust status without prompting.
+        return unsafe { AXIsProcessTrustedWithOptions(ptr::null()) };
+    };
+
+    let keys: [*const c_void; 1] = [CFRetained::as_ptr(&key).as_ptr().cast()];
+    let values: [*const c_void; 1] = [ptr::from_ref(value).cast()];
+
+    // SAFETY: `keys` and `values` are valid CFType pointers of length 1 and we
+    // use standard CFType dictionary callbacks.
+    let dict = unsafe {
+        CFDictionary::new(
+            None,
+            keys.as_ptr().cast_mut(),
+            values.as_ptr().cast_mut(),
+            1,
+            &objc2_core_foundation::kCFTypeDictionaryKeyCallBacks,
+            &objc2_core_foundation::kCFTypeDictionaryValueCallBacks,
+        )
+    };
+
+    match dict {
+        Some(dict) => {
+            // SAFETY: `dict` is a valid retained `CFDictionary` containing the
+            // documented `AXTrustedCheckOptionPrompt` boolean entry.
+            unsafe { AXIsProcessTrustedWithOptions(CFRetained::as_ptr(&dict).as_ptr().cast()) }
+        }
+        None => {
+            // SAFETY: Passing NULL checks trust status without prompting.
+            unsafe { AXIsProcessTrustedWithOptions(ptr::null()) }
+        }
+    }
+}
