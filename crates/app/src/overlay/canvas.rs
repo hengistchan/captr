@@ -43,19 +43,15 @@ pub fn paint_annotations(
     for shape in shapes {
         match *shape {
             AnnotationShape::Mosaic { rect, block_size } => {
-                let step = f64::from(block_size.max(4));
+                let step = f64::from(block_size.max(6));
                 let mut y = rect.y;
                 while y < rect.max_y() {
                     let h = step.min(rect.max_y() - y);
                     let mut x = rect.x;
                     while x < rect.max_x() {
                         let w = step.min(rect.max_x() - x);
-                        let sample_pt = PhysicalPoint::new(
-                            ((x + w * 0.5) * scale).round() as i32,
-                            ((y + h * 0.5) * scale).round() as i32,
-                        );
-                        let color = sample_pixel(&frame.rgba, frame.size, sample_pt)
-                            .unwrap_or(RgbaColor::new(30, 30, 30, 255));
+                        let color =
+                            sample_block_average(&frame.rgba, frame.size, x, y, w, h, scale);
                         let cell_bounds = Bounds::new(
                             point(
                                 bounds.origin.x + px(x as f32),
@@ -274,7 +270,8 @@ pub fn paint_dimmed_mask_and_guides(
     }
 }
 
-/// Paints the magnified NxN pixel grid inside the circular pixel loupe.
+/// Paints the magnified NxN pixel grid clipped strictly inside a circular loupe
+/// with subtle pixel gridlines and a highlighted center reticle.
 pub fn paint_loupe_pixels(
     bounds: Bounds<Pixels>,
     grid: &[RgbaColor],
@@ -284,12 +281,28 @@ pub fn paint_loupe_pixels(
     if side == 0 || grid.len() < side * side {
         return;
     }
-    let cell_w = f32::from(bounds.size.width) / (side as f32);
-    let cell_h = f32::from(bounds.size.height) / (side as f32);
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    let cell_w = w / (side as f32);
+    let cell_h = h / (side as f32);
     let center = side / 2;
+    let cx = w * 0.5;
+    let cy = h * 0.5;
+    // Clip pixel cells strictly inside the circular border radius (accounting for
+    // half-cell diagonal) so no cell corner ever pokes outside the white loupe ring.
+    let radius = (cx.min(cy) - cell_w.max(cell_h) * 0.55 - 1.5).max(0.0);
+    let radius_sq = radius * radius;
 
     for row in 0..side {
         for col in 0..side {
+            let cell_cx = (col as f32 + 0.5) * cell_w;
+            let cell_cy = (row as f32 + 0.5) * cell_h;
+            let dx = cell_cx - cx;
+            let dy = cell_cy - cy;
+            if dx * dx + dy * dy > radius_sq {
+                continue;
+            }
+
             let color = grid[row * side + col];
             let cell_bounds = Bounds::new(
                 point(
@@ -301,7 +314,7 @@ pub fn paint_loupe_pixels(
             let (border_w, border_col) = if row == center && col == center {
                 (1.5, rgba(0x38BDF8FF))
             } else {
-                (0.0, rgba(0x00000000))
+                (0.5, rgba(0x00000028))
             };
             window.paint_quad(quad(
                 cell_bounds,
@@ -312,5 +325,47 @@ pub fn paint_loupe_pixels(
                 BorderStyle::Solid,
             ));
         }
+    }
+}
+
+fn sample_block_average(
+    rgba: &[u8],
+    size: PhysicalSize,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    scale: f64,
+) -> RgbaColor {
+    let mut sum_r: u32 = 0;
+    let mut sum_g: u32 = 0;
+    let mut sum_b: u32 = 0;
+    let mut count: u32 = 0;
+
+    // 3x3 stratified sample inside each mosaic block for accurate live blur preview.
+    for sy in [0.18, 0.5, 0.82] {
+        for sx in [0.18, 0.5, 0.82] {
+            let pt = PhysicalPoint::new(
+                ((x + w * sx) * scale).round() as i32,
+                ((y + h * sy) * scale).round() as i32,
+            );
+            if let Some(c) = sample_pixel(rgba, size, pt) {
+                sum_r += u32::from(c.r);
+                sum_g += u32::from(c.g);
+                sum_b += u32::from(c.b);
+                count += 1;
+            }
+        }
+    }
+
+    if let Some(nz) = std::num::NonZeroU32::new(count) {
+        RgbaColor::new(
+            (sum_r / nz) as u8,
+            (sum_g / nz) as u8,
+            (sum_b / nz) as u8,
+            255,
+        )
+    } else {
+        RgbaColor::new(30, 30, 30, 255)
     }
 }

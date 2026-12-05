@@ -8,8 +8,6 @@
 //!   conversion for GPUI `RenderImage`).
 //! - Spawns one borderless per-display overlay window per active monitor.
 
-mod overlay;
-
 use std::sync::Arc;
 
 use captr_platform::{
@@ -20,9 +18,9 @@ use gpui_kit::{App, AppContext, Bounds, WindowBounds, WindowKind, WindowOptions,
 use raw_window_handle::HasWindowHandle;
 use tracing_subscriber::EnvFilter;
 
-use crate::overlay::CaptureOverlayView;
-use crate::overlay::canvas::build_render_image;
-use crate::overlay::registry::OverlayWindowRegistry;
+use captr_app::overlay::CaptureOverlayView;
+use captr_app::overlay::canvas::build_render_image;
+use captr_app::overlay::registry::OverlayWindowRegistry;
 
 fn main() {
     init_tracing();

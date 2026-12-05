@@ -84,7 +84,8 @@ impl CaptureOverlayView {
         }
     }
 
-    pub(super) fn toggle_tool(&mut self, tool: AnnotationTool, cx: &mut Context<Self>) {
+    /// Toggles an inline annotation tool on or off (returns to `Select` when clicked again).
+    pub fn toggle_tool(&mut self, tool: AnnotationTool, cx: &mut Context<Self>) {
         if self.active_tool == tool {
             self.active_tool = AnnotationTool::Select;
         } else {
@@ -126,6 +127,10 @@ impl CaptureOverlayView {
     pub(super) fn show_toast(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         self.status_toast = Some(message.into());
         cx.notify();
+    }
+
+    fn clear_toast(&mut self) {
+        self.status_toast = None;
     }
 
     fn build_draft(&self, start: LogicalPoint, end: LogicalPoint) -> Option<AnnotationShape> {
@@ -202,6 +207,7 @@ impl CaptureOverlayView {
         if event.button != MouseButton::Left {
             return;
         }
+        self.clear_toast();
         self.focus_handle.focus(window, cx);
         let pos = LogicalPoint::new(
             f64::from(f32::from(event.position.x)),
@@ -421,16 +427,16 @@ impl Render for CaptureOverlayView {
             )
             .child(overlay_canvas);
 
-        // Pixel dimension ruler badge.
+        // Pixel dimension ruler badge with breathing room above top-left handle.
         if let Some(rect) = highlight
             && !rect.is_empty()
         {
             let phys_w = (rect.width * self.frame.display.scale_factor).round() as u32;
             let phys_h = (rect.height * self.frame.display.scale_factor).round() as u32;
-            let badge_y = if rect.y >= 30.0 {
-                rect.y as f32 - 26.0
+            let badge_y = if rect.y >= 36.0 {
+                rect.y as f32 - 32.0
             } else {
-                rect.y as f32 + 8.0
+                rect.y as f32 + 10.0
             };
             let badge_x = (rect.x as f32).clamp(8.0, (display_w - 130.0).max(8.0));
 
@@ -442,7 +448,9 @@ impl Render for CaptureOverlayView {
                     .px(px(8.0))
                     .py(px(3.0))
                     .rounded(px(6.0))
-                    .bg(rgba(0x111827D9))
+                    .bg(rgba(0x111827E6))
+                    .border_1()
+                    .border_color(rgba(0xFFFFFF24))
                     .text_color(rgba(0xF9FAFBFF))
                     .text_xs()
                     .child(format!("{phys_w} × {phys_h} px")),
@@ -541,14 +549,22 @@ impl Render for CaptureOverlayView {
                 div()
                     .absolute()
                     .top(px(18.0))
-                    .left(px((display_w * 0.5 - 120.0).max(12.0)))
-                    .px(px(12.0))
-                    .py(px(5.0))
-                    .rounded(px(999.0))
-                    .bg(rgba(0x111827E6))
-                    .text_color(rgba(0xF9FAFBFF))
-                    .text_xs()
-                    .child(toast.clone()),
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .px(px(14.0))
+                            .py(px(6.0))
+                            .rounded(px(999.0))
+                            .bg(rgba(0x111827E6))
+                            .border_1()
+                            .border_color(rgba(0xFFFFFF24))
+                            .text_color(rgba(0xF9FAFBFF))
+                            .text_xs()
+                            .child(toast.clone()),
+                    ),
             );
         }
 

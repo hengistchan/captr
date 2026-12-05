@@ -19,7 +19,8 @@ const PRESET_COLORS: [RgbaColor; 5] = [
     RgbaColor::new(248, 250, 252, 255), // White
 ];
 
-/// Renders the compact frosted-glass capsule toolbar beneath `selection`.
+/// Renders the compact frosted-glass capsule toolbar docked flush-right beneath
+/// `selection` (flipping cleanly above or inside when near screen edges).
 pub fn render_inline_toolbar(
     selection: LogicalRect,
     display_size: LogicalSize,
@@ -33,8 +34,17 @@ pub fn render_inline_toolbar(
         active_tool,
         AnnotationTool::Arrow | AnnotationTool::Rectangle
     );
-    let toolbar_size = LogicalSize::new(if show_style_row { 560.0 } else { 420.0 }, 40.0);
-    let origin = compute_toolbar_origin(selection, display_size, toolbar_size);
+    let toolbar_h = 40.0;
+    let est_w = if show_style_row { 520.0 } else { 370.0 };
+    let origin =
+        compute_toolbar_origin(selection, display_size, LogicalSize::new(est_w, toolbar_h));
+
+    // Pin the capsule's right edge flush with `selection.max_x()` (clamped to
+    // screen edges) so it aligns pixel-perfectly regardless of text width.
+    let right_edge = selection
+        .max_x()
+        .clamp(est_w + 8.0, (display_size.width - 8.0).max(est_w + 8.0));
+    let right_inset = (display_size.width - right_edge).max(8.0) as f32;
 
     let stroke_label = if style.stroke_width < 2.5 {
         "S"
@@ -47,7 +57,7 @@ pub fn render_inline_toolbar(
     let mut capsule = div()
         .id("captr-inline-toolbar")
         .absolute()
-        .left(px(origin.x as f32))
+        .right(px(right_inset))
         .top(px(origin.y as f32))
         .flex()
         .items_center()
@@ -55,9 +65,9 @@ pub fn render_inline_toolbar(
         .px(px(8.0))
         .py(px(5.0))
         .rounded(px(12.0))
-        .bg(rgba(0x111827D9))
+        .bg(rgba(0x111827E6))
         .border_1()
-        .border_color(rgba(0xFFFFFF2E))
+        .border_color(rgba(0xFFFFFF33))
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
@@ -117,14 +127,14 @@ pub fn render_inline_toolbar(
         .child(toolbar_divider())
         .child(toolbar_btn(
             "action-undo",
-            "↶",
+            "↩",
             false,
             can_undo,
             cx.listener(|this, _, _, cx| this.undo(cx)),
         ))
         .child(toolbar_btn(
             "action-redo",
-            "↷",
+            "↪",
             false,
             can_redo,
             cx.listener(|this, _, _, cx| this.redo(cx)),
@@ -158,10 +168,11 @@ pub fn render_inline_toolbar(
         .child(
             div()
                 .id("action-copy")
-                .px(px(10.0))
-                .py(px(4.0))
+                .px(px(12.0))
+                .py(px(5.0))
                 .rounded(px(8.0))
                 .bg(rgba(0x0284C7FF))
+                .hover(|s| s.bg(rgba(0x0EA5E9FF)))
                 .text_color(rgba(0xFFFFFFFF))
                 .text_xs()
                 .cursor_pointer()
@@ -178,12 +189,12 @@ fn toolbar_btn(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let bg = if active {
-        rgba(0x38BDF840)
+        rgba(0x38BDF848)
     } else {
         rgba(0x00000000)
     };
     let fg = if !enabled {
-        rgba(0x9CA3AF66)
+        rgba(0x9CA3AF4D)
     } else if active {
         rgba(0x7DD3FCFF)
     } else {
@@ -193,7 +204,7 @@ fn toolbar_btn(
     let mut el = div()
         .id(id)
         .px(px(8.0))
-        .py(px(4.0))
+        .py(px(5.0))
         .rounded(px(8.0))
         .bg(bg)
         .text_color(fg)
@@ -201,7 +212,10 @@ fn toolbar_btn(
         .child(label);
 
     if enabled {
-        el = el.cursor_pointer().on_click(on_click);
+        el = el
+            .cursor_pointer()
+            .hover(|s| s.bg(rgba(0xFFFFFF1A)))
+            .on_click(on_click);
     }
     el
 }
