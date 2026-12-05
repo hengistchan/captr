@@ -165,11 +165,14 @@ fn start_capture_session(
                 let reg = registry.clone();
                 let snap = Arc::clone(&window_snapshot);
                 let svc = services.clone();
+                let display_id = frame.display.id;
+                let display_bounds = frame.display.bounds;
                 match cx.open_window(options, |window, cx| {
                     if let Ok(handle) = HasWindowHandle::window_handle(window)
-                        && let Err(err) = svc
-                            .overlay
-                            .configure_window(handle.as_raw(), OverlayWindowMode::CaptureOverlay)
+                        && let Err(err) = svc.overlay.configure_window(
+                            handle.as_raw(),
+                            OverlayWindowMode::CaptureOverlay { display_bounds },
+                        )
                     {
                         tracing::error!(error = %err, "failed to configure native overlay window");
                     }
@@ -177,7 +180,7 @@ fn start_capture_session(
                         CaptureOverlayView::new(frame, render_image, snap, svc, reg, window, cx)
                     })
                 }) {
-                    Ok(handle) => registry.register(handle.into()),
+                    Ok(handle) => registry.register(display_id, handle.into()),
                     Err(err) => {
                         tracing::error!(error = %err, "failed to open per-display overlay window");
                     }

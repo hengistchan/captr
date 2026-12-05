@@ -109,10 +109,15 @@ pub trait TrayManager {
 }
 
 /// Window presentation modes applied through [`WindowOverlayExt`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum OverlayWindowMode {
-    /// Full-screen capture overlay above Dock, menu bar, and full-screen apps.
-    CaptureOverlay,
+    /// Full-screen capture overlay above Dock, menu bar, and full-screen apps,
+    /// explicitly snapped to `display_bounds` (global top-left logical points)
+    /// so macOS never shifts the window below the menu bar or notch.
+    CaptureOverlay {
+        /// Target display bounds in global top-left logical coordinates.
+        display_bounds: LogicalRect,
+    },
     /// Borderless always-on-top floating Smart Pin window.
     SmartPin {
         /// When `true`, mouse events pass through to underlying windows.

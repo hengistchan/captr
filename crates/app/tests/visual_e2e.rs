@@ -258,7 +258,10 @@ fn send_click(cx: &mut VisualTestAppContext, window: gpui_kit::AnyWindowHandle, 
 
 fn main() {
     #[cfg(target_os = "macos")]
-    e2e_overlay_visual_and_interaction_flows();
+    {
+        e2e_overlay_visual_and_interaction_flows();
+        e2e_multimonitor_loupe_exclusivity_and_fullscreen_toolbar();
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -288,7 +291,7 @@ fn e2e_overlay_visual_and_interaction_flows() {
         })
         .expect("open_offscreen_window should succeed")
         .into();
-    registry.register(window_handle);
+    registry.register(1, window_handle);
     cx.run_until_parked();
 
     // 1. Hover over an edge of a syntax bar inside the mock IDE window so the
@@ -367,4 +370,95 @@ fn e2e_overlay_visual_and_interaction_flows() {
     let (copied_size, copied_rgba) = copied.expect("Enter should copy composited RGBA image");
     assert_eq!(copied_size, PhysicalSize::new(620, 440));
     assert_eq!(copied_rgba.len(), 620 * 440 * 4);
+}
+
+#[cfg(target_os = "macos")]
+fn e2e_multimonitor_loupe_exclusivity_and_fullscreen_toolbar() {
+    let platform = gpui_kit::platform::current_platform(false);
+    let mut cx = VisualTestAppContext::new(platform);
+    cx.update(gpui_kit::init);
+
+    let (frame1, _) = synthetic_desktop_frame();
+    let mut frame2 = frame1.clone();
+    frame2.display.id = 2;
+    frame2.display.is_primary = false;
+    frame2.display.bounds.x = 1280.0;
+
+    // Full-screen window covering 100% of display 1 (1280 x 800).
+    let fullscreen_snapshot = Arc::new(WindowSnapshot::new(vec![WindowInfo {
+        id: 201,
+        owner_pid: 600,
+        owner_name: "Browser".to_string(),
+        title: "Full Screen Page".to_string(),
+        bounds: LogicalRect::new(0.0, 0.0, 1280.0, 800.0),
+        layer: 0,
+        is_on_screen: true,
+    }]));
+
+    let render1 = build_render_image(&frame1.rgba, frame1.size);
+    let render2 = build_render_image(&frame2.rgba, frame2.size);
+    let (services, _) = mock_services();
+    let registry = OverlayWindowRegistry::default();
+
+    let win1: gpui_kit::AnyWindowHandle = cx
+        .open_offscreen_window(size(px(1280.0), px(800.0)), |window, cx| {
+            cx.new(|cx| {
+                CaptureOverlayView::new(
+                    frame1,
+                    render1,
+                    Arc::clone(&fullscreen_snapshot),
+                    services.clone(),
+                    registry.clone(),
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("open display 1")
+        .into();
+    registry.register(1, win1);
+
+    let win2: gpui_kit::AnyWindowHandle = cx
+        .open_offscreen_window(size(px(1280.0), px(800.0)), |window, cx| {
+            cx.new(|cx| {
+                CaptureOverlayView::new(
+                    frame2,
+                    render2,
+                    Arc::clone(&fullscreen_snapshot),
+                    services,
+                    registry.clone(),
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("open display 2")
+        .into();
+    registry.register(2, win2);
+    cx.run_until_parked();
+
+    // Before pointer enters any display, neither display should claim active hover.
+    assert!(!registry.is_active_display(1));
+    assert!(!registry.is_active_display(2));
+
+    // Moving cursor onto display 1 activates only display 1.
+    send_move(&mut cx, win1, 500.0, 400.0);
+    assert!(registry.is_active_display(1));
+    assert!(!registry.is_active_display(2));
+
+    // Moving cursor onto display 2 transfers active ownership exclusively to display 2.
+    send_move(&mut cx, win2, 300.0, 300.0);
+    assert!(!registry.is_active_display(1));
+    assert!(registry.is_active_display(2));
+
+    // Move back to display 1 and click to lock the 100% full-screen window.
+    send_move(&mut cx, win1, 640.0, 400.0);
+    send_click(&mut cx, win1, 640.0, 400.0);
+    assert_eq!(registry.locked_display(), Some(1));
+
+    // Snapshot display 1 to visually confirm the inline toolbar docks cleanly
+    // INSIDE the bottom edge of the full-screen selection (never hidden below).
+    maybe_save_snapshot(&mut cx, win1, "04_fullscreen_toolbar_inside.png");
+    // Snapshot display 2 to confirm it stays cleanly dimmed with zero loupe.
+    maybe_save_snapshot(&mut cx, win2, "05_inactive_monitor_no_loupe.png");
 }

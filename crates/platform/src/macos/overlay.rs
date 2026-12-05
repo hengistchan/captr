@@ -1,10 +1,12 @@
 //! Native `NSWindow` overlay and Smart Pin configuration via `raw-window-handle`.
 
+use captr_core::coords::top_left_rect_to_appkit;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
-    NSColor, NSFloatingWindowLevel, NSScreenSaverWindowLevel, NSView, NSWindowCollectionBehavior,
-    NSWindowStyleMask,
+    NSColor, NSFloatingWindowLevel, NSScreen, NSScreenSaverWindowLevel, NSView,
+    NSWindowCollectionBehavior, NSWindowStyleMask,
 };
+use objc2_foundation::{NSPoint, NSRect, NSSize};
 use raw_window_handle::RawWindowHandle;
 
 use crate::error::PlatformError;
@@ -20,7 +22,7 @@ impl WindowOverlayExt for MacWindowOverlayExt {
         handle: RawWindowHandle,
         mode: OverlayWindowMode,
     ) -> Result<(), PlatformError> {
-        let _mtm = MainThreadMarker::new().ok_or(PlatformError::NotMainThread)?;
+        let mtm = MainThreadMarker::new().ok_or(PlatformError::NotMainThread)?;
 
         let RawWindowHandle::AppKit(appkit) = handle else {
             return Err(PlatformError::InvalidWindowHandle);
@@ -37,7 +39,7 @@ impl WindowOverlayExt for MacWindowOverlayExt {
         window.setBackgroundColor(Some(&clear));
 
         match mode {
-            OverlayWindowMode::CaptureOverlay => {
+            OverlayWindowMode::CaptureOverlay { display_bounds } => {
                 window.setHasShadow(false);
                 window.setLevel(NSScreenSaverWindowLevel);
                 window.setCollectionBehavior(
@@ -47,6 +49,22 @@ impl WindowOverlayExt for MacWindowOverlayExt {
                         | NSWindowCollectionBehavior::IgnoresCycle,
                 );
                 window.setIgnoresMouseEvents(false);
+
+                // Explicitly snap the NSWindow frame to the full physical display
+                // bounds in AppKit coordinates AFTER applying Borderless +
+                // NSScreenSaverWindowLevel so macOS never pushes the overlay down
+                // below the menu bar or notch.
+                let screens = NSScreen::screens(mtm);
+                if let Some(primary) = screens.firstObject() {
+                    let primary_height = primary.frame().size.height;
+                    let appkit_rect = top_left_rect_to_appkit(display_bounds, primary_height);
+                    let ns_frame = NSRect::new(
+                        NSPoint::new(appkit_rect.x, appkit_rect.y),
+                        NSSize::new(appkit_rect.width, appkit_rect.height),
+                    );
+                    window.setFrame_display(ns_frame, true);
+                }
+
                 window.makeKeyAndOrderFront(None);
             }
             OverlayWindowMode::SmartPin { click_through } => {

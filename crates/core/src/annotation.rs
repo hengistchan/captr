@@ -162,9 +162,10 @@ pub fn compute_toolbar_origin(
     } else if above_y >= EDGE_MARGIN {
         above_y
     } else {
-        // Full-height selection fallback: dock inside the bottom edge of the selection.
-        let inside_y = selection.max_y() - toolbar_size.height - 12.0;
-        let max_y = (display_size.height - toolbar_size.height - EDGE_MARGIN).max(EDGE_MARGIN);
+        // Full-height or bottom-touching selection fallback: dock comfortably
+        // inside the bottom edge of the selection so it is never hidden off-screen.
+        let inside_y = selection.max_y().min(display_size.height) - toolbar_size.height - 20.0;
+        let max_y = (display_size.height - toolbar_size.height - 16.0).max(EDGE_MARGIN);
         inside_y.clamp(EDGE_MARGIN, max_y)
     };
 

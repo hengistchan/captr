@@ -46,6 +46,7 @@ pub struct CaptureOverlayView {
     draft_shape: Option<AnnotationShape>,
     focus_handle: FocusHandle,
     registry: OverlayWindowRegistry,
+    pointer_seen: bool,
     status_toast: Option<String>,
 }
 
@@ -80,6 +81,7 @@ impl CaptureOverlayView {
             draft_shape: None,
             focus_handle,
             registry,
+            pointer_seen: false,
             status_toast: None,
         }
     }
@@ -171,9 +173,28 @@ impl CaptureOverlayView {
             f64::from(f32::from(event.position.y)),
         );
 
+        let display_id = self.frame.display.id;
+        let newly_active = !self.pointer_seen || !self.registry.is_active_display(display_id);
+        self.pointer_seen = true;
+        if newly_active {
+            let registry = self.registry.clone();
+            cx.defer(move |cx| {
+                registry.set_active_display(display_id, cx);
+            });
+        }
+
         if let Some(origin) = self.draft_origin {
             self.draft_shape = self.build_draft(origin, pos);
             cx.notify();
+            return;
+        }
+
+        // If another display owns a locked selection, stay quietly dimmed.
+        if self
+            .registry
+            .locked_display()
+            .is_some_and(|locked| locked != display_id)
+        {
             return;
         }
 
@@ -190,7 +211,8 @@ impl CaptureOverlayView {
         self.session
             .on_pointer_move(pos, &self.window_snapshot, Some(self.own_pid), None);
 
-        if self.session.cursor_physical() != prev_phys
+        if newly_active
+            || self.session.cursor_physical() != prev_phys
             || self.session.hovered_snap() != prev_snap
             || self.session.selection() != prev_sel
         {
@@ -246,6 +268,13 @@ impl CaptureOverlayView {
         }
 
         self.session.on_pointer_up(pos);
+        if self.session.phase() == CapturePhase::Selected {
+            let display_id = self.frame.display.id;
+            let registry = self.registry.clone();
+            cx.defer(move |cx| {
+                registry.set_locked_display(display_id, cx);
+            });
+        }
         cx.notify();
     }
 
@@ -354,25 +383,51 @@ impl Focusable for CaptureOverlayView {
 }
 
 impl Render for CaptureOverlayView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let display_w = self.frame.display.bounds.width as f32;
-        let display_h = self.frame.display.bounds.height as f32;
-        let display_size = LogicalSize::new(
-            self.frame.display.bounds.width,
-            self.frame.display.bounds.height,
-        );
-        let highlight = self.session.active_highlight_rect();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let viewport_w = f64::from(f32::from(viewport.width));
+        let viewport_h = f64::from(f32::from(viewport.height));
+        let display_w = if viewport_w > 1.0 {
+            viewport_w.min(self.frame.display.bounds.width) as f32
+        } else {
+            self.frame.display.bounds.width as f32
+        };
+        let display_h = if viewport_h > 1.0 {
+            viewport_h.min(self.frame.display.bounds.height) as f32
+        } else {
+            self.frame.display.bounds.height as f32
+        };
+        let display_size = LogicalSize::new(f64::from(display_w), f64::from(display_h));
+
+        let display_id = self.frame.display.id;
+        let another_display_locked = self
+            .registry
+            .locked_display()
+            .is_some_and(|locked| locked != display_id);
+        let is_active_hover = !another_display_locked
+            && self.pointer_seen
+            && self.registry.is_active_display(display_id);
+
         let is_selected = self.session.phase() == CapturePhase::Selected
             || matches!(
                 self.session.phase(),
                 CapturePhase::MovingSelection { .. } | CapturePhase::ResizingSelection { .. }
             );
+        let highlight =
+            if is_selected || matches!(self.session.phase(), CapturePhase::DraggingNew { .. }) {
+                self.session.active_highlight_rect()
+            } else if is_active_hover {
+                self.session.hovered_snap()
+            } else {
+                None
+            };
         let show_handles = is_selected && self.active_tool == AnnotationTool::Select;
 
-        let show_loupe = matches!(
-            self.session.phase(),
-            CapturePhase::HoverSnap | CapturePhase::DraggingNew { .. }
-        );
+        // Only render the circular pixel loupe on the single monitor currently
+        // under the cursor (never on idle secondary displays).
+        let show_loupe = !another_display_locked
+            && ((self.session.phase() == CapturePhase::HoverSnap && is_active_hover)
+                || matches!(self.session.phase(), CapturePhase::DraggingNew { .. }));
         let cursor = self.session.cursor();
         let cursor_phys = self.session.cursor_physical();
         let hovered_color =
