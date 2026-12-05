@@ -19,7 +19,7 @@ use captr_platform::{OverlayWindowMode, PlatformServices};
 use gpui_kit::{
     AnimationExt, App, AppContext, AsyncApp, Bounds, ClickEvent, Context, DisplayId, FocusHandle,
     Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Render, RenderImage, ScrollEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, PinchEvent, Render, RenderImage, ScrollEvent,
     StatefulInteractiveElement, Styled, Window, WindowBackgroundAppearance, WindowBounds,
     WindowKind, WindowOptions, canvas as gpui_canvas, div, img, point, px, rgba, size, svg,
 };
@@ -489,6 +489,14 @@ impl SmartPinView {
         }
     }
 
+    fn on_pinch(&mut self, event: &PinchEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let delta = f64::from(event.delta);
+        if delta.abs() < 1e-4 {
+            return;
+        }
+        self.apply_zoom(|pin| pin.zoom_by_pinch(delta), cx);
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let cmd = event.keystroke.modifiers.platform;
@@ -575,12 +583,6 @@ impl Render for SmartPinView {
             root = root.cursor_text();
         }
         root = root
-            .border_1()
-            .border_color(if self.state.is_click_through() {
-                rgba(surface::PIN_PASS_THROUGH_BORDER)
-            } else {
-                rgba(surface::PIN_BORDER)
-            })
             .on_hover(cx.listener(|this, hovered, _, cx| {
                 let mut changed = false;
                 if this.hovered != *hovered {
@@ -600,13 +602,29 @@ impl Render for SmartPinView {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll(cx.listener(Self::on_scroll))
+            .on_pinch(cx.listener(Self::on_pinch))
             .on_key_down(cx.listener(Self::on_key_down))
             .child(
                 img(self.render_image.clone())
                     .absolute()
                     .inset_0()
                     .w(px(w))
-                    .h(px(h)),
+                    .h(px(h))
+                    .rounded(px(metrics::PIN_WINDOW_RADIUS)),
+            )
+            // Paint the 1px hairline border ON TOP of the edge-to-edge rounded image
+            // so `border_1()` never insets the image or exposes a dark 1px gap.
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(metrics::PIN_WINDOW_RADIUS))
+                    .border_1()
+                    .border_color(if self.state.is_click_through() {
+                        rgba(surface::PIN_PASS_THROUGH_BORDER)
+                    } else {
+                        rgba(surface::PIN_BORDER)
+                    }),
             );
 
         if let Some(ocr) = ocr_snapshot {

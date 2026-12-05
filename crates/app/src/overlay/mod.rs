@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use captr_core::annotation::{
     AnnotationShape, AnnotationStack, AnnotationStyle, AnnotationTool, MosaicDrawMode, MosaicStyle,
-    composite_annotations,
+    composite_annotations, compute_loupe_layout,
 };
 use captr_core::capture::{CapturePhase, CaptureSessionState};
 use captr_core::coords::{LogicalPoint, LogicalRect, LogicalSize};
@@ -28,8 +28,8 @@ use gpui_kit::{
 };
 
 use self::canvas::{
-    build_render_image, pack_rgba, paint_annotations, paint_dimmed_mask_and_guides,
-    paint_loupe_pixels, paint_ocr_layer,
+    build_loupe_render_image, build_render_image, pack_rgba, paint_annotations,
+    paint_dimmed_mask_and_guides, paint_ocr_layer,
 };
 use self::registry::OverlayWindowRegistry;
 use self::toolbar::render_inline_toolbar;
@@ -37,7 +37,7 @@ use crate::i18n::{fmt_copied_hex, fmt_copied_text, fmt_ocr_ready, resolve_langua
 use crate::pin::registry::PinWindowRegistry;
 use crate::pin::spawn_smart_pin;
 use crate::settings::SharedSettings;
-use crate::tokens::surface;
+use crate::tokens::{floating_capsule_shadow, surface};
 
 const TOAST_AUTO_DISMISS_MS: u64 = 1_800;
 const UI_ELEMENT_PROBE_INTERVAL: Duration = Duration::from_millis(32);
@@ -1127,49 +1127,42 @@ impl Render for CaptureOverlayView {
             );
         }
 
-        // Circular pixel loupe + HEX/RGB readout while hovering or dragging.
+        // Circular pixel loupe + monospace HEX/coordinate pill while hovering or dragging.
         if show_loupe && !loupe_grid.is_empty() {
             const LOUPE_SIZE: f32 = 110.0;
-            const OFFSET: f32 = 22.0;
-            let loupe_x = if cursor.x as f32 + OFFSET + LOUPE_SIZE + 16.0 > display_w {
-                (cursor.x as f32 - OFFSET - LOUPE_SIZE).max(8.0)
-            } else {
-                cursor.x as f32 + OFFSET
-            };
-            let loupe_y = if cursor.y as f32 + OFFSET + LOUPE_SIZE + 52.0 > display_h {
-                (cursor.y as f32 - OFFSET - LOUPE_SIZE - 44.0).max(8.0)
-            } else {
-                cursor.y as f32 + OFFSET
-            };
+            const PILL_GAP: f32 = 5.0;
+            const WIDGET_W: f64 = 148.0;
+            const WIDGET_H: f64 = 110.0 + 5.0 + 24.0;
 
-            let loupe_canvas = gpui_canvas(
-                |_, _, _| (),
-                move |bounds, _, window, _| {
-                    paint_loupe_pixels(bounds, &loupe_grid, 11, window);
-                },
-            )
-            .w(px(LOUPE_SIZE))
-            .h(px(LOUPE_SIZE));
+            let loupe_layout =
+                compute_loupe_layout(cursor, display_size, LogicalSize::new(WIDGET_W, WIDGET_H));
+            let loupe_img = build_loupe_render_image(&loupe_grid, 11, 220);
 
             root = root.child(
                 div()
                     .absolute()
-                    .left(px(loupe_x))
-                    .top(px(loupe_y))
+                    .left(px(loupe_layout.rect.x as f32))
+                    .top(px(loupe_layout.rect.y as f32))
+                    .w(px(WIDGET_W as f32))
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(PILL_GAP))
                     .child(
                         div()
                             .w(px(LOUPE_SIZE))
                             .h(px(LOUPE_SIZE))
-                            .rounded(px(LOUPE_SIZE * 0.5))
+                            .rounded_full()
                             .overflow_hidden()
                             .border_2()
-                            .border_color(rgba(0xFFFFFFFF))
-                            .bg(rgba(0x000000FF))
-                            .child(loupe_canvas),
+                            .border_color(rgba(0xFFFFFFEB))
+                            .shadow(floating_capsule_shadow())
+                            .child(
+                                img(loupe_img)
+                                    .w(px(LOUPE_SIZE - 4.0))
+                                    .h(px(LOUPE_SIZE - 4.0))
+                                    .rounded_full(),
+                            ),
                     )
                     .child(
                         div()
@@ -1182,17 +1175,21 @@ impl Render for CaptureOverlayView {
                             .bg(rgba(surface::BG))
                             .border_1()
                             .border_color(rgba(surface::HAIRLINE))
+                            .shadow(floating_capsule_shadow())
+                            .font_family("Menlo")
                             .text_color(rgba(surface::INK_PRIMARY))
-                            .text_xs()
+                            .text_size(px(11.0))
                             .child(
                                 div()
-                                    .w(px(10.0))
-                                    .h(px(10.0))
+                                    .w(px(9.0))
+                                    .h(px(9.0))
                                     .rounded(px(2.0))
-                                    .bg(rgba(pack_rgba(hovered_color))),
+                                    .bg(rgba(pack_rgba(hovered_color)))
+                                    .border_1()
+                                    .border_color(rgba(0xFFFFFF2E)),
                             )
                             .child(format!(
-                                "{}  ({}, {})",
+                                "{} ({}, {})",
                                 hovered_color.to_hex(),
                                 cursor_phys.x,
                                 cursor_phys.y

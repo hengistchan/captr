@@ -10,7 +10,8 @@
 //! - 150ms fast-out entrance and 140ms fast-out secondary sub-pill reveal
 
 use captr_core::annotation::{
-    AnnotationStyle, AnnotationTool, MosaicDrawMode, MosaicStyle, compute_toolbar_origin,
+    AnnotationStyle, AnnotationTool, MosaicDrawMode, MosaicStyle, ToolbarPlacement,
+    compute_toolbar_layout,
 };
 use captr_core::coords::{LogicalRect, LogicalSize};
 use captr_core::image::RgbaColor;
@@ -23,7 +24,7 @@ use gpui_kit::{
 use super::CaptureOverlayView;
 use super::canvas::pack_rgba;
 use crate::i18n::{fmt_copy_count, strings};
-use crate::tokens::{fast_out_animation, metrics, motion, surface};
+use crate::tokens::{fast_out_animation, floating_capsule_shadow, metrics, motion, surface};
 
 const PRESET_COLORS: [RgbaColor; 5] = [
     RgbaColor::new(239, 68, 68, 255),   // Red
@@ -60,16 +61,10 @@ pub fn render_inline_toolbar(
     let has_subbar = show_style_subbar || show_mosaic_subbar;
 
     let toolbar_h = f64::from(metrics::CAPSULE_BTN_SIZE + metrics::CAPSULE_PAD * 2.0 + 2.0);
-    let est_w = 380.0;
-    let origin =
-        compute_toolbar_origin(selection, display_size, LogicalSize::new(est_w, toolbar_h));
-
-    // Pin the capsule's right edge flush with `selection.max_x()` (clamped to
-    // screen edges) so the main bar never jumps horizontally when switching tools.
-    let right_edge = selection
-        .max_x()
-        .clamp(est_w + 8.0, (display_size.width - 8.0).max(est_w + 8.0));
-    let right_inset = (display_size.width - right_edge).max(8.0) as f32;
+    let primary_size = LogicalSize::new(384.0, toolbar_h);
+    let secondary_size = LogicalSize::new(280.0, toolbar_h);
+    let layout = compute_toolbar_layout(selection, display_size, primary_size, secondary_size);
+    let subbar_below = layout.placement == ToolbarPlacement::BelowSelection;
 
     let copy_label = if ocr_active && ocr_has_results {
         if ocr_selected_count > 0 {
@@ -91,6 +86,7 @@ pub fn render_inline_toolbar(
         .bg(rgba(surface::BG))
         .border_1()
         .border_color(rgba(surface::HAIRLINE))
+        .shadow(floating_capsule_shadow())
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
@@ -153,7 +149,7 @@ pub fn render_inline_toolbar(
             div()
                 .id("action-copy")
                 .h(px(metrics::CAPSULE_BTN_SIZE))
-                .px(px(11.0))
+                .px(px(9.0))
                 .rounded(px(metrics::CAPSULE_INNER_RADIUS))
                 .bg(rgba(surface::CTA_BG))
                 .hover(|s| s.bg(rgba(surface::CTA_HOVER_BG)))
@@ -180,18 +176,18 @@ pub fn render_inline_toolbar(
                 .child(copy_label),
         );
 
-    let subbar_below = origin.y + toolbar_h + 46.0 <= display_size.height - 8.0;
+    let stack_top = if has_subbar && !subbar_below {
+        layout.secondary.y
+    } else {
+        layout.primary.y
+    };
     let mut stack = div()
         .absolute()
-        .right(px(right_inset))
-        .top(px(if has_subbar && !subbar_below {
-            (origin.y - toolbar_h - 6.0).max(8.0) as f32
-        } else {
-            origin.y as f32
-        }))
+        .left(px(layout.primary.x as f32))
+        .top(px(stack_top as f32))
         .flex()
         .flex_col()
-        .items_end()
+        .items_start()
         .gap(px(6.0));
 
     let subbar_el = if show_style_subbar {
@@ -349,6 +345,7 @@ fn subbar_shell(id: &'static str) -> gpui_kit::Stateful<gpui_kit::Div> {
         .bg(rgba(surface::BG))
         .border_1()
         .border_color(rgba(surface::HAIRLINE))
+        .shadow(floating_capsule_shadow())
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
@@ -394,12 +391,6 @@ fn toolbar_mosaic_btn(
         .justify_center()
         .rounded(px(metrics::CAPSULE_INNER_RADIUS))
         .bg(bg)
-        .border_1()
-        .border_color(if active {
-            rgba(surface::HAIRLINE_ACTIVE)
-        } else {
-            rgba(0x00000000)
-        })
         .cursor_pointer()
         .hover(|s| s.bg(rgba(surface::HOVER_BG)))
         .active(|s| s.bg(rgba(surface::PRESS_BG)))
@@ -436,12 +427,6 @@ fn toolbar_icon_btn(
         .justify_center()
         .rounded(px(metrics::CAPSULE_INNER_RADIUS))
         .bg(bg)
-        .border_1()
-        .border_color(if active {
-            rgba(surface::HAIRLINE_ACTIVE)
-        } else {
-            rgba(0x00000000)
-        })
         .child(svg().path(icon_path).size(px(15.0)).text_color(fg));
 
     if enabled {
@@ -481,12 +466,6 @@ fn toolbar_icon_label_btn(
         .gap(px(5.0))
         .rounded(px(metrics::CAPSULE_INNER_RADIUS))
         .bg(bg)
-        .border_1()
-        .border_color(if active {
-            rgba(surface::HAIRLINE_ACTIVE)
-        } else {
-            rgba(0x00000000)
-        })
         .hover(|s| s.bg(rgba(surface::HOVER_BG)))
         .active(|s| s.bg(rgba(surface::PRESS_BG)))
         .text_color(fg)
@@ -526,12 +505,6 @@ fn toolbar_text_btn(
         .justify_center()
         .rounded(px(metrics::CAPSULE_INNER_RADIUS))
         .bg(bg)
-        .border_1()
-        .border_color(if active {
-            rgba(surface::HAIRLINE_ACTIVE)
-        } else {
-            rgba(0x00000000)
-        })
         .text_color(fg)
         .text_xs()
         .child(label);

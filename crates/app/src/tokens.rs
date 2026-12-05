@@ -11,7 +11,7 @@
 
 use std::time::Duration;
 
-use gpui_kit::Animation;
+use gpui_kit::{Animation, BoxShadow, point, px, rgba};
 
 /// Neutral monochrome surface palette for floating dark macOS chrome.
 pub mod surface {
@@ -19,8 +19,8 @@ pub mod surface {
     pub const BG: u32 = 0x18181BEB;
     /// Subtle translucent trigger surface (`#18181B` @ 72% alpha).
     pub const BG_SUBTLE: u32 = 0x18181BB8;
-    /// 1px outer hairline highlight (`white` @ 13% alpha).
-    pub const HAIRLINE: u32 = 0xFFFFFF21;
+    /// 1px outer hairline highlight (`white` @ 14% alpha).
+    pub const HAIRLINE: u32 = 0xFFFFFF24;
     /// 1px inner active hairline (`white` @ 16% alpha).
     pub const HAIRLINE_ACTIVE: u32 = 0xFFFFFF29;
     /// 1px vertical toolbar divider (`white` @ 12% alpha).
@@ -39,17 +39,17 @@ pub mod surface {
     pub const HOVER_BG: u32 = 0xFFFFFF17;
     /// Tactile `:active` press fill (`white` @ 18% alpha).
     pub const PRESS_BG: u32 = 0xFFFFFF2E;
-    /// Selected tool fill (`white` @ 14% alpha).
-    pub const ACTIVE_BG: u32 = 0xFFFFFF24;
+    /// Selected tool fill (`white` @ 16% alpha).
+    pub const ACTIVE_BG: u32 = 0xFFFFFF29;
 
-    /// High-contrast inverted primary CTA surface (`#F4F4F5`, >15:1 contrast).
-    pub const CTA_BG: u32 = 0xF4F4F5FF;
-    /// Primary CTA hover surface (`#FFFFFF`).
-    pub const CTA_HOVER_BG: u32 = 0xFFFFFFFF;
-    /// Primary CTA `:active` press surface (`#D4D4D8`).
-    pub const CTA_PRESS_BG: u32 = 0xD4D4D8FF;
-    /// Primary CTA ink (`#111113`).
-    pub const CTA_INK: u32 = 0x111113FF;
+    /// Restrained macOS system blue primary CTA surface (`#0A84FF`).
+    pub const CTA_BG: u32 = 0x0A84FFFF;
+    /// Primary CTA hover surface (`#2292FF`).
+    pub const CTA_HOVER_BG: u32 = 0x2292FFFF;
+    /// Primary CTA `:active` press surface (`#0071E3`).
+    pub const CTA_PRESS_BG: u32 = 0x0071E3FF;
+    /// Primary CTA pure white ink (`#FFFFFF`).
+    pub const CTA_INK: u32 = 0xFFFFFFFF;
 
     /// Neutral 1px Smart Pin outer hairline (`white` @ 16% alpha).
     pub const PIN_BORDER: u32 = 0xFFFFFF29;
@@ -61,9 +61,9 @@ pub mod surface {
 pub mod metrics {
     /// Capture capsule inner padding (`4px`).
     pub const CAPSULE_PAD: f32 = 4.0;
-    /// Capture capsule inner button radius (`8px`).
-    pub const CAPSULE_INNER_RADIUS: f32 = 8.0;
-    /// Capture capsule outer radius (`8 + 4 = 12px`).
+    /// Capture capsule inner button radius (`6px`).
+    pub const CAPSULE_INNER_RADIUS: f32 = 6.0;
+    /// Capture capsule outer radius (`6 + 4 = 10px`).
     pub const CAPSULE_OUTER_RADIUS: f32 = CAPSULE_INNER_RADIUS + CAPSULE_PAD;
     /// Capture capsule desktop button size (`30×30px`, within 28–32px range).
     pub const CAPSULE_BTN_SIZE: f32 = 30.0;
@@ -86,10 +86,31 @@ pub mod metrics {
 pub mod motion {
     /// Inline capture capsule entrance duration (`150ms`).
     pub const TOOLBAR_ENTER_MS: u64 = 150;
-    /// Secondary attribute strip (colors / mosaic modes) reveal duration (`140ms`).
-    pub const SUBBAR_ENTER_MS: u64 = 140;
+    /// Secondary attribute strip (colors / mosaic modes) reveal duration (`120ms`).
+    pub const SUBBAR_ENTER_MS: u64 = 120;
     /// Smart Pin micro-toolbar entrance duration (`140ms`).
     pub const PIN_MENU_ENTER_MS: u64 = 140;
+}
+
+/// Soft diffused dark drop shadow giving floating capsules crisp depth over dark wallpapers.
+#[must_use]
+pub fn floating_capsule_shadow() -> Vec<BoxShadow> {
+    vec![
+        BoxShadow {
+            color: rgba(0x00000073).into(),
+            offset: point(px(0.0), px(8.0)),
+            blur_radius: px(20.0),
+            spread_radius: px(0.0),
+            inset: false,
+        },
+        BoxShadow {
+            color: rgba(0x00000040).into(),
+            offset: point(px(0.0), px(2.0)),
+            blur_radius: px(6.0),
+            spread_radius: px(0.0),
+            inset: false,
+        },
+    ]
 }
 
 /// Strong quartic fast-out easing curve approximating `cubic-bezier(0.23, 1, 0.32, 1)`.

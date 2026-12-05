@@ -204,7 +204,7 @@ pub fn paint_dimmed_mask_and_guides(
                 sel_bounds,
                 0.0,
                 rgba(0x00000000),
-                2.0,
+                1.0,
                 border_color,
                 BorderStyle::Solid,
             ));
@@ -222,8 +222,25 @@ pub fn paint_dimmed_mask_and_guides(
                     (x1, y2),
                     (x1, cy_pt),
                 ];
-                const R: f32 = 4.5;
+                const R: f32 = 3.5;
                 for (hx, hy) in handles {
+                    // Subtle drop shadow halo behind each anchor dot.
+                    let shadow_bounds = Bounds::new(
+                        point(
+                            bounds.origin.x + px(hx - R - 0.5),
+                            bounds.origin.y + px(hy - R + 0.75),
+                        ),
+                        size(px((R + 0.5) * 2.0), px((R + 0.5) * 2.0)),
+                    );
+                    window.paint_quad(quad(
+                        shadow_bounds,
+                        R + 0.5,
+                        rgba(0x0000004D),
+                        0.0,
+                        rgba(0x00000000),
+                        BorderStyle::Solid,
+                    ));
+
                     let handle_bounds = Bounds::new(
                         point(bounds.origin.x + px(hx - R), bounds.origin.y + px(hy - R)),
                         size(px(R * 2.0), px(R * 2.0)),
@@ -232,7 +249,7 @@ pub fn paint_dimmed_mask_and_guides(
                         handle_bounds,
                         R,
                         rgba(0xFFFFFFFF),
-                        1.5,
+                        1.0,
                         rgba(0x0284C7FF),
                         BorderStyle::Solid,
                     ));
@@ -242,62 +259,91 @@ pub fn paint_dimmed_mask_and_guides(
     }
 }
 
-/// Paints the magnified NxN pixel grid clipped strictly inside a circular loupe
-/// with subtle pixel gridlines and a highlighted center reticle.
-pub fn paint_loupe_pixels(
-    bounds: Bounds<Pixels>,
+/// Builds a Retina-sharp, analytically circular-clipped BGRA [`RenderImage`]
+/// for the pixel magnifier (loupe), completely eliminating staircase octagon
+/// gaps and baking in subtle pixel gridlines plus a dual-ring (`1pt` outer
+/// black + `1pt` inner white) center reticle visible on any background.
+#[must_use]
+pub fn build_loupe_render_image(
     grid: &[RgbaColor],
     side: usize,
-    window: &mut Window,
-) {
+    diameter_px: u32,
+) -> Arc<RenderImage> {
+    let dim = diameter_px.max(side as u32);
+    let mut bgra = vec![0u8; (dim * dim * 4) as usize];
     if side == 0 || grid.len() < side * side {
-        return;
+        let buffer = RgbaImage::from_raw(dim, dim, bgra).unwrap_or_else(|| RgbaImage::new(1, 1));
+        return Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(buffer), 1)));
     }
-    let w = f32::from(bounds.size.width);
-    let h = f32::from(bounds.size.height);
-    let cell_w = w / (side as f32);
-    let cell_h = h / (side as f32);
-    let center = side / 2;
-    let cx = w * 0.5;
-    let cy = h * 0.5;
-    // Clip pixel cells strictly inside the circular border radius (accounting for
-    // half-cell diagonal) so no cell corner ever pokes outside the white loupe ring.
-    let radius = (cx.min(cy) - cell_w.max(cell_h) * 0.55 - 1.5).max(0.0);
-    let radius_sq = radius * radius;
 
-    for row in 0..side {
-        for col in 0..side {
-            let cell_cx = (col as f32 + 0.5) * cell_w;
-            let cell_cy = (row as f32 + 0.5) * cell_h;
-            let dx = cell_cx - cx;
-            let dy = cell_cy - cy;
-            if dx * dx + dy * dy > radius_sq {
+    let dim_f = dim as f32;
+    let center_f = dim_f * 0.5;
+    let radius = center_f - 0.5;
+    let cell_px = dim_f / (side as f32);
+    let center_cell = side / 2;
+    // 2px at 220px diameter == 1pt on 2x Retina displays.
+    let ring_w = (cell_px / 10.0).round().max(1.0);
+
+    for py in 0..dim {
+        let dy = (py as f32 + 0.5) - center_f;
+        let row = (((py as f32) / cell_px).floor() as usize).min(side - 1);
+        let local_y = (py as f32) - (row as f32) * cell_px;
+
+        for px_x in 0..dim {
+            let dx = (px_x as f32 + 0.5) - center_f;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist >= radius + 0.75 {
                 continue;
             }
-
-            let color = grid[row * side + col];
-            let cell_bounds = Bounds::new(
-                point(
-                    bounds.origin.x + px((col as f32) * cell_w),
-                    bounds.origin.y + px((row as f32) * cell_h),
-                ),
-                size(px(cell_w + 0.5), px(cell_h + 0.5)),
-            );
-            let (border_w, border_col) = if row == center && col == center {
-                (1.5, rgba(0x38BDF8FF))
+            let circle_alpha = if dist <= radius - 0.75 {
+                255u8
             } else {
-                (0.5, rgba(0x00000028))
+                let t = (radius + 0.75 - dist) / 1.5;
+                (t.clamp(0.0, 1.0) * 255.0).round() as u8
             };
-            window.paint_quad(quad(
-                cell_bounds,
-                0.0,
-                rgba(pack_rgba(color)),
-                border_w,
-                border_col,
-                BorderStyle::Solid,
-            ));
+
+            let col = (((px_x as f32) / cell_px).floor() as usize).min(side - 1);
+            let local_x = (px_x as f32) - (col as f32) * cell_px;
+
+            let c = grid[row * side + col];
+            let mut r = c.r;
+            let mut g = c.g;
+            let mut b = c.b;
+
+            if row == center_cell && col == center_cell {
+                let edge_dist = local_x
+                    .min(cell_px - 1.0 - local_x)
+                    .min(local_y)
+                    .min(cell_px - 1.0 - local_y);
+                if edge_dist < ring_w {
+                    // 1pt outer black frame
+                    r = 0;
+                    g = 0;
+                    b = 0;
+                } else if edge_dist < ring_w * 2.0 {
+                    // 1pt inner white frame
+                    r = 255;
+                    g = 255;
+                    b = 255;
+                }
+            } else if local_x < 1.0 || local_y < 1.0 {
+                // Subtle 1px pixel gridline blended softly over cell color
+                r = ((u16::from(r) * 212) / 255) as u8;
+                g = ((u16::from(g) * 212) / 255) as u8;
+                b = ((u16::from(b) * 212) / 255) as u8;
+            }
+
+            let idx = ((py * dim + px_x) * 4) as usize;
+            // GPUI RenderImage expects BGRA byte order.
+            bgra[idx] = b;
+            bgra[idx + 1] = g;
+            bgra[idx + 2] = r;
+            bgra[idx + 3] = circle_alpha;
         }
     }
+
+    let buffer = RgbaImage::from_raw(dim, dim, bgra).unwrap_or_else(|| RgbaImage::new(1, 1));
+    Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(buffer), 1)))
 }
 
 /// Paints recognized OCR text boxes and any active drag-selection marquee.
