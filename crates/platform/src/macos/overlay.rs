@@ -4,7 +4,7 @@ use captr_core::coords::top_left_rect_to_appkit;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
     NSColor, NSFloatingWindowLevel, NSScreen, NSScreenSaverWindowLevel, NSView,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use raw_window_handle::RawWindowHandle;
@@ -39,9 +39,15 @@ impl WindowOverlayExt for MacWindowOverlayExt {
         window.setBackgroundColor(Some(&clear));
 
         match mode {
-            OverlayWindowMode::CaptureOverlay { display_bounds } => {
+            OverlayWindowMode::CaptureOverlay {
+                display_bounds,
+                make_key,
+            } => {
                 window.setHasShadow(false);
                 window.setHidesOnDeactivate(false);
+                // Disable AppKit UtilityWindow fade/pop animations so opening
+                // and closing multi-monitor overlays never flashes other screens.
+                window.setAnimationBehavior(NSWindowAnimationBehavior::None);
                 // Set level BEFORE `setFrame_display` so AppKit does not constrain
                 // the top edge below the system menu bar (preventing double menu bars).
                 window.setLevel(NSScreenSaverWindowLevel);
@@ -69,8 +75,11 @@ impl WindowOverlayExt for MacWindowOverlayExt {
                 // Changing styleMask to Borderless resigns first responder on macOS;
                 // restore GPUI's NSView as first responder so Esc / Cmd+C / Cmd+Z work.
                 window.makeFirstResponder(Some(ns_view));
-                window.orderFrontRegardless();
-                window.makeKeyAndOrderFront(None);
+                if make_key {
+                    window.makeKeyAndOrderFront(None);
+                } else {
+                    window.orderFrontRegardless();
+                }
             }
             OverlayWindowMode::SmartPin { click_through } => {
                 window.setHasShadow(true);
@@ -83,6 +92,20 @@ impl WindowOverlayExt for MacWindowOverlayExt {
             }
         }
 
+        Ok(())
+    }
+
+    fn dismiss_window(&self, handle: RawWindowHandle) -> Result<(), PlatformError> {
+        let _mtm = MainThreadMarker::new().ok_or(PlatformError::NotMainThread)?;
+        let RawWindowHandle::AppKit(appkit) = handle else {
+            return Err(PlatformError::InvalidWindowHandle);
+        };
+        // SAFETY: `ns_view` is a valid live `NSView` on the main thread before GPUI removes it.
+        let ns_view = unsafe { &*appkit.ns_view.as_ptr().cast::<NSView>() };
+        if let Some(window) = ns_view.window() {
+            window.setAnimationBehavior(NSWindowAnimationBehavior::None);
+            window.orderOut(None);
+        }
         Ok(())
     }
 }

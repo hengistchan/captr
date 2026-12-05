@@ -100,7 +100,7 @@ fn start_capture_session(
     };
 
     // Dismiss any existing capture overlay before taking a fresh snapshot.
-    registry.close_all(cx);
+    registry.close_all(services.overlay.as_ref(), cx);
 
     if services.permissions.screen_recording_status() != PermissionStatus::Granted {
         tracing::warn!("Screen Recording permission not granted; requesting access");
@@ -201,6 +201,7 @@ fn start_capture_session(
                 let svc = services.clone();
                 let display_id = frame.display.id;
                 let display_bounds = frame.display.bounds;
+                let make_key = frame.display.is_primary;
                 let mut raw_handle = None;
 
                 match cx.open_window(options, |window, cx| {
@@ -212,9 +213,9 @@ fn start_capture_session(
                     })
                 }) {
                     Ok(handle) => {
-                        registry.register(display_id, handle.into());
+                        registry.register(display_id, handle.into(), raw_handle);
                         if let Some(raw) = raw_handle {
-                            pending_native_configs.push((raw, display_bounds));
+                            pending_native_configs.push((raw, display_bounds, make_key));
                         }
                     }
                     Err(err) => {
@@ -224,10 +225,13 @@ fn start_capture_session(
             }
         });
 
-        for (raw_handle, display_bounds) in pending_native_configs {
+        for (raw_handle, display_bounds, make_key) in pending_native_configs {
             if let Err(err) = services.overlay.configure_window(
                 raw_handle,
-                OverlayWindowMode::CaptureOverlay { display_bounds },
+                OverlayWindowMode::CaptureOverlay {
+                    display_bounds,
+                    make_key,
+                },
             ) {
                 tracing::error!(error = %err, "failed to configure native overlay window");
             }

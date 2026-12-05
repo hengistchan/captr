@@ -401,8 +401,9 @@ impl CaptureOverlayView {
 
     fn close_session(&self, cx: &mut Context<Self>) {
         let registry = self.registry.clone();
+        let overlay_ext = Arc::clone(&self.services.overlay);
         cx.defer(move |cx| {
-            registry.close_all(cx);
+            registry.close_all(overlay_ext.as_ref(), cx);
         });
     }
 }

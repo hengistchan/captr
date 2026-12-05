@@ -117,6 +117,8 @@ pub enum OverlayWindowMode {
     CaptureOverlay {
         /// Target display bounds in global top-left logical coordinates.
         display_bounds: LogicalRect,
+        /// Whether this display's overlay should become the key window on open.
+        make_key: bool,
     },
     /// Borderless always-on-top floating Smart Pin window.
     SmartPin {
@@ -126,7 +128,8 @@ pub enum OverlayWindowMode {
 }
 
 /// Configures native OS window attributes (window level, Spaces behavior,
-/// click-through) without leaking OS types into `captr-app`.
+/// click-through, instant animation-free dismissal) without leaking OS types
+/// into `captr-app`.
 pub trait WindowOverlayExt: Send + Sync {
     /// Applies overlay or Smart Pin behavior to an existing native window.
     fn configure_window(
@@ -134,6 +137,13 @@ pub trait WindowOverlayExt: Send + Sync {
         handle: RawWindowHandle,
         mode: OverlayWindowMode,
     ) -> Result<(), PlatformError>;
+
+    /// Immediately hides a native overlay window with zero OS animation
+    /// (`orderOut` on macOS) prior to tearing down the UI window, preventing
+    /// cross-monitor flashes during multi-display dismissal.
+    fn dismiss_window(&self, _handle: RawWindowHandle) -> Result<(), PlatformError> {
+        Ok(())
+    }
 }
 
 /// Current authorization status for a progressive OS permission.

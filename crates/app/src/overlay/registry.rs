@@ -4,14 +4,24 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+use captr_platform::WindowOverlayExt;
 use gpui_kit::{AnyWindowHandle, App};
+use raw_window_handle::RawWindowHandle;
+
+#[derive(Clone, Copy)]
+struct RegisteredOverlay {
+    display_id: u32,
+    window: AnyWindowHandle,
+    raw: Option<RawWindowHandle>,
+}
 
 /// Shared coordinator for all per-display overlay windows in an active capture
 /// session.
 ///
 /// Responsibilities:
 /// - Tracks every opened overlay window so confirming or cancelling on any
-///   monitor closes all monitors cleanly.
+///   monitor closes all monitors cleanly (ordering all native windows out in
+///   one atomic pass before tearing down GPUI windows to prevent multi-monitor flashes).
 /// - Tracks which single display currently owns the hovered cursor (`active_display_id`)
 ///   so the circular pixel loupe and Smart Snap highlight NEVER appear on
 ///   multiple monitors simultaneously.
@@ -20,7 +30,7 @@ use gpui_kit::{AnyWindowHandle, App};
 /// - Guards against overlapping ScreenCaptureKit snapshots via an atomic RAII lock.
 #[derive(Clone, Default)]
 pub struct OverlayWindowRegistry {
-    handles: Arc<Mutex<Vec<(u32, AnyWindowHandle)>>>,
+    handles: Arc<Mutex<Vec<RegisteredOverlay>>>,
     snapshot_in_flight: Arc<AtomicBool>,
     active_display_id: Arc<AtomicU32>,
     locked_display_id: Arc<AtomicU32>,
@@ -51,9 +61,13 @@ impl OverlayWindowRegistry {
     }
 
     /// Registers an opened overlay window handle for `display_id`.
-    pub fn register(&self, display_id: u32, handle: AnyWindowHandle) {
+    pub fn register(&self, display_id: u32, window: AnyWindowHandle, raw: Option<RawWindowHandle>) {
         if let Ok(mut list) = self.handles.lock() {
-            list.push((display_id, handle));
+            list.push(RegisteredOverlay {
+                display_id,
+                window,
+                raw,
+            });
         }
     }
 
@@ -80,8 +94,8 @@ impl OverlayWindowRegistry {
         let other_handles: Vec<AnyWindowHandle> = match self.handles.lock() {
             Ok(list) => list
                 .iter()
-                .filter(|(id, _)| *id != display_id)
-                .map(|(_, h)| *h)
+                .filter(|entry| entry.display_id != display_id)
+                .map(|entry| entry.window)
                 .collect(),
             Err(_) => return,
         };
@@ -104,15 +118,25 @@ impl OverlayWindowRegistry {
 
     /// Closes every overlay window belonging to this capture session and resets
     /// active/locked display state.
-    pub fn close_all(&self, cx: &mut App) {
+    ///
+    /// First hides every native window instantaneously (`orderOut` with
+    /// `AnimationBehavior::None`) in a single tight pass so all monitors clear
+    /// on the same VSync frame with zero cross-monitor flash, then removes the
+    /// GPUI windows.
+    pub fn close_all(&self, overlay_ext: &dyn WindowOverlayExt, cx: &mut App) {
         self.active_display_id.store(0, Ordering::Release);
         self.locked_display_id.store(0, Ordering::Release);
-        let handles: Vec<(u32, AnyWindowHandle)> = match self.handles.lock() {
+        let entries: Vec<RegisteredOverlay> = match self.handles.lock() {
             Ok(mut list) => std::mem::take(&mut *list),
             Err(_) => return,
         };
-        for (_, handle) in handles {
-            let _ = handle.update(cx, |_, window, _| {
+        for entry in &entries {
+            if let Some(raw) = entry.raw {
+                let _ = overlay_ext.dismiss_window(raw);
+            }
+        }
+        for entry in entries {
+            let _ = entry.window.update(cx, |_, window, _| {
                 window.remove_window();
             });
         }
@@ -122,8 +146,8 @@ impl OverlayWindowRegistry {
         let target = match self.handles.lock() {
             Ok(list) => list
                 .iter()
-                .find(|(id, _)| *id == display_id)
-                .map(|(_, h)| *h),
+                .find(|entry| entry.display_id == display_id)
+                .map(|entry| entry.window),
             Err(_) => None,
         };
         if let Some(handle) = target {

@@ -291,7 +291,7 @@ fn e2e_overlay_visual_and_interaction_flows() {
         })
         .expect("open_offscreen_window should succeed")
         .into();
-    registry.register(1, window_handle);
+    registry.register(1, window_handle, None);
     cx.run_until_parked();
 
     // 1. Hover over an edge of a syntax bar inside the mock IDE window so the
@@ -416,7 +416,7 @@ fn e2e_multimonitor_loupe_exclusivity_and_fullscreen_toolbar() {
         })
         .expect("open display 1")
         .into();
-    registry.register(1, win1);
+    registry.register(1, win1, None);
 
     let win2: gpui_kit::AnyWindowHandle = cx
         .open_offscreen_window(size(px(1280.0), px(800.0)), |window, cx| {
@@ -434,7 +434,7 @@ fn e2e_multimonitor_loupe_exclusivity_and_fullscreen_toolbar() {
         })
         .expect("open display 2")
         .into();
-    registry.register(2, win2);
+    registry.register(2, win2, None);
     cx.run_until_parked();
 
     // Before pointer enters any display, neither display should claim active hover.
