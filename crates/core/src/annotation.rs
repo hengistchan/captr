@@ -1,6 +1,6 @@
-//! Vector annotation models (Arrow, Rectangle, Blur/Mosaic), undo/redo command
-//! stack, inline toolbar placement math, and physical-pixel RGBA8 export
-//! compositing.
+//! Vector annotation models (Rectangle, Ellipse, Line, Arrow, Freehand Pen,
+//! Highlighter, Numbered Step, Blur/Mosaic), undo/redo command stack, inline
+//! toolbar placement math, and physical-pixel RGBA8 export compositing.
 
 use crate::coords::{LogicalPoint, LogicalRect, LogicalSize};
 use crate::image::{RgbaColor, RgbaImageData};
@@ -11,12 +11,79 @@ pub enum AnnotationTool {
     /// No annotation tool active (selection move/resize mode).
     #[default]
     Select,
+    /// Outlined or filled rectangle annotation.
+    Rectangle,
+    /// Outlined or filled ellipse annotation.
+    Ellipse,
+    /// Straight line annotation.
+    Line,
     /// Directional arrow annotation.
     Arrow,
-    /// Outlined rectangle annotation.
-    Rectangle,
+    /// Freehand pen stroke.
+    Pen,
+    /// Semi-transparent non-accumulating highlighter stroke.
+    Highlighter,
     /// Pixelated mosaic / blur redaction block.
     Mosaic,
+    /// Auto-incrementing numbered step badge (with optional drag leader arrow).
+    Numbered,
+}
+
+/// Fill style for closed geometric shapes (`Rectangle`, `Ellipse`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShapeFillMode {
+    /// Stroke outline only.
+    #[default]
+    None,
+    /// Semi-transparent interior fill plus solid outline.
+    Translucent,
+    /// Solid opaque fill.
+    Solid,
+}
+
+impl ShapeFillMode {
+    /// Stable machine identifier persisted in config files.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Translucent => "translucent",
+            Self::Solid => "solid",
+        }
+    }
+
+    /// Parses a fill mode from its persisted identifier.
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "none" => Some(Self::None),
+            "translucent" => Some(Self::Translucent),
+            "solid" => Some(Self::Solid),
+            _ => None,
+        }
+    }
+
+    /// Interior fill alpha (`0..=255`).
+    #[must_use]
+    pub const fn fill_alpha(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Translucent => 96,
+            Self::Solid => 255,
+        }
+    }
+}
+
+/// Returns high-contrast foreground ink (pure white or deep charcoal) for text
+/// or symbols rendered on top of `bg`.
+#[must_use]
+pub fn contrasting_ink(bg: RgbaColor) -> RgbaColor {
+    let luma = 0.299 * f64::from(bg.r) + 0.587 * f64::from(bg.g) + 0.114 * f64::from(bg.b);
+    if luma >= 165.0 {
+        RgbaColor::new(24, 24, 27, 255)
+    } else {
+        RgbaColor::new(255, 255, 255, 255)
+    }
 }
 
 /// Visual effect applied when [`AnnotationTool::Mosaic`] is active.
@@ -84,10 +151,14 @@ impl MosaicDrawMode {
 /// Visual style applied to newly created vector annotations.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AnnotationStyle {
-    /// Stroke/fill color for Arrow and Rectangle tools.
+    /// Stroke/fill color for vector tools.
     pub color: RgbaColor,
     /// Stroke thickness in logical points.
     pub stroke_width: f64,
+    /// Fill mode for closed shapes (`Rectangle`, `Ellipse`).
+    pub fill_mode: ShapeFillMode,
+    /// Highlighter stroke width in logical points.
+    pub highlighter_width: f64,
     /// Active mosaic effect (pixelate blocks vs smooth Gaussian blur).
     pub mosaic_style: MosaicStyle,
     /// Active mosaic drawing mode (rectangular area vs freehand brush).
@@ -103,6 +174,8 @@ impl Default for AnnotationStyle {
         Self {
             color: RgbaColor::new(239, 68, 68, 255), // Crisp red (#EF4444)
             stroke_width: 3.0,
+            fill_mode: ShapeFillMode::None,
+            highlighter_width: 16.0,
             mosaic_style: MosaicStyle::Pixelate,
             mosaic_draw_mode: MosaicDrawMode::Area,
             mosaic_block_size: 10,
@@ -125,14 +198,69 @@ pub enum AnnotationShape {
         /// Shaft width in logical points.
         stroke_width: f64,
     },
-    /// Axis-aligned rectangle outline.
+    /// Straight line segment from `start` to `end`.
+    Line {
+        /// Start point in display-local logical coordinates.
+        start: LogicalPoint,
+        /// End point in display-local logical coordinates.
+        end: LogicalPoint,
+        /// Line color.
+        color: RgbaColor,
+        /// Line width in logical points.
+        stroke_width: f64,
+    },
+    /// Axis-aligned rectangle outline or filled shape.
     Rectangle {
         /// Display-local logical rectangle.
         rect: LogicalRect,
-        /// Border color.
+        /// Border/fill color.
         color: RgbaColor,
         /// Border width in logical points.
         stroke_width: f64,
+        /// Interior fill mode.
+        fill_mode: ShapeFillMode,
+    },
+    /// Axis-aligned ellipse outline or filled shape inscribed in `rect`.
+    Ellipse {
+        /// Display-local bounding rectangle.
+        rect: LogicalRect,
+        /// Border/fill color.
+        color: RgbaColor,
+        /// Border width in logical points.
+        stroke_width: f64,
+        /// Interior fill mode.
+        fill_mode: ShapeFillMode,
+    },
+    /// Freehand opaque pen stroke.
+    Freehand {
+        /// Polyline points in display-local logical coordinates.
+        points: Vec<LogicalPoint>,
+        /// Stroke color.
+        color: RgbaColor,
+        /// Stroke width in logical points.
+        stroke_width: f64,
+    },
+    /// Semi-transparent highlighter stroke (non-accumulating within a single stroke).
+    Highlighter {
+        /// Polyline points in display-local logical coordinates.
+        points: Vec<LogicalPoint>,
+        /// Base highlighter color (rendered at translucent alpha).
+        color: RgbaColor,
+        /// Stroke width in logical points.
+        stroke_width: f64,
+    },
+    /// Auto-incrementing numbered step badge, optionally pointing to `target`.
+    Numbered {
+        /// Center of the numbered badge in display-local logical coordinates.
+        center: LogicalPoint,
+        /// Optional leader-arrow tip when the user drags from the badge.
+        target: Option<LogicalPoint>,
+        /// Step number (`1, 2, 3...`).
+        number: u32,
+        /// Badge fill & leader color.
+        color: RgbaColor,
+        /// Badge radius in logical points.
+        radius: f64,
     },
     /// Pixelated mosaic block over a rectangular region.
     Mosaic {
@@ -228,6 +356,19 @@ impl AnnotationStack {
     pub fn clear(&mut self) {
         self.committed.clear();
         self.redo_stack.clear();
+    }
+
+    /// Returns the next auto-incrementing step number (`1 + max existing`).
+    #[must_use]
+    pub fn next_number(&self) -> u32 {
+        self.committed
+            .iter()
+            .filter_map(|shape| match shape {
+                AnnotationShape::Numbered { number, .. } => Some(*number),
+                _ => None,
+            })
+            .max()
+            .map_or(1, |n| n.saturating_add(1))
     }
 }
 
@@ -509,13 +650,47 @@ pub fn composite_annotations(
                 rect,
                 color,
                 stroke_width,
+                fill_mode,
             } => {
                 let x1 = ((rect.x - selection_origin.x) * scale_factor).round() as i32;
                 let y1 = ((rect.y - selection_origin.y) * scale_factor).round() as i32;
                 let x2 = ((rect.max_x() - selection_origin.x) * scale_factor).round() as i32;
                 let y2 = ((rect.max_y() - selection_origin.y) * scale_factor).round() as i32;
                 let thickness = ((*stroke_width * scale_factor).round() as i32).max(1);
-                draw_rect_outline(image, x1, y1, x2, y2, thickness, *color);
+                if *fill_mode != ShapeFillMode::None {
+                    let fill_col =
+                        RgbaColor::new(color.r, color.g, color.b, fill_mode.fill_alpha());
+                    fill_rect(image, x1, y1, x2, y2, fill_col);
+                }
+                if *fill_mode != ShapeFillMode::Solid {
+                    draw_rect_outline(image, x1, y1, x2, y2, thickness, *color);
+                }
+            }
+            AnnotationShape::Ellipse {
+                rect,
+                color,
+                stroke_width,
+                fill_mode,
+            } => {
+                let cx = (rect.x + rect.width * 0.5 - selection_origin.x) * scale_factor;
+                let cy = (rect.y + rect.height * 0.5 - selection_origin.y) * scale_factor;
+                let rx = rect.width * 0.5 * scale_factor;
+                let ry = rect.height * 0.5 * scale_factor;
+                let thickness = (*stroke_width * scale_factor).max(1.0);
+                draw_ellipse(image, cx, cy, rx, ry, thickness, *color, *fill_mode);
+            }
+            AnnotationShape::Line {
+                start,
+                end,
+                color,
+                stroke_width,
+            } => {
+                let sx = (start.x - selection_origin.x) * scale_factor;
+                let sy = (start.y - selection_origin.y) * scale_factor;
+                let ex = (end.x - selection_origin.x) * scale_factor;
+                let ey = (end.y - selection_origin.y) * scale_factor;
+                let radius = (*stroke_width * scale_factor * 0.5).max(1.0);
+                draw_thick_segment(image, sx, sy, ex, ey, radius, *color);
             }
             AnnotationShape::Arrow {
                 start,
@@ -523,22 +698,83 @@ pub fn composite_annotations(
                 color,
                 stroke_width,
             } => {
-                let (w1, w2) = arrow_head_wings(*start, *end, *stroke_width);
-                let sx = (start.x - selection_origin.x) * scale_factor;
-                let sy = (start.y - selection_origin.y) * scale_factor;
-                let ex = (end.x - selection_origin.x) * scale_factor;
-                let ey = (end.y - selection_origin.y) * scale_factor;
-                let w1x = (w1.x - selection_origin.x) * scale_factor;
-                let w1y = (w1.y - selection_origin.y) * scale_factor;
-                let w2x = (w2.x - selection_origin.x) * scale_factor;
-                let w2y = (w2.y - selection_origin.y) * scale_factor;
-
+                draw_arrow_phys(
+                    image,
+                    *start,
+                    *end,
+                    *color,
+                    *stroke_width,
+                    selection_origin,
+                    scale_factor,
+                );
+            }
+            AnnotationShape::Freehand {
+                points,
+                color,
+                stroke_width,
+            } => {
+                if points.is_empty() {
+                    continue;
+                }
+                let phys_pts: Vec<(f64, f64)> = points
+                    .iter()
+                    .map(|p| {
+                        (
+                            (p.x - selection_origin.x) * scale_factor,
+                            (p.y - selection_origin.y) * scale_factor,
+                        )
+                    })
+                    .collect();
                 let radius = (*stroke_width * scale_factor * 0.5).max(1.0);
-                // Shorten shaft slightly so it stops cleanly inside the arrowhead base.
-                let base_x = (w1x + w2x) * 0.5;
-                let base_y = (w1y + w2y) * 0.5;
-                draw_thick_segment(image, sx, sy, base_x, base_y, radius, *color);
-                fill_triangle(image, (ex, ey), (w1x, w1y), (w2x, w2y), *color);
+                draw_polyline(image, &phys_pts, radius, *color);
+            }
+            AnnotationShape::Highlighter {
+                points,
+                color,
+                stroke_width,
+            } => {
+                if points.is_empty() {
+                    continue;
+                }
+                let phys_pts: Vec<(f64, f64)> = points
+                    .iter()
+                    .map(|p| {
+                        (
+                            (p.x - selection_origin.x) * scale_factor,
+                            (p.y - selection_origin.y) * scale_factor,
+                        )
+                    })
+                    .collect();
+                let radius = (*stroke_width * scale_factor * 0.5).max(3.0);
+                let hl_color = RgbaColor::new(color.r, color.g, color.b, 92);
+                draw_polyline(image, &phys_pts, radius, hl_color);
+            }
+            AnnotationShape::Numbered {
+                center,
+                target,
+                number,
+                color,
+                radius,
+            } => {
+                if let Some(tip) = *target {
+                    let leader_width = (*radius * 0.24).clamp(2.5, 4.0);
+                    draw_arrow_phys(
+                        image,
+                        *center,
+                        tip,
+                        *color,
+                        leader_width,
+                        selection_origin,
+                        scale_factor,
+                    );
+                }
+                let cx = (center.x - selection_origin.x) * scale_factor;
+                let cy = (center.y - selection_origin.y) * scale_factor;
+                let phys_r = (*radius * scale_factor).max(6.0);
+                let halo_r = phys_r + (1.5 * scale_factor).max(1.0);
+                draw_filled_circle(image, cx, cy, halo_r, RgbaColor::new(255, 255, 255, 235));
+                draw_filled_circle(image, cx, cy, phys_r, *color);
+                draw_vector_number(image, cx, cy, phys_r, *number, contrasting_ink(*color));
             }
         }
     }
@@ -993,6 +1229,283 @@ fn fill_triangle(
     }
 }
 
+fn draw_arrow_phys(
+    image: &mut RgbaImageData,
+    start: LogicalPoint,
+    end: LogicalPoint,
+    color: RgbaColor,
+    stroke_width: f64,
+    selection_origin: LogicalPoint,
+    scale_factor: f64,
+) {
+    let (w1, w2) = arrow_head_wings(start, end, stroke_width);
+    let sx = (start.x - selection_origin.x) * scale_factor;
+    let sy = (start.y - selection_origin.y) * scale_factor;
+    let ex = (end.x - selection_origin.x) * scale_factor;
+    let ey = (end.y - selection_origin.y) * scale_factor;
+    let w1x = (w1.x - selection_origin.x) * scale_factor;
+    let w1y = (w1.y - selection_origin.y) * scale_factor;
+    let w2x = (w2.x - selection_origin.x) * scale_factor;
+    let w2y = (w2.y - selection_origin.y) * scale_factor;
+
+    let radius = (stroke_width * scale_factor * 0.5).max(1.0);
+    // Shorten shaft slightly so it stops cleanly inside the arrowhead base.
+    let base_x = (w1x + w2x) * 0.5;
+    let base_y = (w1y + w2y) * 0.5;
+    draw_thick_segment(image, sx, sy, base_x, base_y, radius, color);
+    fill_triangle(image, (ex, ey), (w1x, w1y), (w2x, w2y), color);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_ellipse(
+    image: &mut RgbaImageData,
+    cx: f64,
+    cy: f64,
+    rx: f64,
+    ry: f64,
+    thickness: f64,
+    color: RgbaColor,
+    fill_mode: ShapeFillMode,
+) {
+    if rx < 0.5 || ry < 0.5 {
+        return;
+    }
+    let w = image.size.width as i32;
+    let h = image.size.height as i32;
+    let pad = thickness * 0.5 + 2.0;
+    let min_x = (cx - rx - pad).floor().clamp(0.0, f64::from(w)) as i32;
+    let max_x = (cx + rx + pad).ceil().clamp(0.0, f64::from(w)) as i32;
+    let min_y = (cy - ry - pad).floor().clamp(0.0, f64::from(h)) as i32;
+    let max_y = (cy + ry + pad).ceil().clamp(0.0, f64::from(h)) as i32;
+
+    let inner_rx = (rx - thickness).max(0.0);
+    let inner_ry = (ry - thickness).max(0.0);
+    let fill_col = RgbaColor::new(color.r, color.g, color.b, fill_mode.fill_alpha());
+
+    for y in min_y..max_y {
+        let dy = f64::from(y) + 0.5 - cy;
+        for x in min_x..max_x {
+            let dx = f64::from(x) + 0.5 - cx;
+            let outer_norm = ((dx / rx).powi(2) + (dy / ry).powi(2)).sqrt();
+            if outer_norm > 1.0 {
+                continue;
+            }
+            let inside_inner = inner_rx > 0.5
+                && inner_ry > 0.5
+                && ((dx / inner_rx).powi(2) + (dy / inner_ry).powi(2)) < 1.0;
+
+            if fill_mode == ShapeFillMode::Solid || !inside_inner {
+                blend_pixel(image, x, y, color);
+            } else if fill_mode == ShapeFillMode::Translucent {
+                blend_pixel(image, x, y, fill_col);
+            }
+        }
+    }
+}
+
+fn draw_polyline(image: &mut RgbaImageData, points: &[(f64, f64)], radius: f64, color: RgbaColor) {
+    if points.is_empty() {
+        return;
+    }
+    let w = image.size.width as i32;
+    let h = image.size.height as i32;
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &(px, py) in points {
+        min_x = min_x.min(px);
+        min_y = min_y.min(py);
+        max_x = max_x.max(px);
+        max_y = max_y.max(py);
+    }
+    let x1 = (min_x - radius - 1.0).floor().clamp(0.0, f64::from(w)) as i32;
+    let y1 = (min_y - radius - 1.0).floor().clamp(0.0, f64::from(h)) as i32;
+    let x2 = (max_x + radius + 1.0).ceil().clamp(0.0, f64::from(w)) as i32;
+    let y2 = (max_y + radius + 1.0).ceil().clamp(0.0, f64::from(h)) as i32;
+
+    // Single-pass distance field blend ensures translucent highlighter strokes
+    // never double-blend where a stroke overlaps itself.
+    for y in y1..y2 {
+        let py = f64::from(y) + 0.5;
+        for x in x1..x2 {
+            let px = f64::from(x) + 0.5;
+            let d = min_distance_to_polyline(px, py, points);
+            if d <= radius + 0.5 {
+                let coverage = (radius + 0.5 - d).clamp(0.0, 1.0);
+                let a = (f64::from(color.a) * coverage).round().clamp(0.0, 255.0) as u8;
+                if a > 0 {
+                    blend_pixel(image, x, y, RgbaColor::new(color.r, color.g, color.b, a));
+                }
+            }
+        }
+    }
+}
+
+fn draw_filled_circle(image: &mut RgbaImageData, cx: f64, cy: f64, radius: f64, color: RgbaColor) {
+    let w = image.size.width as i32;
+    let h = image.size.height as i32;
+    let x1 = (cx - radius - 1.0).floor().clamp(0.0, f64::from(w)) as i32;
+    let y1 = (cy - radius - 1.0).floor().clamp(0.0, f64::from(h)) as i32;
+    let x2 = (cx + radius + 1.0).ceil().clamp(0.0, f64::from(w)) as i32;
+    let y2 = (cy + radius + 1.0).ceil().clamp(0.0, f64::from(h)) as i32;
+
+    for y in y1..y2 {
+        let dy = f64::from(y) + 0.5 - cy;
+        for x in x1..x2 {
+            let dx = f64::from(x) + 0.5 - cx;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist <= radius + 0.5 {
+                let coverage = (radius + 0.5 - dist).clamp(0.0, 1.0);
+                let a = (f64::from(color.a) * coverage).round().clamp(0.0, 255.0) as u8;
+                if a > 0 {
+                    blend_pixel(image, x, y, RgbaColor::new(color.r, color.g, color.b, a));
+                }
+            }
+        }
+    }
+}
+
+/// Draws a centered multi-digit number (`1..=999`) inside a numbered badge
+/// using crisp anti-aliased vector polyline strokes.
+fn draw_vector_number(
+    image: &mut RgbaImageData,
+    cx: f64,
+    cy: f64,
+    badge_radius: f64,
+    number: u32,
+    color: RgbaColor,
+) {
+    let text = number.to_string();
+    let count = text.len() as f64;
+    let digit_h = if text.len() == 1 {
+        badge_radius * 0.96
+    } else if text.len() == 2 {
+        badge_radius * 0.80
+    } else {
+        badge_radius * 0.62
+    };
+    let digit_w = digit_h * 0.58;
+    let gap = digit_w * 0.32;
+    let total_w = count * digit_w + (count - 1.0).max(0.0) * gap;
+    let stroke_r = (digit_h * 0.11).max(1.0);
+    let start_x = cx - total_w * 0.5;
+    let top_y = cy - digit_h * 0.5;
+
+    for (idx, ch) in text.chars().enumerate() {
+        let ox = start_x + (idx as f64) * (digit_w + gap);
+        let strokes = digit_polylines(ch);
+        for poly in strokes {
+            let pts: Vec<(f64, f64)> = poly
+                .iter()
+                .map(|&(nx, ny)| (ox + nx * digit_w, top_y + ny * digit_h))
+                .collect();
+            draw_polyline(image, &pts, stroke_r, color);
+        }
+    }
+}
+
+fn digit_polylines(ch: char) -> &'static [&'static [(f64, f64)]] {
+    match ch {
+        '0' => &[&[
+            (0.15, 0.05),
+            (0.85, 0.05),
+            (0.85, 0.95),
+            (0.15, 0.95),
+            (0.15, 0.05),
+        ]],
+        '1' => &[
+            &[(0.28, 0.22), (0.55, 0.05), (0.55, 0.95)],
+            &[(0.22, 0.95), (0.85, 0.95)],
+        ],
+        '2' => &[&[
+            (0.12, 0.24),
+            (0.30, 0.05),
+            (0.75, 0.05),
+            (0.88, 0.22),
+            (0.88, 0.38),
+            (0.12, 0.95),
+            (0.90, 0.95),
+        ]],
+        '3' => &[
+            &[
+                (0.14, 0.15),
+                (0.35, 0.05),
+                (0.76, 0.05),
+                (0.88, 0.24),
+                (0.75, 0.46),
+                (0.38, 0.48),
+            ],
+            &[
+                (0.75, 0.48),
+                (0.90, 0.68),
+                (0.76, 0.95),
+                (0.30, 0.95),
+                (0.12, 0.82),
+            ],
+        ],
+        '4' => &[&[(0.72, 0.95), (0.72, 0.05), (0.10, 0.66), (0.92, 0.66)]],
+        '5' => &[&[
+            (0.85, 0.05),
+            (0.16, 0.05),
+            (0.14, 0.46),
+            (0.72, 0.46),
+            (0.88, 0.62),
+            (0.88, 0.78),
+            (0.72, 0.95),
+            (0.24, 0.95),
+            (0.12, 0.84),
+        ]],
+        '6' => &[&[
+            (0.80, 0.12),
+            (0.60, 0.05),
+            (0.24, 0.08),
+            (0.12, 0.35),
+            (0.12, 0.78),
+            (0.28, 0.95),
+            (0.74, 0.95),
+            (0.88, 0.78),
+            (0.88, 0.58),
+            (0.72, 0.45),
+            (0.14, 0.45),
+        ]],
+        '7' => &[&[(0.12, 0.05), (0.88, 0.05), (0.36, 0.95)]],
+        '8' => &[
+            &[
+                (0.22, 0.46),
+                (0.14, 0.26),
+                (0.26, 0.05),
+                (0.74, 0.05),
+                (0.86, 0.26),
+                (0.78, 0.46),
+                (0.22, 0.46),
+            ],
+            &[
+                (0.22, 0.48),
+                (0.12, 0.72),
+                (0.26, 0.95),
+                (0.74, 0.95),
+                (0.88, 0.72),
+                (0.78, 0.48),
+            ],
+        ],
+        '9' => &[&[
+            (0.86, 0.52),
+            (0.28, 0.52),
+            (0.12, 0.38),
+            (0.12, 0.20),
+            (0.28, 0.05),
+            (0.72, 0.05),
+            (0.88, 0.22),
+            (0.88, 0.72),
+            (0.70, 0.95),
+            (0.26, 0.95),
+            (0.16, 0.88),
+        ]],
+        _ => &[],
+    }
+}
+
 fn blend_pixel(image: &mut RgbaImageData, x: i32, y: i32, src: RgbaColor) {
     if x < 0 || y < 0 || x >= image.size.width as i32 || y >= image.size.height as i32 {
         return;
@@ -1032,6 +1545,7 @@ mod tests {
             rect: LogicalRect::new(10.0, 10.0, 50.0, 50.0),
             color: RgbaColor::new(255, 0, 0, 255),
             stroke_width: 2.0,
+            fill_mode: ShapeFillMode::None,
         };
         let r2 = AnnotationShape::Mosaic {
             rect: LogicalRect::new(20.0, 20.0, 40.0, 40.0),
@@ -1151,6 +1665,7 @@ mod tests {
                 rect: LogicalRect::new(10.0, 10.0, 20.0, 20.0),
                 color: red,
                 stroke_width: 2.0,
+                fill_mode: ShapeFillMode::None,
             },
             AnnotationShape::Arrow {
                 start: LogicalPoint::new(5.0, 35.0),
@@ -1177,6 +1692,71 @@ mod tests {
             sample_pixel(&img.rgba, img.size, PhysicalPoint::new(15, 35)),
             Some(blue)
         );
+    }
+
+    #[test]
+    fn composite_new_p0_shapes_ellipse_line_pen_highlighter_and_numbered() {
+        let size = PhysicalSize::new(80, 80);
+        let rgba = vec![255u8; 80 * 80 * 4];
+        let mut img = RgbaImageData { size, rgba };
+        let red = RgbaColor::new(239, 68, 68, 255);
+        let green = RgbaColor::new(34, 197, 94, 255);
+        let yellow = RgbaColor::new(234, 179, 8, 255);
+
+        let mut stack = AnnotationStack::new();
+        assert_eq!(stack.next_number(), 1);
+        stack.push(AnnotationShape::Numbered {
+            center: LogicalPoint::new(60.0, 60.0),
+            target: Some(LogicalPoint::new(40.0, 60.0)),
+            number: 1,
+            color: red,
+            radius: 12.0,
+        });
+        assert_eq!(stack.next_number(), 2);
+
+        let shapes = vec![
+            AnnotationShape::Ellipse {
+                rect: LogicalRect::new(4.0, 4.0, 24.0, 24.0),
+                color: green,
+                stroke_width: 3.0,
+                fill_mode: ShapeFillMode::Solid,
+            },
+            AnnotationShape::Line {
+                start: LogicalPoint::new(4.0, 40.0),
+                end: LogicalPoint::new(30.0, 40.0),
+                color: red,
+                stroke_width: 3.0,
+            },
+            AnnotationShape::Highlighter {
+                points: vec![
+                    LogicalPoint::new(40.0, 16.0),
+                    LogicalPoint::new(70.0, 16.0),
+                    LogicalPoint::new(40.0, 16.0),
+                ],
+                color: yellow,
+                stroke_width: 12.0,
+            },
+            stack.items()[0].clone(),
+        ];
+
+        composite_annotations(&mut img, LogicalPoint::new(0.0, 0.0), 1.0, &shapes);
+
+        // Solid ellipse center -> green
+        assert_eq!(
+            sample_pixel(&img.rgba, img.size, PhysicalPoint::new(16, 16)),
+            Some(green)
+        );
+        // Line midpoint -> red
+        assert_eq!(
+            sample_pixel(&img.rgba, img.size, PhysicalPoint::new(16, 40)),
+            Some(red)
+        );
+        // Highlighter blends once over white (not darkened by overlapping back-and-forth)
+        let hl = sample_pixel(&img.rgba, img.size, PhysicalPoint::new(55, 16)).unwrap();
+        assert!(hl.r > 230 && hl.b < 200 && hl.b > 120);
+        // Numbered badge edge -> red (non-white)
+        let badge = sample_pixel(&img.rgba, img.size, PhysicalPoint::new(68, 60)).unwrap();
+        assert_eq!(badge, red);
     }
 
     #[test]

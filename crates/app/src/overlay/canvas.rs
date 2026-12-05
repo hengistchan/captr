@@ -4,8 +4,8 @@
 
 use std::sync::Arc;
 
-use captr_core::annotation::{AnnotationShape, arrow_head_wings};
-use captr_core::coords::{LogicalRect, PhysicalSize};
+use captr_core::annotation::{AnnotationShape, ShapeFillMode, arrow_head_wings};
+use captr_core::coords::{LogicalPoint, LogicalRect, PhysicalSize};
 use captr_core::image::{RgbaColor, rasterize_loupe_bgra_220, rgba_to_bgra};
 use captr_core::ocr::OcrLayerState;
 use gpui_kit::{
@@ -38,7 +38,8 @@ pub fn build_render_image(rgba: &[u8], phys_size: PhysicalSize) -> Arc<RenderIma
     build_render_image_owned_bgra(rgba_to_bgra(rgba), phys_size)
 }
 
-/// Paints committed and in-progress vector annotations (`Rectangle`, `Arrow`).
+/// Paints committed and in-progress vector annotations (`Rectangle`, `Ellipse`,
+/// `Line`, `Arrow`, `Freehand`, `Highlighter`, `Numbered`).
 ///
 /// Pixelate and Gaussian blur annotations are rendered directly through the
 /// real `captr-core` RGBA compositor (`blur_preview` `RenderImage`) so live
@@ -54,6 +55,7 @@ pub fn paint_annotations(bounds: Bounds<Pixels>, shapes: &[AnnotationShape], win
                 rect,
                 color,
                 stroke_width,
+                fill_mode,
             } => {
                 let rect = *rect;
                 let rect_bounds = Bounds::new(
@@ -63,14 +65,56 @@ pub fn paint_annotations(bounds: Bounds<Pixels>, shapes: &[AnnotationShape], win
                     ),
                     size(px(rect.width as f32), px(rect.height as f32)),
                 );
+                let fill_col = match fill_mode {
+                    ShapeFillMode::None => rgba(0x00000000),
+                    ShapeFillMode::Translucent => rgba(pack_rgba(RgbaColor::new(
+                        color.r,
+                        color.g,
+                        color.b,
+                        fill_mode.fill_alpha(),
+                    ))),
+                    ShapeFillMode::Solid => rgba(pack_rgba(*color)),
+                };
+                let border_w = if *fill_mode == ShapeFillMode::Solid {
+                    0.0
+                } else {
+                    *stroke_width as f32
+                };
                 window.paint_quad(quad(
                     rect_bounds,
                     0.0,
-                    rgba(0x00000000),
-                    *stroke_width as f32,
+                    fill_col,
+                    border_w,
                     rgba(pack_rgba(*color)),
                     BorderStyle::Solid,
                 ));
+            }
+            AnnotationShape::Ellipse {
+                rect,
+                color,
+                stroke_width,
+                fill_mode,
+            } => {
+                paint_ellipse(bounds, *rect, *color, *stroke_width, *fill_mode, window);
+            }
+            AnnotationShape::Line {
+                start,
+                end,
+                color,
+                stroke_width,
+            } => {
+                let mut seg = PathBuilder::stroke(px(*stroke_width as f32));
+                seg.move_to(point(
+                    bounds.origin.x + px(start.x as f32),
+                    bounds.origin.y + px(start.y as f32),
+                ));
+                seg.line_to(point(
+                    bounds.origin.x + px(end.x as f32),
+                    bounds.origin.y + px(end.y as f32),
+                ));
+                if let Ok(path) = seg.build() {
+                    window.paint_path(path, rgba(pack_rgba(*color)));
+                }
             }
             AnnotationShape::Arrow {
                 start,
@@ -78,43 +122,206 @@ pub fn paint_annotations(bounds: Bounds<Pixels>, shapes: &[AnnotationShape], win
                 color,
                 stroke_width,
             } => {
-                let (w1, w2) = arrow_head_wings(*start, *end, *stroke_width);
-                let base_x = (w1.x + w2.x) * 0.5;
-                let base_y = (w1.y + w2.y) * 0.5;
-                let col = rgba(pack_rgba(*color));
-
-                let mut shaft = PathBuilder::stroke(px(*stroke_width as f32));
-                shaft.move_to(point(
-                    bounds.origin.x + px(start.x as f32),
-                    bounds.origin.y + px(start.y as f32),
-                ));
-                shaft.line_to(point(
-                    bounds.origin.x + px(base_x as f32),
-                    bounds.origin.y + px(base_y as f32),
-                ));
-                if let Ok(path) = shaft.build() {
-                    window.paint_path(path, col);
+                paint_arrow(bounds, *start, *end, *color, *stroke_width, window);
+            }
+            AnnotationShape::Freehand {
+                points,
+                color,
+                stroke_width,
+            } => {
+                paint_polyline(bounds, points, *color, *stroke_width, window);
+            }
+            AnnotationShape::Highlighter {
+                points,
+                color,
+                stroke_width,
+            } => {
+                let hl_col = RgbaColor::new(color.r, color.g, color.b, 92);
+                paint_polyline(bounds, points, hl_col, *stroke_width, window);
+            }
+            AnnotationShape::Numbered {
+                center,
+                target,
+                color,
+                radius,
+                ..
+            } => {
+                if let Some(tip) = *target {
+                    let leader_w = (*radius * 0.24).clamp(2.5, 4.0);
+                    paint_arrow(bounds, *center, tip, *color, leader_w, window);
                 }
-
-                let mut head = PathBuilder::fill();
-                head.move_to(point(
-                    bounds.origin.x + px(end.x as f32),
-                    bounds.origin.y + px(end.y as f32),
+                let r = *radius as f32;
+                let halo_r = r + 1.5;
+                let halo_bounds = Bounds::new(
+                    point(
+                        bounds.origin.x + px(center.x as f32 - halo_r),
+                        bounds.origin.y + px(center.y as f32 - halo_r),
+                    ),
+                    size(px(halo_r * 2.0), px(halo_r * 2.0)),
+                );
+                window.paint_quad(quad(
+                    halo_bounds,
+                    halo_r,
+                    rgba(0xFFFFFFEB),
+                    0.0,
+                    rgba(0x00000000),
+                    BorderStyle::Solid,
                 ));
-                head.line_to(point(
-                    bounds.origin.x + px(w1.x as f32),
-                    bounds.origin.y + px(w1.y as f32),
+                let badge_bounds = Bounds::new(
+                    point(
+                        bounds.origin.x + px(center.x as f32 - r),
+                        bounds.origin.y + px(center.y as f32 - r),
+                    ),
+                    size(px(r * 2.0), px(r * 2.0)),
+                );
+                window.paint_quad(quad(
+                    badge_bounds,
+                    r,
+                    rgba(pack_rgba(*color)),
+                    0.0,
+                    rgba(0x00000000),
+                    BorderStyle::Solid,
                 ));
-                head.line_to(point(
-                    bounds.origin.x + px(w2.x as f32),
-                    bounds.origin.y + px(w2.y as f32),
-                ));
-                head.close();
-                if let Ok(path) = head.build() {
-                    window.paint_path(path, col);
-                }
             }
         }
+    }
+}
+
+fn paint_arrow(
+    bounds: Bounds<Pixels>,
+    start: LogicalPoint,
+    end: LogicalPoint,
+    color: RgbaColor,
+    stroke_width: f64,
+    window: &mut Window,
+) {
+    let (w1, w2) = arrow_head_wings(start, end, stroke_width);
+    let base_x = (w1.x + w2.x) * 0.5;
+    let base_y = (w1.y + w2.y) * 0.5;
+    let col = rgba(pack_rgba(color));
+
+    let mut shaft = PathBuilder::stroke(px(stroke_width as f32));
+    shaft.move_to(point(
+        bounds.origin.x + px(start.x as f32),
+        bounds.origin.y + px(start.y as f32),
+    ));
+    shaft.line_to(point(
+        bounds.origin.x + px(base_x as f32),
+        bounds.origin.y + px(base_y as f32),
+    ));
+    if let Ok(path) = shaft.build() {
+        window.paint_path(path, col);
+    }
+
+    let mut head = PathBuilder::fill();
+    head.move_to(point(
+        bounds.origin.x + px(end.x as f32),
+        bounds.origin.y + px(end.y as f32),
+    ));
+    head.line_to(point(
+        bounds.origin.x + px(w1.x as f32),
+        bounds.origin.y + px(w1.y as f32),
+    ));
+    head.line_to(point(
+        bounds.origin.x + px(w2.x as f32),
+        bounds.origin.y + px(w2.y as f32),
+    ));
+    head.close();
+    if let Ok(path) = head.build() {
+        window.paint_path(path, col);
+    }
+}
+
+fn paint_ellipse(
+    bounds: Bounds<Pixels>,
+    rect: LogicalRect,
+    color: RgbaColor,
+    stroke_width: f64,
+    fill_mode: ShapeFillMode,
+    window: &mut Window,
+) {
+    let rx = (rect.width * 0.5) as f32;
+    let ry = (rect.height * 0.5) as f32;
+    if rx < 0.5 || ry < 0.5 {
+        return;
+    }
+    let cx = rect.x as f32 + rx;
+    let cy = rect.y as f32 + ry;
+    const SEGMENTS: usize = 48;
+
+    let build_ring = |mut builder: PathBuilder| -> Option<gpui_kit::Path> {
+        for i in 0..=SEGMENTS {
+            let theta = (i as f32 / SEGMENTS as f32) * std::f32::consts::TAU;
+            let pt = point(
+                bounds.origin.x + px(cx + rx * theta.cos()),
+                bounds.origin.y + px(cy + ry * theta.sin()),
+            );
+            if i == 0 {
+                builder.move_to(pt);
+            } else {
+                builder.line_to(pt);
+            }
+        }
+        builder.close();
+        builder.build().ok()
+    };
+
+    if fill_mode != ShapeFillMode::None
+        && let Some(path) = build_ring(PathBuilder::fill())
+    {
+        let fill_col = RgbaColor::new(color.r, color.g, color.b, fill_mode.fill_alpha());
+        window.paint_path(path, rgba(pack_rgba(fill_col)));
+    }
+    if fill_mode != ShapeFillMode::Solid
+        && let Some(path) = build_ring(PathBuilder::stroke(px(stroke_width as f32)))
+    {
+        window.paint_path(path, rgba(pack_rgba(color)));
+    }
+}
+
+fn paint_polyline(
+    bounds: Bounds<Pixels>,
+    points: &[LogicalPoint],
+    color: RgbaColor,
+    stroke_width: f64,
+    window: &mut Window,
+) {
+    let Some(first) = points.first() else {
+        return;
+    };
+    if points.len() == 1 {
+        let r = (stroke_width * 0.5).max(1.0) as f32;
+        let dot = Bounds::new(
+            point(
+                bounds.origin.x + px(first.x as f32 - r),
+                bounds.origin.y + px(first.y as f32 - r),
+            ),
+            size(px(r * 2.0), px(r * 2.0)),
+        );
+        window.paint_quad(quad(
+            dot,
+            r,
+            rgba(pack_rgba(color)),
+            0.0,
+            rgba(0x00000000),
+            BorderStyle::Solid,
+        ));
+        return;
+    }
+
+    let mut path = PathBuilder::stroke(px(stroke_width as f32));
+    path.move_to(point(
+        bounds.origin.x + px(first.x as f32),
+        bounds.origin.y + px(first.y as f32),
+    ));
+    for pt in &points[1..] {
+        path.line_to(point(
+            bounds.origin.x + px(pt.x as f32),
+            bounds.origin.y + px(pt.y as f32),
+        ));
+    }
+    if let Ok(built) = path.build() {
+        window.paint_path(built, rgba(pack_rgba(color)));
     }
 }
 

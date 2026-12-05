@@ -184,7 +184,7 @@ impl PreferencesWindowRegistry {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(560.0), px(468.0)),
+                size(px(640.0), px(508.0)),
                 cx,
             ))),
             titlebar: Some(TitlebarOptions {
@@ -724,6 +724,7 @@ impl PreferencesView {
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
@@ -739,13 +740,14 @@ impl PreferencesView {
                     .child(shortcut_item(t.sc_color, &["C"], p))
                     .child(shortcut_item(t.sc_copy, &["⌘", "C"], p))
                     .child(shortcut_item(t.sc_save, &["⌘", "S"], p))
-                    .child(shortcut_item(t.sc_tools, &["A", "R", "M", "V"], p))
+                    .child(shortcut_item(t.sc_tools, &["R/E/L/A", "D/H/M/N"], p))
                     .child(shortcut_item(t.sc_undo, &["⌘", "Z"], p))
                     .child(shortcut_item(t.sc_exit, &["Esc"], p)),
             )
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(px(8.0))

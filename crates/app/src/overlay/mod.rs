@@ -23,7 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use captr_core::annotation::{
     AnnotationShape, AnnotationStack, AnnotationStyle, AnnotationTool, MosaicDrawMode, MosaicStyle,
-    composite_annotations, compute_loupe_layout,
+    ShapeFillMode, composite_annotations, compute_loupe_layout, contrasting_ink,
 };
 use captr_core::capture::{CapturePhase, CaptureSessionState, HANDLE_HIT_RADIUS};
 use captr_core::coords::{
@@ -485,6 +485,18 @@ impl CaptureOverlayView {
         cx.notify();
     }
 
+    pub(super) fn set_highlighter_width(&mut self, width: f64, cx: &mut Context<Self>) {
+        self.style.highlighter_width = width;
+        self.persist_annotation_style();
+        cx.notify();
+    }
+
+    pub(super) fn set_fill_mode(&mut self, mode: ShapeFillMode, cx: &mut Context<Self>) {
+        self.style.fill_mode = mode;
+        self.persist_annotation_style();
+        cx.notify();
+    }
+
     pub(super) fn undo(&mut self, cx: &mut Context<Self>) {
         if self.annotations.undo() {
             self.ocr_layer = None;
@@ -746,10 +758,53 @@ impl CaptureOverlayView {
         self.status_toast = None;
     }
 
+    fn numbered_badge_radius(&self) -> f64 {
+        if self.style.stroke_width < 2.5 {
+            11.0
+        } else if self.style.stroke_width < 4.5 {
+            13.0
+        } else {
+            16.0
+        }
+    }
+
+    fn build_brush_shape(&self, points: Vec<LogicalPoint>) -> Option<AnnotationShape> {
+        match self.active_tool {
+            AnnotationTool::Pen => Some(AnnotationShape::Freehand {
+                points,
+                color: self.style.color,
+                stroke_width: self.style.stroke_width,
+            }),
+            AnnotationTool::Highlighter => Some(AnnotationShape::Highlighter {
+                points,
+                color: self.style.color,
+                stroke_width: self.style.highlighter_width,
+            }),
+            AnnotationTool::Mosaic => Some(match self.style.mosaic_style {
+                MosaicStyle::Pixelate => AnnotationShape::MosaicBrush {
+                    points,
+                    block_size: self.style.mosaic_block_size,
+                    radius: self.style.brush_radius,
+                },
+                MosaicStyle::GaussianBlur => AnnotationShape::BlurBrush {
+                    points,
+                    radius: self.style.brush_radius,
+                },
+            }),
+            _ => None,
+        }
+    }
+
     fn build_draft(&self, start: LogicalPoint, end: LogicalPoint) -> Option<AnnotationShape> {
         match self.active_tool {
-            AnnotationTool::Select => None,
+            AnnotationTool::Select | AnnotationTool::Pen | AnnotationTool::Highlighter => None,
             AnnotationTool::Arrow => Some(AnnotationShape::Arrow {
+                start,
+                end,
+                color: self.style.color,
+                stroke_width: self.style.stroke_width,
+            }),
+            AnnotationTool::Line => Some(AnnotationShape::Line {
                 start,
                 end,
                 color: self.style.color,
@@ -761,6 +816,28 @@ impl CaptureOverlayView {
                     rect,
                     color: self.style.color,
                     stroke_width: self.style.stroke_width,
+                    fill_mode: self.style.fill_mode,
+                })
+            }
+            AnnotationTool::Ellipse => {
+                let rect = LogicalRect::from_points(start, end);
+                (!rect.is_empty()).then_some(AnnotationShape::Ellipse {
+                    rect,
+                    color: self.style.color,
+                    stroke_width: self.style.stroke_width,
+                    fill_mode: self.style.fill_mode,
+                })
+            }
+            AnnotationTool::Numbered => {
+                let radius = self.numbered_badge_radius();
+                let dist = ((end.x - start.x).powi(2) + (end.y - start.y).powi(2)).sqrt();
+                let target = (dist >= radius + 6.0).then_some(end);
+                Some(AnnotationShape::Numbered {
+                    center: start,
+                    target,
+                    number: self.annotations.next_number(),
+                    color: self.style.color,
+                    radius,
                 })
             }
             AnnotationTool::Mosaic => {
@@ -816,20 +893,19 @@ impl CaptureOverlayView {
         if !self.draft_brush_points.is_empty() {
             if let Some(last) = self.draft_brush_points.last() {
                 let dist = ((pos.x - last.x).powi(2) + (pos.y - last.y).powi(2)).sqrt();
-                if dist >= 3.0 {
+                let min_step = if self.active_tool == AnnotationTool::Mosaic {
+                    3.0
+                } else {
+                    2.0
+                };
+                if dist >= min_step {
                     self.draft_brush_points.push(pos);
-                    self.draft_shape = Some(match self.style.mosaic_style {
-                        MosaicStyle::Pixelate => AnnotationShape::MosaicBrush {
-                            points: self.draft_brush_points.clone(),
-                            block_size: self.style.mosaic_block_size,
-                            radius: self.style.brush_radius,
-                        },
-                        MosaicStyle::GaussianBlur => AnnotationShape::BlurBrush {
-                            points: self.draft_brush_points.clone(),
-                            radius: self.style.brush_radius,
-                        },
-                    });
-                    self.rebuild_blur_preview(false, cx);
+                    self.draft_shape = self.build_brush_shape(self.draft_brush_points.clone());
+                    if self.active_tool == AnnotationTool::Mosaic {
+                        self.rebuild_blur_preview(false, cx);
+                    } else {
+                        self.refresh_vector_shapes_cache();
+                    }
                     cx.notify();
                 }
             }
@@ -960,26 +1036,30 @@ impl CaptureOverlayView {
         if self.session.phase() == CapturePhase::Selected
             && self.active_tool != AnnotationTool::Select
         {
-            if self.active_tool == AnnotationTool::Mosaic
-                && self.style.mosaic_draw_mode == MosaicDrawMode::Brush
-            {
+            let is_freehand = matches!(
+                self.active_tool,
+                AnnotationTool::Pen | AnnotationTool::Highlighter
+            ) || (self.active_tool == AnnotationTool::Mosaic
+                && self.style.mosaic_draw_mode == MosaicDrawMode::Brush);
+            if is_freehand {
                 self.draft_brush_points.clear();
                 self.draft_brush_points.push(pos);
-                self.draft_shape = Some(match self.style.mosaic_style {
-                    MosaicStyle::Pixelate => AnnotationShape::MosaicBrush {
-                        points: self.draft_brush_points.clone(),
-                        block_size: self.style.mosaic_block_size,
-                        radius: self.style.brush_radius,
-                    },
-                    MosaicStyle::GaussianBlur => AnnotationShape::BlurBrush {
-                        points: self.draft_brush_points.clone(),
-                        radius: self.style.brush_radius,
-                    },
-                });
-                self.rebuild_blur_preview(true, cx);
+                self.draft_shape = self.build_brush_shape(self.draft_brush_points.clone());
+                if self.active_tool == AnnotationTool::Mosaic {
+                    self.rebuild_blur_preview(true, cx);
+                } else {
+                    self.refresh_vector_shapes_cache();
+                }
             } else {
                 self.draft_origin = Some(pos);
-                self.draft_shape = None;
+                self.draft_shape = if self.active_tool == AnnotationTool::Numbered {
+                    self.build_draft(pos, pos)
+                } else {
+                    None
+                };
+                if self.draft_shape.is_some() {
+                    self.refresh_vector_shapes_cache();
+                }
             }
             cx.notify();
             return;
@@ -1011,21 +1091,15 @@ impl CaptureOverlayView {
 
         if !self.draft_brush_points.is_empty() {
             let points = std::mem::take(&mut self.draft_brush_points);
-            let shape = match self.style.mosaic_style {
-                MosaicStyle::Pixelate => AnnotationShape::MosaicBrush {
-                    points,
-                    block_size: self.style.mosaic_block_size,
-                    radius: self.style.brush_radius,
-                },
-                MosaicStyle::GaussianBlur => AnnotationShape::BlurBrush {
-                    points,
-                    radius: self.style.brush_radius,
-                },
-            };
-            self.annotations.push(shape);
-            self.ocr_layer = None;
+            if let Some(shape) = self.build_brush_shape(points) {
+                self.annotations.push(shape);
+                self.ocr_layer = None;
+            }
             self.draft_shape = None;
-            self.rebuild_blur_preview(true, cx);
+            self.refresh_vector_shapes_cache();
+            if self.active_tool == AnnotationTool::Mosaic {
+                self.rebuild_blur_preview(true, cx);
+            }
             cx.notify();
             return;
         }
@@ -1109,8 +1183,23 @@ impl CaptureOverlayView {
             "r" if !cmd && self.session.phase() == CapturePhase::Selected => {
                 self.toggle_tool(AnnotationTool::Rectangle, cx);
             }
+            "e" if !cmd && self.session.phase() == CapturePhase::Selected => {
+                self.toggle_tool(AnnotationTool::Ellipse, cx);
+            }
+            "l" if !cmd && self.session.phase() == CapturePhase::Selected => {
+                self.toggle_tool(AnnotationTool::Line, cx);
+            }
+            "d" if !cmd && self.session.phase() == CapturePhase::Selected => {
+                self.toggle_tool(AnnotationTool::Pen, cx);
+            }
+            "h" if !cmd && self.session.phase() == CapturePhase::Selected => {
+                self.toggle_tool(AnnotationTool::Highlighter, cx);
+            }
             "m" if !cmd && self.session.phase() == CapturePhase::Selected => {
                 self.toggle_tool(AnnotationTool::Mosaic, cx);
+            }
+            "n" if !cmd && self.session.phase() == CapturePhase::Selected => {
+                self.toggle_tool(AnnotationTool::Numbered, cx);
             }
             "o" if !cmd && self.session.phase() == CapturePhase::Selected => self.toggle_ocr(cx),
             "p" if !cmd && self.session.phase() == CapturePhase::Selected => {
@@ -1424,6 +1513,42 @@ impl Render for CaptureOverlayView {
         }
 
         root = root.child(overlay_canvas);
+
+        // Crisp system-font digit labels centered inside Numbered step badges.
+        for shape in self.cached_vector_shapes.iter() {
+            if let AnnotationShape::Numbered {
+                center,
+                number,
+                color,
+                radius,
+                ..
+            } = shape
+            {
+                let d = (*radius * 2.0) as f32;
+                let font_px = if *number >= 100 {
+                    (*radius * 0.86) as f32
+                } else if *number >= 10 {
+                    (*radius * 1.04) as f32
+                } else {
+                    (*radius * 1.18) as f32
+                };
+                let ink = contrasting_ink(*color);
+                root = root.child(
+                    div()
+                        .absolute()
+                        .left(px(center.x as f32 - *radius as f32))
+                        .top(px(center.y as f32 - *radius as f32))
+                        .w(px(d))
+                        .h(px(d))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(rgba(pack_rgba(ink)))
+                        .text_size(px(font_px))
+                        .child(number.to_string()),
+                );
+            }
+        }
 
         // Pixel dimension ruler badge with breathing room above top-left handle.
         if let Some(rect) = highlight
