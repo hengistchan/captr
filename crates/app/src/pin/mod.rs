@@ -1,0 +1,730 @@
+//! Borderless always-on-top Smart Pin floating window view.
+//!
+//! Features:
+//! - Drag anywhere on the pinned image to reposition smoothly.
+//! - Scroll wheel to zoom (`25%..=400%`), `Cmd+Scroll` or `[` / `]` to adjust opacity.
+//! - Click-through toggle (`Cmd+T` or hover toolbar) unlockable via the menu bar.
+//! - Direct offline Apple Vision OCR text selection right on top of the pinned image.
+
+pub mod registry;
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use captr_core::coords::{LogicalPoint, LogicalRect, LogicalSize, PhysicalSize};
+use captr_core::ocr::{NormalizedTextBlock, OcrLayerState};
+use captr_core::pin::PinState;
+use captr_platform::{OverlayWindowMode, PlatformServices};
+use gpui_kit::{
+    App, AppContext, AsyncApp, Bounds, ClickEvent, Context, DisplayId, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Render, RenderImage, ScrollEvent, StatefulInteractiveElement,
+    Styled, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
+    canvas as gpui_canvas, div, img, point, px, rgba, size,
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+use self::registry::PinWindowRegistry;
+use crate::overlay::canvas::paint_ocr_layer;
+
+const TOAST_AUTO_DISMISS_MS: u64 = 1_600;
+const COMPACT_TOOLBAR_THRESHOLD_PX: f32 = 220.0;
+
+/// Floating borderless Smart Pin view mounted in its own always-on-top window.
+pub struct SmartPinView {
+    pin_id: u64,
+    rgba: Arc<Vec<u8>>,
+    phys_size: PhysicalSize,
+    render_image: Arc<RenderImage>,
+    services: PlatformServices,
+    pin_registry: PinWindowRegistry,
+    raw_handle: Option<RawWindowHandle>,
+    state: PinState,
+    ocr_layer: Option<OcrLayerState>,
+    ocr_loading: bool,
+    hovered: bool,
+    focus_handle: FocusHandle,
+    status_toast: Option<String>,
+    toast_seq: u64,
+}
+
+impl Drop for SmartPinView {
+    fn drop(&mut self) {
+        self.pin_registry.unregister(self.pin_id);
+    }
+}
+
+impl SmartPinView {
+    /// Creates a new [`SmartPinView`] from a composited RGBA buffer and its
+    /// pre-built BGRA [`RenderImage`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        pin_id: u64,
+        rgba: Arc<Vec<u8>>,
+        phys_size: PhysicalSize,
+        render_image: Arc<RenderImage>,
+        base_size: LogicalSize,
+        services: PlatformServices,
+        pin_registry: PinWindowRegistry,
+        raw_handle: Option<RawWindowHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+
+        Self {
+            pin_id,
+            rgba,
+            phys_size,
+            render_image,
+            services,
+            pin_registry,
+            raw_handle,
+            state: PinState::new(base_size),
+            ocr_layer: None,
+            ocr_loading: false,
+            hovered: false,
+            focus_handle,
+            status_toast: None,
+            toast_seq: 0,
+        }
+    }
+
+    /// Returns the pure-Rust [`PinState`] for inspection and testing.
+    #[must_use]
+    pub const fn state(&self) -> &PinState {
+        &self.state
+    }
+
+    /// Updates click-through state from external controllers (e.g. menu bar unlock).
+    pub fn set_click_through_state(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.state.set_click_through(enabled);
+        if !enabled {
+            self.show_toast("Unlocked", cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn show_toast(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let seq = self.toast_seq;
+        self.status_toast = Some(message.into());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(TOAST_AUTO_DISMISS_MS))
+                .await;
+            let _ = this.update(cx, |pin, cx| {
+                if pin.toast_seq == seq && pin.status_toast.is_some() {
+                    pin.status_toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn clear_toast(&mut self) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        self.status_toast = None;
+    }
+
+    fn apply_native_pin_config(
+        &self,
+        bounds: Option<LogicalRect>,
+        make_key: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(raw) = self.raw_handle else {
+            return;
+        };
+        let overlay = Arc::clone(&self.services.overlay);
+        let opacity = self.state.opacity();
+        let click_through = self.state.is_click_through();
+
+        // Apply native `NSWindow` frame/alpha/click-through changes outside any
+        // GPUI `App` RefCell borrow so AppKit resize callbacks never collide.
+        cx.spawn(async move |_, _cx| {
+            if let Err(err) = overlay.configure_window(
+                raw,
+                OverlayWindowMode::SmartPin {
+                    bounds,
+                    opacity,
+                    click_through,
+                    make_key,
+                },
+            ) {
+                tracing::error!(error = %err, "failed to update native Smart Pin window");
+            }
+        })
+        .detach();
+    }
+
+    fn apply_zoom(
+        &mut self,
+        zoom_fn: impl FnOnce(&mut PinState) -> LogicalSize,
+        cx: &mut Context<Self>,
+    ) {
+        let new_size = zoom_fn(&mut self.state);
+        if let Some(layer) = &mut self.ocr_layer {
+            layer.reproject(LogicalRect::new(0.0, 0.0, new_size.width, new_size.height));
+        }
+        self.show_toast(format!("{}%", self.state.scale_percent()), cx);
+
+        if let Some(raw) = self.raw_handle {
+            let overlay = Arc::clone(&self.services.overlay);
+            let state_copy = self.state;
+            cx.spawn(async move |_, _cx| {
+                let target_bounds = overlay
+                    .window_bounds(raw)
+                    .ok()
+                    .flatten()
+                    .map(|prev| state_copy.centered_bounds_from(prev));
+                let _ = overlay.configure_window(
+                    raw,
+                    OverlayWindowMode::SmartPin {
+                        bounds: target_bounds,
+                        opacity: state_copy.opacity(),
+                        click_through: state_copy.is_click_through(),
+                        make_key: false,
+                    },
+                );
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn adjust_opacity(&mut self, delta: f64, cx: &mut Context<Self>) {
+        self.state.adjust_opacity(delta);
+        self.show_toast(format!("{}% alpha", self.state.opacity_percent()), cx);
+        self.apply_native_pin_config(None, false, cx);
+    }
+
+    fn toggle_click_through(&mut self, cx: &mut Context<Self>) {
+        let enabled = self.state.toggle_click_through();
+        if enabled {
+            self.hovered = false;
+            self.show_toast("Pass-through ON", cx);
+        } else {
+            self.show_toast("Pass-through OFF", cx);
+        }
+        self.apply_native_pin_config(None, !enabled, cx);
+    }
+
+    /// Toggles the in-pin Apple Vision OCR text-selection layer.
+    pub fn toggle_ocr(&mut self, cx: &mut Context<Self>) {
+        if self.state.is_ocr_active() {
+            self.state.set_ocr_active(false);
+            if let Some(layer) = &mut self.ocr_layer {
+                layer.clear_selection();
+            }
+            self.clear_toast();
+            cx.notify();
+            return;
+        }
+
+        // Reuse cached OCR results if already recognized for this pin.
+        if let Some(layer) = &mut self.ocr_layer {
+            let cur = self.state.current_size();
+            layer.reproject(LogicalRect::new(0.0, 0.0, cur.width, cur.height));
+            let count = layer.len();
+            self.state.set_ocr_active(true);
+            self.show_toast(format!("{count} blocks · ⌘C"), cx);
+            return;
+        }
+
+        if self.ocr_loading {
+            return;
+        }
+
+        self.ocr_loading = true;
+        self.state.set_ocr_active(true);
+        self.show_toast("OCR…", cx);
+
+        let rgba = Arc::clone(&self.rgba);
+        let phys_size = self.phys_size;
+        let ocr_engine = Arc::clone(&self.services.ocr);
+
+        cx.spawn(async move |this, cx| {
+            let started = Instant::now();
+            let result = cx
+                .background_executor()
+                .spawn(async move { ocr_engine.recognize_rgba(&rgba, phys_size) })
+                .await;
+
+            let _ = this.update(cx, |pin, cx| {
+                pin.ocr_loading = false;
+                match result {
+                    Ok(blocks) if blocks.is_empty() => {
+                        pin.state.set_ocr_active(false);
+                        pin.show_toast("No text detected", cx);
+                    }
+                    Ok(blocks) => {
+                        let normalized: Vec<NormalizedTextBlock> = blocks
+                            .into_iter()
+                            .map(|b| NormalizedTextBlock {
+                                text: b.text,
+                                normalized_bounds: b.normalized_bounds,
+                                confidence: b.confidence,
+                            })
+                            .collect();
+                        let cur = pin.state.current_size();
+                        let layer = OcrLayerState::from_blocks(
+                            &normalized,
+                            LogicalRect::new(0.0, 0.0, cur.width, cur.height),
+                        );
+                        let count = layer.len();
+                        pin.ocr_layer = Some(layer);
+                        tracing::info!(
+                            blocks = count,
+                            elapsed_ms = started.elapsed().as_millis(),
+                            "Smart Pin Vision OCR complete"
+                        );
+                        pin.show_toast(format!("{count} blocks · ⌘C"), cx);
+                    }
+                    Err(err) => {
+                        tracing::error!(error = %err, "Smart Pin Vision OCR failed");
+                        pin.state.set_ocr_active(false);
+                        pin.show_toast("OCR failed", cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn copy_action(&mut self, cx: &mut Context<Self>) {
+        if self.state.is_ocr_active()
+            && let Some(layer) = &self.ocr_layer
+            && !layer.is_empty()
+        {
+            let text = layer.copy_text();
+            if !text.is_empty() {
+                match self.services.clipboard.write_text(&text) {
+                    Ok(()) => {
+                        let count = if layer.has_selection() {
+                            layer.selected_count()
+                        } else {
+                            layer.len()
+                        };
+                        self.show_toast(format!("Copied text ({count} blocks)"), cx);
+                    }
+                    Err(err) => {
+                        tracing::error!(error = %err, "failed to copy OCR text from Smart Pin");
+                    }
+                }
+                return;
+            }
+        }
+
+        let rgba = Arc::clone(&self.rgba);
+        let phys_size = self.phys_size;
+        let clipboard = Arc::clone(&self.services.clipboard);
+        self.show_toast("Copied image", cx);
+
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(err) = clipboard.write_image_rgba(&rgba, phys_size) {
+                    tracing::error!(error = %err, "failed to copy Smart Pin image to clipboard");
+                }
+            })
+            .detach();
+    }
+
+    fn close_pin(&self, cx: &mut Context<Self>) {
+        let pin_id = self.pin_id;
+        let registry = self.pin_registry.clone();
+        let overlay = Arc::clone(&self.services.overlay);
+        cx.defer(move |cx| {
+            registry.close_pin(pin_id, overlay.as_ref(), cx);
+        });
+    }
+
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.button != MouseButton::Left {
+            return;
+        }
+        self.focus_handle.focus(window, cx);
+        self.clear_toast();
+
+        if self.state.is_ocr_active()
+            && let Some(layer) = &mut self.ocr_layer
+        {
+            let pos = LogicalPoint::new(
+                f64::from(f32::from(event.position.x)),
+                f64::from(f32::from(event.position.y)),
+            );
+            layer.on_pointer_down(pos);
+            cx.notify();
+            return;
+        }
+
+        if event.click_count >= 2 {
+            self.close_pin(cx);
+            return;
+        }
+
+        window.start_window_move();
+    }
+
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.state.is_ocr_active() {
+            return;
+        }
+        let Some(layer) = &mut self.ocr_layer else {
+            return;
+        };
+        let pos = LogicalPoint::new(
+            f64::from(f32::from(event.position.x)),
+            f64::from(f32::from(event.position.y)),
+        );
+        if layer.on_pointer_move(pos) {
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_up(&mut self, event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if event.button != MouseButton::Left || !self.state.is_ocr_active() {
+            return;
+        }
+        let Some(layer) = &mut self.ocr_layer else {
+            return;
+        };
+        let pos = LogicalPoint::new(
+            f64::from(f32::from(event.position.x)),
+            f64::from(f32::from(event.position.y)),
+        );
+        if layer.on_pointer_up(pos) {
+            cx.notify();
+        }
+    }
+
+    fn on_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let delta_y = f64::from(f32::from(event.delta.pixel_delta(px(20.0)).y));
+        if delta_y.abs() < 1e-4 {
+            return;
+        }
+        if event.modifiers.platform || event.modifiers.alt {
+            let opacity_delta = (delta_y * 0.002).clamp(-0.15, 0.15);
+            self.adjust_opacity(opacity_delta, cx);
+        } else {
+            self.apply_zoom(|pin| pin.zoom_by_scroll(delta_y), cx);
+        }
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let cmd = event.keystroke.modifiers.platform;
+
+        match key {
+            "escape" => {
+                if self.state.is_ocr_active() {
+                    self.toggle_ocr(cx);
+                } else {
+                    self.close_pin(cx);
+                }
+            }
+            "w" if cmd => self.close_pin(cx),
+            "c" if cmd => self.copy_action(cx),
+            "a" if cmd && self.state.is_ocr_active() => {
+                if let Some(layer) = &mut self.ocr_layer {
+                    layer.select_all();
+                    cx.notify();
+                }
+            }
+            "o" => self.toggle_ocr(cx),
+            "t" if cmd => self.toggle_click_through(cx),
+            "0" => {
+                self.apply_zoom(PinState::reset_transform, cx);
+                self.apply_native_pin_config(None, false, cx);
+            }
+            "[" => self.adjust_opacity(-0.1, cx),
+            "]" => self.adjust_opacity(0.1, cx),
+            "-" => self.apply_zoom(|pin| pin.zoom_by_factor(0.85), cx),
+            "=" | "+" => self.apply_zoom(|pin| pin.zoom_by_factor(1.15), cx),
+            _ => {}
+        }
+    }
+}
+
+impl Focusable for SmartPinView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for SmartPinView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let cur_size = self.state.current_size();
+        let w = cur_size.width as f32;
+        let h = cur_size.height as f32;
+        let ocr_active = self.state.is_ocr_active();
+        let ocr_snapshot = if ocr_active {
+            self.ocr_layer.clone()
+        } else {
+            None
+        };
+
+        let mut root = div()
+            .id(("captr-smart-pin", self.pin_id as usize))
+            .track_focus(&self.focus_handle)
+            .relative()
+            .w(px(w))
+            .h(px(h))
+            .rounded(px(8.0))
+            .overflow_hidden();
+        if ocr_active {
+            root = root.cursor_text();
+        }
+        root = root
+            .border_1()
+            .border_color(if self.state.is_click_through() {
+                rgba(0xF59E0B99)
+            } else {
+                rgba(0xFFFFFF44)
+            })
+            .on_hover(cx.listener(|this, hovered, _, cx| {
+                if this.hovered != *hovered {
+                    this.hovered = *hovered;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_scroll(cx.listener(Self::on_scroll))
+            .on_key_down(cx.listener(Self::on_key_down))
+            .child(
+                img(self.render_image.clone())
+                    .absolute()
+                    .inset_0()
+                    .w(px(w))
+                    .h(px(h)),
+            );
+
+        if let Some(ocr) = ocr_snapshot {
+            let ocr_canvas = gpui_canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    paint_ocr_layer(bounds, &ocr, window);
+                },
+            )
+            .absolute()
+            .inset_0()
+            .size_full();
+            root = root.child(ocr_canvas);
+        }
+
+        if self.hovered && !self.state.is_click_through() {
+            let compact = w < COMPACT_TOOLBAR_THRESHOLD_PX;
+            let ocr_label = if compact { "T" } else { "OCR" };
+            let pass_label = if compact { "◎" } else { "Pass" };
+            let copy_label = if compact {
+                "⎘"
+            } else if ocr_active && self.ocr_layer.as_ref().is_some_and(|l| !l.is_empty()) {
+                "Copy Text"
+            } else {
+                "Copy"
+            };
+            root = root.child(
+                div()
+                    .id("pin-micro-toolbar")
+                    .absolute()
+                    .top(px(8.0))
+                    .right(px(8.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .rounded(px(10.0))
+                    .bg(rgba(0x111827E6))
+                    .border_1()
+                    .border_color(rgba(0xFFFFFF33))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(pin_btn(
+                        "pin-ocr",
+                        ocr_label,
+                        ocr_active,
+                        cx.listener(|this, _, _, cx| this.toggle_ocr(cx)),
+                    ))
+                    .child(pin_btn(
+                        "pin-pass",
+                        pass_label,
+                        self.state.is_click_through(),
+                        cx.listener(|this, _, _, cx| this.toggle_click_through(cx)),
+                    ))
+                    .child(pin_btn(
+                        "pin-copy",
+                        copy_label,
+                        false,
+                        cx.listener(|this, _, _, cx| this.copy_action(cx)),
+                    ))
+                    .child(pin_btn(
+                        "pin-close",
+                        "×",
+                        false,
+                        cx.listener(|this, _, _, cx| this.close_pin(cx)),
+                    )),
+            );
+        }
+
+        if let Some(toast) = &self.status_toast {
+            root = root.child(
+                div()
+                    .absolute()
+                    .bottom(px(8.0))
+                    .left(px(8.0))
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .bg(rgba(0x111827E6))
+                    .border_1()
+                    .border_color(rgba(0xFFFFFF24))
+                    .text_color(rgba(0xF9FAFBFF))
+                    .text_xs()
+                    .child(toast.clone()),
+            );
+        }
+
+        root
+    }
+}
+
+fn pin_btn(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px(px(7.0))
+        .py(px(3.0))
+        .rounded(px(6.0))
+        .bg(if active {
+            rgba(0x38BDF848)
+        } else {
+            rgba(0x00000000)
+        })
+        .hover(|s| s.bg(rgba(0xFFFFFF1A)))
+        .text_color(if active {
+            rgba(0x7DD3FCFF)
+        } else {
+            rgba(0xF3F4F6FF)
+        })
+        .text_xs()
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(label)
+}
+
+/// Spawns a new borderless always-on-top Smart Pin window positioned at
+/// `global_bounds` on `display_id`.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_smart_pin(
+    rgba: Vec<u8>,
+    phys_size: PhysicalSize,
+    render_image: Arc<RenderImage>,
+    display_id: u32,
+    global_bounds: LogicalRect,
+    services: PlatformServices,
+    pin_registry: PinWindowRegistry,
+    cx: &mut AsyncApp,
+) {
+    let base_size = LogicalSize::new(global_bounds.width, global_bounds.height);
+    let pin_id = pin_registry.allocate_id();
+    let rgba = Arc::new(rgba);
+    let mut raw_handle = None;
+
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            point(px(0.0), px(0.0)),
+            size(px(base_size.width as f32), px(base_size.height as f32)),
+        ))),
+        display_id: Some(DisplayId::new(u64::from(display_id))),
+        titlebar: None,
+        focus: false,
+        show: false,
+        kind: WindowKind::PopUp,
+        is_movable: true,
+        is_resizable: false,
+        is_minimizable: false,
+        inactive_frame_interval: None,
+        low_power_frame_interval: None,
+        thermal_frame_interval: None,
+        window_background: WindowBackgroundAppearance::Transparent,
+        use_display_p3: false,
+        ..WindowOptions::default()
+    };
+
+    let reg = pin_registry.clone();
+    let svc = services.clone();
+    let mut weak_view = None;
+    let opened = cx.update(|cx| {
+        cx.open_window(options, |window, cx| {
+            if let Ok(handle) = HasWindowHandle::window_handle(window) {
+                raw_handle = Some(handle.as_raw());
+            }
+            let view = cx.new(|cx| {
+                SmartPinView::new(
+                    pin_id,
+                    rgba,
+                    phys_size,
+                    render_image,
+                    base_size,
+                    svc,
+                    reg.clone(),
+                    raw_handle,
+                    window,
+                    cx,
+                )
+            });
+            weak_view = Some(view.downgrade());
+            view
+        })
+    });
+
+    match opened {
+        Ok(window_handle) => {
+            if let Some(weak) = weak_view {
+                pin_registry.register(pin_id, window_handle.into(), weak, raw_handle);
+            }
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "failed to open Smart Pin window");
+            return;
+        }
+    }
+
+    // Configure native NSWindow frame, floating level, shadow, and first responder
+    // OUTSIDE `cx.update` so synchronous AppKit resize/move callbacks never collide
+    // with GPUI's `App` RefCell borrow.
+    if let Some(raw) = raw_handle
+        && let Err(err) = services.overlay.configure_window(
+            raw,
+            OverlayWindowMode::SmartPin {
+                bounds: Some(global_bounds),
+                opacity: 1.0,
+                click_through: false,
+                make_key: true,
+            },
+        )
+    {
+        tracing::error!(error = %err, "failed to configure native Smart Pin window");
+    }
+}

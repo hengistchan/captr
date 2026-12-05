@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use crate::error::PlatformError;
 use crate::traits::{
-    ClipboardProvider, PermissionChecker, ScreenCapturer, UiElementDetector, WindowDetector,
-    WindowOverlayExt,
+    ClipboardProvider, OcrEngine, PermissionChecker, ScreenCapturer, UiElementDetector,
+    WindowDetector, WindowOverlayExt,
 };
 
 /// High-level events pushed immediately by native OS hotkey and tray callbacks.
@@ -17,6 +17,10 @@ use crate::traits::{
 pub enum ShellEvent {
     /// Global capture shortcut or tray "Capture" item triggered.
     Capture,
+    /// System-wide `Esc` pressed while a capture overlay session is active.
+    CancelCapture,
+    /// Tray item triggered to disable click-through on all floating Smart Pins.
+    UnlockClickThroughPins,
     /// Tray "Preferences" item clicked.
     OpenPreferences,
     /// Tray "Quit" item clicked.
@@ -39,6 +43,8 @@ pub struct PlatformServices {
     pub windows: Arc<dyn WindowDetector>,
     /// Optional UI-element detector (gracefully degrades when unauthorized).
     pub ui_elements: Arc<dyn UiElementDetector>,
+    /// Offline OCR engine (e.g. Apple Vision on macOS).
+    pub ocr: Arc<dyn OcrEngine>,
     /// System clipboard image & text writer.
     pub clipboard: Arc<dyn ClipboardProvider>,
     /// Native overlay & Smart Pin window configurator.
@@ -55,6 +61,7 @@ pub fn default_services() -> Result<PlatformServices, PlatformError> {
             capturer: Arc::new(crate::macos::MacScreenCapturer),
             windows: Arc::new(crate::macos::MacWindowDetector),
             ui_elements: Arc::new(crate::macos::MacUiElementDetector),
+            ocr: Arc::new(crate::macos::MacVisionOcrEngine),
             clipboard: Arc::new(crate::macos::MacClipboardProvider),
             overlay: Arc::new(crate::macos::MacWindowOverlayExt),
             permissions: Arc::new(crate::macos::MacPermissionChecker),

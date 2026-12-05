@@ -1,16 +1,17 @@
 //! macOS 15+ native backend for `captr-platform`.
 //!
-//! Stage 1 implements:
+//! Implements:
 //! - Menu-bar-only activation policy (`NSApplicationActivationPolicy::Accessory`)
-//! - Global capture hotkey registration (`Cmd+Shift+4`-style / `Cmd+Shift+X`)
-//! - System menu-bar tray icon & menu (`Capture`, `Preferences`, `Quit`)
-//!
-//! Stage 2–4 will flesh out `ScreenCaptureKit`, `CGWindowList`, `AXUIElement`,
-//! `NSWindow` overlay/pin configuration, and Apple Vision OCR under this module.
+//! - Global capture hotkey registration (`Cmd+Shift+X`, configurable in Stage 5)
+//! - Native AppKit `NSStatusBar` menu-bar icon & context menu
+//! - `ScreenCaptureKit` parallel multi-display capture, `CGWindowList` window
+//!   snapshots, progressive `AXUIElement` UI-element detection, `NSWindow`
+//!   overlay/Smart Pin configuration, and offline Apple Vision OCR.
 
 pub mod accessibility;
 pub mod capture;
 pub mod clipboard;
+pub mod ocr;
 pub mod overlay;
 pub mod permissions;
 pub mod windows;
@@ -18,10 +19,12 @@ pub mod windows;
 pub use accessibility::MacUiElementDetector;
 pub use capture::MacScreenCapturer;
 pub use clipboard::MacClipboardProvider;
+pub use ocr::MacVisionOcrEngine;
 pub use overlay::MacWindowOverlayExt;
 pub use permissions::MacPermissionChecker;
 pub use windows::MacWindowDetector;
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use captr_core::coords::PhysicalSize;
@@ -48,6 +51,48 @@ pub struct MacShellGuard {
     _hotkeys: MacGlobalHotkeyManager,
 }
 
+thread_local! {
+    static ESCAPE_HOTKEY_MANAGER: RefCell<Option<(NativeHotKeyManager, bool)>> =
+        const { RefCell::new(None) };
+}
+
+fn capture_escape_hotkey() -> HotKey {
+    HotKey::new(None, Code::Escape)
+}
+
+/// Temporarily registers or unregisters the global `Esc` hotkey on the macOS
+/// main thread so pressing `Esc` exits a `NonactivatingPanel` capture overlay
+/// reliably even when another app remains active.
+pub(crate) fn set_capture_escape_hotkey_enabled(enabled: bool) -> Result<(), PlatformError> {
+    let _mtm = MainThreadMarker::new().ok_or(PlatformError::NotMainThread)?;
+    let hotkey = capture_escape_hotkey();
+
+    ESCAPE_HOTKEY_MANAGER.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if enabled {
+            if guard.is_none() {
+                let manager = NativeHotKeyManager::new()
+                    .map_err(|err| PlatformError::Hotkey(err.to_string()))?;
+                *guard = Some((manager, false));
+            }
+            if let Some((manager, registered)) = guard.as_mut()
+                && !*registered
+            {
+                manager
+                    .register(hotkey)
+                    .map_err(|err| PlatformError::Hotkey(err.to_string()))?;
+                *registered = true;
+            }
+        } else if let Some((manager, registered)) = guard.as_mut()
+            && *registered
+        {
+            let _ = manager.unregister(hotkey);
+            *registered = false;
+        }
+        Ok(())
+    })
+}
+
 /// Initializes macOS menu-bar-only mode, tray icon, and event-driven hotkey +
 /// menu callbacks (0% idle CPU, sub-millisecond trigger latency).
 pub fn init_macos_shell(
@@ -58,22 +103,29 @@ pub fn init_macos_shell(
     let tray = MacTrayManager::new()?;
     let mut hotkeys = MacGlobalHotkeyManager::new()?;
     let capture_hotkey_id = hotkeys.register_capture_hotkey().ok();
+    let escape_hotkey_id = capture_escape_hotkey().id();
 
     let hotkey_cb = Arc::clone(&on_event);
     GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
-        if capture_hotkey_id.is_some_and(|id| event.id() == id)
-            && event.state() == HotKeyState::Pressed
-        {
+        if event.state() != HotKeyState::Pressed {
+            return;
+        }
+        if capture_hotkey_id.is_some_and(|id| event.id() == id) {
             hotkey_cb(ShellEvent::Capture);
+        } else if event.id() == escape_hotkey_id {
+            hotkey_cb(ShellEvent::CancelCapture);
         }
     }));
 
     let capture_id = tray.capture_id.clone();
+    let unlock_pins_id = tray.unlock_pins_id.clone();
     let preferences_id = tray.preferences_id.clone();
     let quit_id = tray.quit_id.clone();
     MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
         if event.id == capture_id {
             on_event(ShellEvent::Capture);
+        } else if event.id == unlock_pins_id {
+            on_event(ShellEvent::UnlockClickThroughPins);
         } else if event.id == preferences_id {
             on_event(ShellEvent::OpenPreferences);
         } else if event.id == quit_id {
@@ -209,6 +261,7 @@ pub struct MacTrayManager {
     _click_target: Option<Retained<StatusItemClickTarget>>,
     _menu: Menu,
     capture_id: MenuId,
+    unlock_pins_id: MenuId,
     preferences_id: MenuId,
     quit_id: MenuId,
 }
@@ -228,16 +281,24 @@ impl MacTrayManager {
 
         let menu = Menu::new();
         let capture_item = MenuItem::new("Capture Area (⌘⇧X)", true, None);
+        let unlock_pins_item = MenuItem::new("Unlock Click-Through Pins", true, None);
         let preferences_item = MenuItem::new("Preferences…", true, None);
         let separator = PredefinedMenuItem::separator();
         let quit_item = MenuItem::new("Quit Captr", true, None);
 
         let capture_id = capture_item.id().clone();
+        let unlock_pins_id = unlock_pins_item.id().clone();
         let preferences_id = preferences_item.id().clone();
         let quit_id = quit_item.id().clone();
 
-        menu.append_items(&[&capture_item, &preferences_item, &separator, &quit_item])
-            .map_err(|err| PlatformError::Tray(err.to_string()))?;
+        menu.append_items(&[
+            &capture_item,
+            &unlock_pins_item,
+            &preferences_item,
+            &separator,
+            &quit_item,
+        ])
+        .map_err(|err| PlatformError::Tray(err.to_string()))?;
 
         let status_bar = NSStatusBar::systemStatusBar();
         let status_item = status_bar.statusItemWithLength(NSSquareStatusItemLength);
@@ -274,6 +335,7 @@ impl MacTrayManager {
             _click_target: click_target,
             _menu: menu,
             capture_id,
+            unlock_pins_id,
             preferences_id,
             quit_id,
         })
@@ -286,6 +348,9 @@ impl TrayManager for MacTrayManager {
         while let Ok(event) = receiver.try_recv() {
             if event.id == self.capture_id {
                 return Some(TrayAction::Capture);
+            }
+            if event.id == self.unlock_pins_id {
+                return Some(TrayAction::UnlockClickThroughPins);
             }
             if event.id == self.preferences_id {
                 return Some(TrayAction::OpenPreferences);

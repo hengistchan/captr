@@ -43,6 +43,7 @@ objc2-app-kit = { version = "0.3", features = [
     "NSImage",
     "NSMenu",
     "NSMenuItem",
+    "NSPanel",
     "NSPasteboard",
     "NSResponder",
     "NSRunningApplication",
@@ -81,6 +82,7 @@ objc2-foundation = { version = "0.3", features = [
     "NSString",
 ] }
 objc2-screen-capture-kit = "0.3.2"
+objc2-vision = "0.3.2"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

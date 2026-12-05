@@ -25,6 +25,7 @@ use tracing_subscriber::EnvFilter;
 use captr_app::overlay::CaptureOverlayView;
 use captr_app::overlay::canvas::build_render_image;
 use captr_app::overlay::registry::OverlayWindowRegistry;
+use captr_app::pin::registry::PinWindowRegistry;
 
 fn main() {
     init_tracing();
@@ -51,6 +52,7 @@ fn bootstrap_app(cx: &mut App) {
 
     let (tx, rx) = async_channel::unbounded::<ShellEvent>();
     let active_overlays = OverlayWindowRegistry::default();
+    let active_pins = PinWindowRegistry::default();
 
     cx.spawn(async move |cx| {
         // Wait one brief tick after `applicationDidFinishLaunching` so macOS
@@ -80,7 +82,18 @@ fn bootstrap_app(cx: &mut App) {
                 ShellEvent::Capture => {
                     let services = services.clone();
                     let registry = active_overlays.clone();
-                    cx.update(|cx| start_capture_session(services, registry, cx));
+                    let pins = active_pins.clone();
+                    cx.update(|cx| start_capture_session(services, registry, pins, cx));
+                }
+                ShellEvent::CancelCapture => {
+                    let services = services.clone();
+                    let registry = active_overlays.clone();
+                    cx.update(|cx| registry.handle_escape(services.overlay.as_ref(), cx));
+                }
+                ShellEvent::UnlockClickThroughPins => {
+                    let services = services.clone();
+                    let pins = active_pins.clone();
+                    cx.update(|cx| pins.unlock_all_click_through(services.overlay.as_ref(), cx));
                 }
                 ShellEvent::OpenPreferences => {
                     tracing::info!(
@@ -101,6 +114,7 @@ fn bootstrap_app(cx: &mut App) {
 fn start_capture_session(
     services: PlatformServices,
     registry: OverlayWindowRegistry,
+    pin_registry: PinWindowRegistry,
     cx: &mut App,
 ) {
     // Prevent overlapping ScreenCaptureKit snapshots on rapid double-presses.
@@ -221,20 +235,38 @@ fn start_capture_session(
                 };
 
                 let reg = registry.clone();
+                let pins = pin_registry.clone();
                 let snap = Arc::clone(&window_snapshot);
                 let svc = services.clone();
                 let mut raw_handle = None;
+                let mut weak_view = None;
 
                 match cx.open_window(options, |window, cx| {
                     if let Ok(handle) = HasWindowHandle::window_handle(window) {
                         raw_handle = Some(handle.as_raw());
                     }
-                    cx.new(|cx| {
-                        CaptureOverlayView::new(frame, render_image, snap, svc, reg, window, cx)
-                    })
+                    let view = cx.new(|cx| {
+                        CaptureOverlayView::new(
+                            frame,
+                            render_image,
+                            snap,
+                            svc,
+                            reg,
+                            pins,
+                            window,
+                            cx,
+                        )
+                    });
+                    weak_view = Some(view.downgrade());
+                    view
                 }) {
                     Ok(handle) => {
-                        registry.register(display_id, handle.into(), raw_handle);
+                        registry.register_with_view(
+                            display_id,
+                            handle.into(),
+                            weak_view,
+                            raw_handle,
+                        );
                         if let Some(raw) = raw_handle {
                             pending_native_configs.push((raw, display_bounds, make_key));
                         }
@@ -256,6 +288,12 @@ fn start_capture_session(
             ) {
                 tracing::error!(error = %err, "failed to configure native overlay window");
             }
+        }
+
+        if registry.is_open()
+            && let Err(err) = services.overlay.set_capture_escape_enabled(true)
+        {
+            tracing::warn!(error = %err, "failed to enable system-wide Esc capture cancel");
         }
     })
     .detach();

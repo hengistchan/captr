@@ -1,9 +1,9 @@
 //! Native `NSWindow` overlay and Smart Pin configuration via `raw-window-handle`.
 
-use captr_core::coords::top_left_rect_to_appkit;
+use captr_core::coords::{LogicalRect, appkit_rect_to_top_left, top_left_rect_to_appkit};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
-    NSColor, NSFloatingWindowLevel, NSScreen, NSScreenSaverWindowLevel, NSView,
+    NSColor, NSFloatingWindowLevel, NSPanel, NSScreen, NSScreenSaverWindowLevel, NSView,
     NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
@@ -39,6 +39,12 @@ impl WindowOverlayExt for MacWindowOverlayExt {
         // from underlying apps on other monitors (eliminating cross-monitor
         // focus-change flashes on dismiss).
         window.setStyleMask(NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel);
+        if let Some(panel) = window.downcast_ref::<NSPanel>() {
+            // Allow borderless `NonactivatingPanel` overlays and Smart Pins to
+            // become key immediately on `makeKeyAndOrderFront` or click so
+            // keyboard shortcuts (`Esc`, `Cmd+C`, `Cmd+Z`, etc.) are never dropped.
+            panel.setBecomesKeyOnlyIfNeeded(false);
+        }
         window.setOpaque(false);
         window.setBackgroundColor(Some(&clear));
 
@@ -85,18 +91,75 @@ impl WindowOverlayExt for MacWindowOverlayExt {
                     window.orderFrontRegardless();
                 }
             }
-            OverlayWindowMode::SmartPin { click_through } => {
+            OverlayWindowMode::SmartPin {
+                bounds,
+                opacity,
+                click_through,
+                make_key,
+            } => {
                 window.setHasShadow(true);
+                window.setHidesOnDeactivate(false);
+                window.setAnimationBehavior(NSWindowAnimationBehavior::None);
                 window.setLevel(NSFloatingWindowLevel);
                 window.setCollectionBehavior(
                     NSWindowCollectionBehavior::CanJoinAllSpaces
                         | NSWindowCollectionBehavior::FullScreenAuxiliary,
                 );
+                window.setAlphaValue(opacity.clamp(0.2, 1.0));
                 window.setIgnoresMouseEvents(click_through);
+
+                if let Some(target_bounds) = bounds {
+                    let screens = NSScreen::screens(mtm);
+                    if let Some(primary) = screens.firstObject() {
+                        let primary_height = primary.frame().size.height;
+                        let appkit_rect = top_left_rect_to_appkit(target_bounds, primary_height);
+                        let ns_frame = NSRect::new(
+                            NSPoint::new(appkit_rect.x, appkit_rect.y),
+                            NSSize::new(appkit_rect.width, appkit_rect.height),
+                        );
+                        window.setFrame_display(ns_frame, true);
+                    }
+                }
+
+                if click_through {
+                    window.orderFrontRegardless();
+                } else {
+                    window.makeFirstResponder(Some(ns_view));
+                    if make_key {
+                        window.makeKeyAndOrderFront(None);
+                    } else {
+                        window.orderFrontRegardless();
+                    }
+                }
             }
         }
 
         Ok(())
+    }
+
+    fn window_bounds(&self, handle: RawWindowHandle) -> Result<Option<LogicalRect>, PlatformError> {
+        let mtm = MainThreadMarker::new().ok_or(PlatformError::NotMainThread)?;
+        let RawWindowHandle::AppKit(appkit) = handle else {
+            return Err(PlatformError::InvalidWindowHandle);
+        };
+        // SAFETY: `ns_view` is a valid live `NSView` on the main thread.
+        let ns_view = unsafe { &*appkit.ns_view.as_ptr().cast::<NSView>() };
+        let Some(window) = ns_view.window() else {
+            return Ok(None);
+        };
+        let screens = NSScreen::screens(mtm);
+        let Some(primary) = screens.firstObject() else {
+            return Ok(None);
+        };
+        let primary_height = primary.frame().size.height;
+        let frame = window.frame();
+        let appkit_rect = LogicalRect::new(
+            frame.origin.x,
+            frame.origin.y,
+            frame.size.width,
+            frame.size.height,
+        );
+        Ok(Some(appkit_rect_to_top_left(appkit_rect, primary_height)))
     }
 
     fn dismiss_window(&self, handle: RawWindowHandle) -> Result<(), PlatformError> {
@@ -111,5 +174,9 @@ impl WindowOverlayExt for MacWindowOverlayExt {
             window.orderOut(None);
         }
         Ok(())
+    }
+
+    fn set_capture_escape_enabled(&self, enabled: bool) -> Result<(), PlatformError> {
+        crate::macos::set_capture_escape_hotkey_enabled(enabled)
     }
 }

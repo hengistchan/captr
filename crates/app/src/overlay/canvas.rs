@@ -6,6 +6,7 @@ use std::sync::Arc;
 use captr_core::annotation::{AnnotationShape, arrow_head_wings};
 use captr_core::coords::{LogicalRect, PhysicalPoint, PhysicalSize};
 use captr_core::image::{RgbaColor, rgba_to_bgra, sample_pixel};
+use captr_core::ocr::OcrLayerState;
 use captr_platform::CapturedFrame;
 use gpui_kit::{
     BorderStyle, Bounds, PathBuilder, Pixels, RenderImage, Window, point, px, quad, rgba, size,
@@ -325,6 +326,63 @@ pub fn paint_loupe_pixels(
                 BorderStyle::Solid,
             ));
         }
+    }
+}
+
+/// Paints recognized OCR text boxes and any active drag-selection marquee.
+///
+/// Reused by both [`super::CaptureOverlayView`] (in-selection OCR) and
+/// [`crate::pin::SmartPinView`] (direct text selection on floating pins).
+pub fn paint_ocr_layer(bounds: Bounds<Pixels>, ocr: &OcrLayerState, window: &mut Window) {
+    let hovered_idx = ocr.hovered_index();
+    for (idx, item) in ocr.boxes().iter().enumerate() {
+        let selected = ocr.is_selected(idx);
+        let hovered = hovered_idx == Some(idx);
+        let (fill, border) = if selected {
+            (rgba(0x38BDF866), rgba(0x38BDF8FF))
+        } else if hovered {
+            (rgba(0x38BDF833), rgba(0x7DD3FCFF))
+        } else {
+            (rgba(0xFACC152E), rgba(0xFACC1599))
+        };
+        let rect_bounds = Bounds::new(
+            point(
+                bounds.origin.x + px(item.bounds.x as f32),
+                bounds.origin.y + px(item.bounds.y as f32),
+            ),
+            size(
+                px(item.bounds.width.max(2.0) as f32),
+                px(item.bounds.height.max(2.0) as f32),
+            ),
+        );
+        window.paint_quad(quad(
+            rect_bounds,
+            3.0,
+            fill,
+            1.0,
+            border,
+            BorderStyle::Solid,
+        ));
+    }
+
+    if let Some(marquee) = ocr.marquee()
+        && !marquee.is_empty()
+    {
+        let marquee_bounds = Bounds::new(
+            point(
+                bounds.origin.x + px(marquee.x as f32),
+                bounds.origin.y + px(marquee.y as f32),
+            ),
+            size(px(marquee.width as f32), px(marquee.height as f32)),
+        );
+        window.paint_quad(quad(
+            marquee_bounds,
+            2.0,
+            rgba(0x38BDF826),
+            1.0,
+            rgba(0x38BDF8CC),
+            BorderStyle::Solid,
+        ));
     }
 }
 

@@ -21,6 +21,7 @@ const PRESET_COLORS: [RgbaColor; 5] = [
 
 /// Renders the compact frosted-glass capsule toolbar docked flush-right beneath
 /// `selection` (flipping cleanly above or inside when near screen edges).
+#[allow(clippy::too_many_arguments)]
 pub fn render_inline_toolbar(
     selection: LogicalRect,
     display_size: LogicalSize,
@@ -28,14 +29,18 @@ pub fn render_inline_toolbar(
     style: AnnotationStyle,
     can_undo: bool,
     can_redo: bool,
+    ocr_active: bool,
+    ocr_has_results: bool,
+    ocr_selected_count: usize,
     cx: &mut Context<CaptureOverlayView>,
 ) -> impl IntoElement {
-    let show_style_row = matches!(
-        active_tool,
-        AnnotationTool::Arrow | AnnotationTool::Rectangle
-    );
+    let show_style_row = !ocr_active
+        && matches!(
+            active_tool,
+            AnnotationTool::Arrow | AnnotationTool::Rectangle
+        );
     let toolbar_h = 40.0;
-    let est_w = if show_style_row { 520.0 } else { 370.0 };
+    let est_w = if show_style_row { 520.0 } else { 390.0 };
     let origin =
         compute_toolbar_origin(selection, display_size, LogicalSize::new(est_w, toolbar_h));
 
@@ -143,20 +148,16 @@ pub fn render_inline_toolbar(
         .child(toolbar_btn(
             "action-ocr",
             "OCR",
-            false,
+            ocr_active,
             true,
-            cx.listener(|this, _, _, cx| {
-                this.show_toast("In-selection Apple Vision OCR lands in Stage 4", cx);
-            }),
+            cx.listener(|this, _, _, cx| this.toggle_ocr(cx)),
         ))
         .child(toolbar_btn(
             "action-pin",
             "Pin",
             false,
             true,
-            cx.listener(|this, _, _, cx| {
-                this.show_toast("Smart Pin window lands in Stage 4", cx);
-            }),
+            cx.listener(|this, _, _, cx| this.pin_selection_and_close(cx)),
         ))
         .child(toolbar_btn(
             "action-save",
@@ -165,7 +166,16 @@ pub fn render_inline_toolbar(
             true,
             cx.listener(|this, _, _, cx| this.save_selection_and_close(cx)),
         ))
-        .child(
+        .child({
+            let copy_label = if ocr_active && ocr_has_results {
+                if ocr_selected_count > 0 {
+                    format!("Copy ({ocr_selected_count})")
+                } else {
+                    "Copy Text".to_string()
+                }
+            } else {
+                "Copy".to_string()
+            };
             div()
                 .id("action-copy")
                 .px(px(12.0))
@@ -176,9 +186,15 @@ pub fn render_inline_toolbar(
                 .text_color(rgba(0xFFFFFFFF))
                 .text_xs()
                 .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| this.copy_selection_and_close(cx)))
-                .child("Copy"),
-        )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if ocr_active && ocr_has_results {
+                        this.copy_ocr_text(false, cx);
+                    } else {
+                        this.copy_selection_and_close(cx);
+                    }
+                }))
+                .child(copy_label)
+        })
 }
 
 fn toolbar_btn(

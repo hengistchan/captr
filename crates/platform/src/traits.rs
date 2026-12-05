@@ -96,6 +96,8 @@ pub trait GlobalHotkeyManager {
 pub enum TrayAction {
     /// Trigger an immediate screenshot capture.
     Capture,
+    /// Disable click-through mode on all Smart Pin windows so they become interactive again.
+    UnlockClickThroughPins,
     /// Open the Preferences window.
     OpenPreferences,
     /// Quit Captr.
@@ -122,8 +124,15 @@ pub enum OverlayWindowMode {
     },
     /// Borderless always-on-top floating Smart Pin window.
     SmartPin {
+        /// Optional target window bounds in global top-left logical coordinates.
+        /// When `Some`, repositions and resizes the native window cleanly.
+        bounds: Option<LogicalRect>,
+        /// Native window opacity in `[0.2, 1.0]`.
+        opacity: f64,
         /// When `true`, mouse events pass through to underlying windows.
         click_through: bool,
+        /// Whether the pin window should become key (ignored when `click_through` is `true`).
+        make_key: bool,
     },
 }
 
@@ -138,10 +147,30 @@ pub trait WindowOverlayExt: Send + Sync {
         mode: OverlayWindowMode,
     ) -> Result<(), PlatformError>;
 
+    /// Returns the native window's current frame in global top-left logical
+    /// coordinates, if supported on the host OS.
+    fn window_bounds(
+        &self,
+        _handle: RawWindowHandle,
+    ) -> Result<Option<LogicalRect>, PlatformError> {
+        Ok(None)
+    }
+
     /// Immediately hides a native overlay window with zero OS animation
     /// (`orderOut` on macOS) prior to tearing down the UI window, preventing
     /// cross-monitor flashes during multi-display dismissal.
     fn dismiss_window(&self, _handle: RawWindowHandle) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    /// Enables or disables system-wide `Esc` capture cancellation while a
+    /// capture overlay session is active.
+    ///
+    /// On macOS, `NonactivatingPanel` overlays intentionally avoid stealing
+    /// app activation from underlying apps; temporarily registering `Esc`
+    /// ensures pressing `Esc` always cancels the capture session without
+    /// leaking the keystroke to the background app.
+    fn set_capture_escape_enabled(&self, _enabled: bool) -> Result<(), PlatformError> {
         Ok(())
     }
 }

@@ -9,7 +9,7 @@ mod toolbar;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use captr_core::annotation::{
     AnnotationShape, AnnotationStack, AnnotationStyle, AnnotationTool, composite_annotations,
@@ -17,6 +17,7 @@ use captr_core::annotation::{
 use captr_core::capture::{CapturePhase, CaptureSessionState};
 use captr_core::coords::{LogicalPoint, LogicalRect, LogicalSize};
 use captr_core::image::{RgbaColor, crop_rgba, extract_loupe_grid, sample_pixel};
+use captr_core::ocr::{NormalizedTextBlock, OcrLayerState};
 use captr_core::window::WindowSnapshot;
 use captr_platform::{CapturedFrame, PlatformServices, save_rgba_as_png};
 use gpui_kit::{
@@ -26,10 +27,15 @@ use gpui_kit::{
 };
 
 use self::canvas::{
-    pack_rgba, paint_annotations, paint_dimmed_mask_and_guides, paint_loupe_pixels,
+    build_render_image, pack_rgba, paint_annotations, paint_dimmed_mask_and_guides,
+    paint_loupe_pixels, paint_ocr_layer,
 };
 use self::registry::OverlayWindowRegistry;
 use self::toolbar::render_inline_toolbar;
+use crate::pin::registry::PinWindowRegistry;
+use crate::pin::spawn_smart_pin;
+
+const TOAST_AUTO_DISMISS_MS: u64 = 1_800;
 
 /// Interactive capture overlay view mounted inside a single display's borderless window.
 pub struct CaptureOverlayView {
@@ -44,21 +50,28 @@ pub struct CaptureOverlayView {
     annotations: AnnotationStack,
     draft_origin: Option<LogicalPoint>,
     draft_shape: Option<AnnotationShape>,
+    ocr_active: bool,
+    ocr_loading: bool,
+    ocr_layer: Option<OcrLayerState>,
     focus_handle: FocusHandle,
     registry: OverlayWindowRegistry,
+    pin_registry: PinWindowRegistry,
     pointer_seen: bool,
     status_toast: Option<String>,
+    toast_seq: u64,
 }
 
 impl CaptureOverlayView {
     /// Constructs a new per-display overlay view from a frozen frame and its
     /// pre-built BGRA [`RenderImage`] (converted off the main thread).
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         frame: CapturedFrame,
         render_image: Arc<RenderImage>,
         window_snapshot: Arc<WindowSnapshot>,
         services: PlatformServices,
         registry: OverlayWindowRegistry,
+        pin_registry: PinWindowRegistry,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -79,10 +92,15 @@ impl CaptureOverlayView {
             annotations: AnnotationStack::new(),
             draft_origin: None,
             draft_shape: None,
+            ocr_active: false,
+            ocr_loading: false,
+            ocr_layer: None,
             focus_handle,
             registry,
+            pin_registry,
             pointer_seen: false,
             status_toast: None,
+            toast_seq: 0,
         }
     }
 
@@ -92,6 +110,7 @@ impl CaptureOverlayView {
             self.active_tool = AnnotationTool::Select;
         } else {
             self.active_tool = tool;
+            self.ocr_active = false;
         }
         self.draft_origin = None;
         self.draft_shape = None;
@@ -116,22 +135,239 @@ impl CaptureOverlayView {
 
     pub(super) fn undo(&mut self, cx: &mut Context<Self>) {
         if self.annotations.undo() {
+            self.ocr_layer = None;
             cx.notify();
         }
     }
 
     pub(super) fn redo(&mut self, cx: &mut Context<Self>) {
         if self.annotations.redo() {
+            self.ocr_layer = None;
             cx.notify();
         }
     }
 
+    /// Toggles in-selection offline Apple Vision OCR text recognition.
+    pub fn toggle_ocr(&mut self, cx: &mut Context<Self>) {
+        if self.ocr_active {
+            self.ocr_active = false;
+            if let Some(layer) = &mut self.ocr_layer {
+                layer.clear_selection();
+            }
+            self.clear_toast();
+            cx.notify();
+            return;
+        }
+
+        let Some(sel) = self.session.selection() else {
+            return;
+        };
+        let Some(phys_rect) = self.session.selection_physical_rect() else {
+            return;
+        };
+
+        self.active_tool = AnnotationTool::Select;
+        self.draft_origin = None;
+        self.draft_shape = None;
+
+        if let Some(layer) = &mut self.ocr_layer {
+            layer.reproject(sel.rect());
+            let count = layer.len();
+            self.ocr_active = true;
+            self.show_toast(
+                format!("{count} text blocks — drag to select, ⌘C to copy"),
+                cx,
+            );
+            return;
+        }
+
+        if self.ocr_loading {
+            return;
+        }
+
+        self.ocr_active = true;
+        self.ocr_loading = true;
+        self.show_toast("Recognizing text…", cx);
+
+        let frame = Arc::clone(&self.frame);
+        let annotations = self.annotations.items().to_vec();
+        let selection_rect = sel.rect();
+        let selection_origin = LogicalPoint::new(selection_rect.x, selection_rect.y);
+        let scale_factor = self.frame.display.scale_factor;
+        let ocr_engine = Arc::clone(&self.services.ocr);
+
+        cx.spawn(async move |this, cx| {
+            let started = Instant::now();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(mut cropped) = crop_rgba(&frame.rgba, frame.size, phys_rect) else {
+                        return Ok(Vec::new());
+                    };
+                    composite_annotations(
+                        &mut cropped,
+                        selection_origin,
+                        scale_factor,
+                        &annotations,
+                    );
+                    ocr_engine.recognize_rgba(&cropped.rgba, cropped.size)
+                })
+                .await;
+
+            let _ = this.update(cx, |overlay, cx| {
+                overlay.ocr_loading = false;
+                match result {
+                    Ok(blocks) if blocks.is_empty() => {
+                        overlay.ocr_active = false;
+                        overlay.show_toast("No text detected in selection", cx);
+                    }
+                    Ok(blocks) => {
+                        let normalized: Vec<NormalizedTextBlock> = blocks
+                            .into_iter()
+                            .map(|b| NormalizedTextBlock {
+                                text: b.text,
+                                normalized_bounds: b.normalized_bounds,
+                                confidence: b.confidence,
+                            })
+                            .collect();
+                        let container = overlay
+                            .session
+                            .selection()
+                            .map_or(selection_rect, |s| s.rect());
+                        let layer = OcrLayerState::from_blocks(&normalized, container);
+                        let count = layer.len();
+                        overlay.ocr_layer = Some(layer);
+                        tracing::info!(
+                            blocks = count,
+                            elapsed_ms = started.elapsed().as_millis(),
+                            "in-selection Vision OCR complete"
+                        );
+                        overlay.show_toast(
+                            format!("{count} text blocks — drag to select, ⌘C to copy"),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        tracing::error!(error = %err, "in-selection Vision OCR failed");
+                        overlay.ocr_active = false;
+                        overlay.show_toast("OCR failed", cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn copy_ocr_text(&mut self, close_after: bool, cx: &mut Context<Self>) {
+        let Some(layer) = &self.ocr_layer else {
+            return;
+        };
+        let text = layer.copy_text();
+        if text.is_empty() {
+            return;
+        }
+        if let Err(err) = self.services.clipboard.write_text(&text) {
+            tracing::error!(error = %err, "failed to copy OCR text to clipboard");
+            return;
+        }
+        let count = if layer.has_selection() {
+            layer.selected_count()
+        } else {
+            layer.len()
+        };
+        tracing::info!(
+            blocks = count,
+            chars = text.len(),
+            "copied OCR text to clipboard"
+        );
+        if close_after {
+            self.close_session(cx);
+        } else {
+            self.show_toast(format!("Copied text ({count} blocks)"), cx);
+        }
+    }
+
+    /// Composites the active selection and spawns a borderless always-on-top
+    /// Smart Pin floating window at the exact screen position of the selection.
+    pub fn pin_selection_and_close(&mut self, cx: &mut Context<Self>) {
+        let Some(sel) = self.session.selection() else {
+            return;
+        };
+        let Some(phys_rect) = self.session.selection_physical_rect() else {
+            return;
+        };
+
+        let frame = Arc::clone(&self.frame);
+        let annotations = self.annotations.items().to_vec();
+        let sel_rect = sel.rect();
+        let selection_origin = LogicalPoint::new(sel_rect.x, sel_rect.y);
+        let scale_factor = self.frame.display.scale_factor;
+        let display_id = self.frame.display.id;
+        let global_bounds = LogicalRect::new(
+            self.frame.display.bounds.x + sel_rect.x,
+            self.frame.display.bounds.y + sel_rect.y,
+            sel_rect.width,
+            sel_rect.height,
+        );
+        let services = self.services.clone();
+        let pin_registry = self.pin_registry.clone();
+
+        self.close_session(cx);
+
+        cx.spawn(async move |_, cx| {
+            let prepared = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut cropped = crop_rgba(&frame.rgba, frame.size, phys_rect)?;
+                    composite_annotations(
+                        &mut cropped,
+                        selection_origin,
+                        scale_factor,
+                        &annotations,
+                    );
+                    let render_image = build_render_image(&cropped.rgba, cropped.size);
+                    Some((cropped.rgba, cropped.size, render_image))
+                })
+                .await;
+
+            if let Some((rgba, phys_size, render_image)) = prepared {
+                spawn_smart_pin(
+                    rgba,
+                    phys_size,
+                    render_image,
+                    display_id,
+                    global_bounds,
+                    services,
+                    pin_registry,
+                    cx,
+                );
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn show_toast(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let seq = self.toast_seq;
         self.status_toast = Some(message.into());
         cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(TOAST_AUTO_DISMISS_MS))
+                .await;
+            let _ = this.update(cx, |overlay, cx| {
+                if overlay.toast_seq == seq && overlay.status_toast.is_some() {
+                    overlay.status_toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn clear_toast(&mut self) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
         self.status_toast = None;
     }
 
@@ -181,6 +417,15 @@ impl CaptureOverlayView {
             cx.defer(move |cx| {
                 registry.set_active_display(display_id, cx);
             });
+        }
+
+        if self.ocr_active
+            && let Some(layer) = &mut self.ocr_layer
+        {
+            if layer.on_pointer_move(pos) {
+                cx.notify();
+            }
+            return;
         }
 
         if let Some(origin) = self.draft_origin {
@@ -237,6 +482,19 @@ impl CaptureOverlayView {
         );
 
         if self.session.phase() == CapturePhase::Selected
+            && self.ocr_active
+            && self
+                .session
+                .selection()
+                .is_some_and(|sel| sel.rect().contains_point(pos))
+            && let Some(layer) = &mut self.ocr_layer
+        {
+            layer.on_pointer_down(pos);
+            cx.notify();
+            return;
+        }
+
+        if self.session.phase() == CapturePhase::Selected
             && self.active_tool != AnnotationTool::Select
         {
             self.draft_origin = Some(pos);
@@ -245,6 +503,8 @@ impl CaptureOverlayView {
             return;
         }
 
+        self.ocr_layer = None;
+        self.ocr_active = false;
         self.session.on_pointer_down(pos);
         cx.notify();
     }
@@ -258,9 +518,18 @@ impl CaptureOverlayView {
             f64::from(f32::from(event.position.y)),
         );
 
+        if self.ocr_active
+            && let Some(layer) = &mut self.ocr_layer
+            && layer.on_pointer_up(pos)
+        {
+            cx.notify();
+            return;
+        }
+
         if let Some(origin) = self.draft_origin.take() {
             if let Some(shape) = self.build_draft(origin, pos) {
                 self.annotations.push(shape);
+                self.ocr_layer = None;
             }
             self.draft_shape = None;
             cx.notify();
@@ -278,6 +547,25 @@ impl CaptureOverlayView {
         cx.notify();
     }
 
+    /// Handles `Esc` when a sub-mode (OCR or an annotation tool) is active.
+    ///
+    /// Returns `true` if `Esc` exited a sub-mode, or `false` when the capture
+    /// overlay session itself should be dismissed.
+    pub fn handle_escape_submode(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.ocr_active {
+            self.toggle_ocr(cx);
+            return true;
+        }
+        if self.active_tool != AnnotationTool::Select {
+            self.active_tool = AnnotationTool::Select;
+            self.draft_origin = None;
+            self.draft_shape = None;
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let cmd = event.keystroke.modifiers.platform;
@@ -285,19 +573,36 @@ impl CaptureOverlayView {
 
         match key {
             "escape" => {
-                if self.active_tool != AnnotationTool::Select {
-                    self.active_tool = AnnotationTool::Select;
-                    self.draft_origin = None;
-                    self.draft_shape = None;
-                    cx.notify();
-                } else {
+                if !self.handle_escape_submode(cx) {
                     self.close_session(cx);
                 }
             }
             "z" if cmd && shift => self.redo(cx),
             "z" if cmd => self.undo(cx),
-            "enter" => self.copy_selection_and_close(cx),
-            "c" if cmd => self.copy_selection_and_close(cx),
+            "a" if cmd && self.ocr_active => {
+                if let Some(layer) = &mut self.ocr_layer {
+                    layer.select_all();
+                    cx.notify();
+                }
+            }
+            "o" if self.session.phase() == CapturePhase::Selected => self.toggle_ocr(cx),
+            "p" if self.session.phase() == CapturePhase::Selected => {
+                self.pin_selection_and_close(cx);
+            }
+            "enter" => {
+                if self.ocr_active && self.ocr_layer.as_ref().is_some_and(|l| !l.is_empty()) {
+                    self.copy_ocr_text(true, cx);
+                } else {
+                    self.copy_selection_and_close(cx);
+                }
+            }
+            "c" if cmd => {
+                if self.ocr_active && self.ocr_layer.as_ref().is_some_and(|l| !l.is_empty()) {
+                    self.copy_ocr_text(false, cx);
+                } else {
+                    self.copy_selection_and_close(cx);
+                }
+            }
             "s" if cmd => self.save_selection_and_close(cx),
             "c" if !cmd => self.copy_hovered_color(cx),
             _ => {}
@@ -453,7 +758,8 @@ impl Render for CaptureOverlayView {
             } else {
                 None
             };
-        let show_handles = is_selected && self.active_tool == AnnotationTool::Select;
+        let show_handles =
+            is_selected && self.active_tool == AnnotationTool::Select && !self.ocr_active;
 
         // Only render the circular pixel loupe on the single monitor currently
         // under the cursor (never on idle secondary displays).
@@ -480,6 +786,11 @@ impl Render for CaptureOverlayView {
             all_shapes.push(draft);
         }
         let frame_for_canvas = Arc::clone(&self.frame);
+        let ocr_for_canvas = if self.ocr_active {
+            self.ocr_layer.clone()
+        } else {
+            None
+        };
 
         let overlay_canvas = gpui_canvas(
             |_, _, _| (),
@@ -488,6 +799,9 @@ impl Render for CaptureOverlayView {
                     paint_annotations(bounds, &all_shapes, &frame_for_canvas, window);
                 }
                 paint_dimmed_mask_and_guides(bounds, highlight, is_selected, show_handles, window);
+                if let Some(ocr) = &ocr_for_canvas {
+                    paint_ocr_layer(bounds, ocr, window);
+                }
             },
         )
         .absolute()
@@ -500,7 +814,11 @@ impl Render for CaptureOverlayView {
             .relative()
             .w(px(display_w))
             .h(px(display_h))
-            .overflow_hidden()
+            .overflow_hidden();
+        if self.ocr_active {
+            root = root.cursor_text();
+        }
+        root = root
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -620,6 +938,11 @@ impl Render for CaptureOverlayView {
         if self.session.phase() == CapturePhase::Selected
             && let Some(sel) = self.session.selection()
         {
+            let ocr_has_results = self.ocr_layer.as_ref().is_some_and(|l| !l.is_empty());
+            let ocr_selected_count = self
+                .ocr_layer
+                .as_ref()
+                .map_or(0, OcrLayerState::selected_count);
             root = root.child(render_inline_toolbar(
                 sel.rect(),
                 display_size,
@@ -627,6 +950,9 @@ impl Render for CaptureOverlayView {
                 self.style,
                 self.annotations.can_undo(),
                 self.annotations.can_redo(),
+                self.ocr_active,
+                ocr_has_results,
+                ocr_selected_count,
                 cx,
             ));
         }

@@ -11,12 +11,12 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use captr_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalSize};
+use captr_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, LogicalSize, PhysicalSize};
 use captr_core::window::{WindowInfo, WindowSnapshot};
 use captr_platform::{
-    CapturedFrame, ClipboardProvider, OverlayWindowMode, PermissionChecker, PermissionStatus,
-    PlatformError, PlatformServices, ScreenCapturer, UiElementDetector, WindowDetector,
-    WindowOverlayExt, save_rgba_as_png,
+    CapturedFrame, ClipboardProvider, OcrBlock, OcrEngine, OverlayWindowMode, PermissionChecker,
+    PermissionStatus, PlatformError, PlatformServices, ScreenCapturer, UiElementDetector,
+    WindowDetector, WindowOverlayExt, save_rgba_as_png,
 };
 use gpui_kit::{
     AppContext, Keystroke, Modifiers, MouseButton, VisualTestAppContext, point, px, size,
@@ -26,6 +26,8 @@ use raw_window_handle::RawWindowHandle;
 use captr_app::overlay::CaptureOverlayView;
 use captr_app::overlay::canvas::build_render_image;
 use captr_app::overlay::registry::OverlayWindowRegistry;
+use captr_app::pin::SmartPinView;
+use captr_app::pin::registry::PinWindowRegistry;
 
 #[derive(Default)]
 struct MockClipboard {
@@ -68,6 +70,30 @@ impl UiElementDetector for NoopPlatform {
     }
 }
 
+struct MockOcrEngine;
+
+impl OcrEngine for MockOcrEngine {
+    fn recognize_rgba(&self, _: &[u8], _: PhysicalSize) -> Result<Vec<OcrBlock>, PlatformError> {
+        Ok(vec![
+            OcrBlock {
+                text: "Hello".to_string(),
+                normalized_bounds: LogicalRect::new(0.1, 0.1, 0.35, 0.15),
+                confidence: 0.99,
+            },
+            OcrBlock {
+                text: "Captr".to_string(),
+                normalized_bounds: LogicalRect::new(0.5, 0.1, 0.35, 0.15),
+                confidence: 0.98,
+            },
+            OcrBlock {
+                text: "Stage 4 OCR".to_string(),
+                normalized_bounds: LogicalRect::new(0.1, 0.45, 0.7, 0.18),
+                confidence: 0.97,
+            },
+        ])
+    }
+}
+
 impl WindowOverlayExt for NoopPlatform {
     fn configure_window(
         &self,
@@ -100,6 +126,7 @@ fn mock_services() -> (PlatformServices, Arc<MockClipboard>) {
         capturer: noop.clone(),
         windows: noop.clone(),
         ui_elements: noop.clone(),
+        ocr: Arc::new(MockOcrEngine),
         clipboard: clipboard.clone(),
         overlay: noop.clone(),
         permissions: noop,
@@ -261,6 +288,7 @@ fn main() {
     {
         e2e_overlay_visual_and_interaction_flows();
         e2e_multimonitor_loupe_exclusivity_and_fullscreen_toolbar();
+        e2e_stage4_ocr_and_smart_pin_flows();
     }
 }
 
@@ -274,6 +302,7 @@ fn e2e_overlay_visual_and_interaction_flows() {
     let render_image = build_render_image(&frame.rgba, frame.size);
     let (services, clipboard) = mock_services();
     let registry = OverlayWindowRegistry::default();
+    let pin_registry = PinWindowRegistry::default();
 
     let window_handle: gpui_kit::AnyWindowHandle = cx
         .open_offscreen_window(size(px(1280.0), px(800.0)), |window, cx| {
@@ -284,6 +313,7 @@ fn e2e_overlay_visual_and_interaction_flows() {
                     Arc::new(snapshot),
                     services,
                     registry.clone(),
+                    pin_registry,
                     window,
                     cx,
                 )
@@ -399,6 +429,7 @@ fn e2e_multimonitor_loupe_exclusivity_and_fullscreen_toolbar() {
     let render2 = build_render_image(&frame2.rgba, frame2.size);
     let (services, _) = mock_services();
     let registry = OverlayWindowRegistry::default();
+    let pin_registry = PinWindowRegistry::default();
 
     let win1: gpui_kit::AnyWindowHandle = cx
         .open_offscreen_window(size(px(1280.0), px(800.0)), |window, cx| {
@@ -409,6 +440,7 @@ fn e2e_multimonitor_loupe_exclusivity_and_fullscreen_toolbar() {
                     Arc::clone(&fullscreen_snapshot),
                     services.clone(),
                     registry.clone(),
+                    pin_registry.clone(),
                     window,
                     cx,
                 )
@@ -427,6 +459,7 @@ fn e2e_multimonitor_loupe_exclusivity_and_fullscreen_toolbar() {
                     Arc::clone(&fullscreen_snapshot),
                     services,
                     registry.clone(),
+                    pin_registry,
                     window,
                     cx,
                 )
@@ -461,4 +494,130 @@ fn e2e_multimonitor_loupe_exclusivity_and_fullscreen_toolbar() {
     maybe_save_snapshot(&mut cx, win1, "04_fullscreen_toolbar_inside.png");
     // Snapshot display 2 to confirm it stays cleanly dimmed with zero loupe.
     maybe_save_snapshot(&mut cx, win2, "05_inactive_monitor_no_loupe.png");
+}
+
+#[cfg(target_os = "macos")]
+fn e2e_stage4_ocr_and_smart_pin_flows() {
+    let platform = gpui_kit::platform::current_platform(false);
+    let mut cx = VisualTestAppContext::new(platform);
+    cx.update(gpui_kit::init);
+
+    let (frame, snapshot) = synthetic_desktop_frame();
+    let render_image = build_render_image(&frame.rgba, frame.size);
+    let (services, clipboard) = mock_services();
+    let registry = OverlayWindowRegistry::default();
+    let pin_registry = PinWindowRegistry::default();
+
+    let window_handle: gpui_kit::AnyWindowHandle = cx
+        .open_offscreen_window(size(px(1280.0), px(800.0)), |window, cx| {
+            cx.new(|cx| {
+                CaptureOverlayView::new(
+                    frame.clone(),
+                    render_image.clone(),
+                    Arc::new(snapshot),
+                    services.clone(),
+                    registry.clone(),
+                    pin_registry.clone(),
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("open overlay for OCR test")
+        .into();
+    registry.register(1, window_handle, None);
+    cx.run_until_parked();
+
+    // Lock the IDE window selection at (140, 110, 620, 440).
+    send_move(&mut cx, window_handle, 300.0, 250.0);
+    send_click(&mut cx, window_handle, 300.0, 250.0);
+
+    // Press 'o' to trigger in-selection OCR (runs MockOcrEngine on background executor).
+    cx.dispatch_keystroke(window_handle, Keystroke::parse("o").unwrap());
+    cx.run_until_parked();
+    maybe_save_snapshot(&mut cx, window_handle, "06_in_selection_ocr.png");
+
+    // Copy all recognized text via Cmd+C.
+    cx.dispatch_keystroke(window_handle, Keystroke::parse("cmd-c").unwrap());
+    cx.run_until_parked();
+    assert_eq!(
+        clipboard.last_text.lock().unwrap().as_deref(),
+        Some("Hello Captr\nStage 4 OCR")
+    );
+
+    // Drag a marquee over only the bottom OCR box ("Stage 4 OCR") inside (140,110)-(760,550).
+    // Normalized y=[0.45..0.63] -> logical y=[308..387].
+    send_drag(&mut cx, window_handle, 180.0, 300.0, 600.0, 395.0);
+    cx.dispatch_keystroke(window_handle, Keystroke::parse("cmd-c").unwrap());
+    cx.run_until_parked();
+    assert_eq!(
+        clipboard.last_text.lock().unwrap().as_deref(),
+        Some("Stage 4 OCR")
+    );
+
+    // Exercise SmartPinView directly in an offscreen Metal window:
+    // zoom, opacity, click-through unlock via registry, and in-pin OCR copy.
+    let pin_size = LogicalSize::new(320.0, 220.0);
+    let pin_rgba = Arc::new(vec![200u8; 320 * 220 * 4]);
+    let pin_phys = PhysicalSize::new(320, 220);
+    let pin_img = build_render_image(&pin_rgba, pin_phys);
+    let pin_id = pin_registry.allocate_id();
+
+    let mut pin_entity = None;
+    let pin_win: gpui_kit::AnyWindowHandle = cx
+        .open_offscreen_window(size(px(320.0), px(220.0)), |window, cx| {
+            let view = cx.new(|cx| {
+                SmartPinView::new(
+                    pin_id,
+                    pin_rgba,
+                    pin_phys,
+                    pin_img,
+                    pin_size,
+                    services.clone(),
+                    pin_registry.clone(),
+                    None,
+                    window,
+                    cx,
+                )
+            });
+            pin_entity = Some(view.clone());
+            view
+        })
+        .expect("open SmartPinView")
+        .into();
+    let entity = pin_entity.expect("pin entity created");
+    pin_registry.register(pin_id, pin_win, entity.downgrade(), None);
+    cx.run_until_parked();
+
+    // Toggle click-through via Cmd+T, then unlock via PinWindowRegistry (menu bar path).
+    cx.dispatch_keystroke(pin_win, Keystroke::parse("cmd-t").unwrap());
+    cx.run_until_parked();
+    assert!(cx.read_entity(&entity, |pin, _| pin.state().is_click_through()));
+
+    cx.update(|cx| pin_registry.unlock_all_click_through(services.overlay.as_ref(), cx));
+    cx.run_until_parked();
+    assert!(!cx.read_entity(&entity, |pin, _| pin.state().is_click_through()));
+
+    // Trigger OCR inside the Smart Pin and copy recognized text.
+    cx.dispatch_keystroke(pin_win, Keystroke::parse("o").unwrap());
+    cx.run_until_parked();
+    maybe_save_snapshot(&mut cx, pin_win, "07_smart_pin_ocr.png");
+
+    *clipboard.last_text.lock().unwrap() = None;
+    cx.dispatch_keystroke(pin_win, Keystroke::parse("cmd-c").unwrap());
+    cx.run_until_parked();
+    assert_eq!(
+        clipboard.last_text.lock().unwrap().as_deref(),
+        Some("Hello Captr\nStage 4 OCR")
+    );
+
+    // First Esc exits OCR mode on SmartPinView; second Esc closes the pin cleanly.
+    cx.dispatch_keystroke(pin_win, Keystroke::parse("escape").unwrap());
+    cx.run_until_parked();
+    assert!(!cx.read_entity(&entity, |pin, _| pin.state().is_ocr_active()));
+    assert_eq!(pin_registry.count(), 1);
+
+    cx.dispatch_keystroke(pin_win, Keystroke::parse("escape").unwrap());
+    cx.run_until_parked();
+    assert_eq!(pin_registry.count(), 0);
 }

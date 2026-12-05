@@ -5,13 +5,16 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use captr_platform::WindowOverlayExt;
-use gpui_kit::{AnyWindowHandle, App};
+use gpui_kit::{AnyWindowHandle, App, WeakEntity};
 use raw_window_handle::RawWindowHandle;
 
-#[derive(Clone, Copy)]
+use super::CaptureOverlayView;
+
+#[derive(Clone)]
 struct RegisteredOverlay {
     display_id: u32,
     window: AnyWindowHandle,
+    view: Option<WeakEntity<CaptureOverlayView>>,
     raw: Option<RawWindowHandle>,
 }
 
@@ -62,13 +65,55 @@ impl OverlayWindowRegistry {
 
     /// Registers an opened overlay window handle for `display_id`.
     pub fn register(&self, display_id: u32, window: AnyWindowHandle, raw: Option<RawWindowHandle>) {
+        self.register_with_view(display_id, window, None, raw);
+    }
+
+    /// Registers an opened overlay window handle along with its view entity so
+    /// global `Esc` cancellation can gracefully exit active sub-modes (OCR /
+    /// annotation tools) before closing the overlay session.
+    pub fn register_with_view(
+        &self,
+        display_id: u32,
+        window: AnyWindowHandle,
+        view: Option<WeakEntity<CaptureOverlayView>>,
+        raw: Option<RawWindowHandle>,
+    ) {
         if let Ok(mut list) = self.handles.lock() {
             list.push(RegisteredOverlay {
                 display_id,
                 window,
+                view,
                 raw,
             });
         }
+    }
+
+    /// Returns `true` if any capture overlay window is currently open.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.handles.lock().is_ok_and(|list| !list.is_empty())
+    }
+
+    /// Handles a system-wide `Esc` event while a capture session is active.
+    ///
+    /// First lets the active/locked overlay view exit any sub-mode (OCR or
+    /// annotation tool); if no sub-mode was active, closes all overlays.
+    pub fn handle_escape(&self, overlay_ext: &dyn WindowOverlayExt, cx: &mut App) {
+        let views: Vec<WeakEntity<CaptureOverlayView>> = match self.handles.lock() {
+            Ok(list) => list.iter().filter_map(|e| e.view.clone()).collect(),
+            Err(_) => Vec::new(),
+        };
+
+        for weak in views {
+            if let Some(view) = weak.upgrade() {
+                let consumed = view.update(cx, |overlay, cx| overlay.handle_escape_submode(cx));
+                if consumed {
+                    return;
+                }
+            }
+        }
+
+        self.close_all(overlay_ext, cx);
     }
 
     /// Marks `display_id` as the single display currently under the cursor and
@@ -126,6 +171,7 @@ impl OverlayWindowRegistry {
     pub fn close_all(&self, overlay_ext: &dyn WindowOverlayExt, cx: &mut App) {
         self.active_display_id.store(0, Ordering::Release);
         self.locked_display_id.store(0, Ordering::Release);
+        let _ = overlay_ext.set_capture_escape_enabled(false);
         let entries: Vec<RegisteredOverlay> = match self.handles.lock() {
             Ok(mut list) => std::mem::take(&mut *list),
             Err(_) => return,
