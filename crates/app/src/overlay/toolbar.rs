@@ -1,20 +1,29 @@
-//! Inline frosted-glass capsule toolbar docked beneath the active selection.
+//! Inline frosted-glass capsule toolbar docked beneath the active selection,
+//! paired with a detached secondary options sub-pill when a drawing tool is
+//! active (zero main-toolbar width jump, zero duplicate icons).
 //!
-//! Uses uniform `15×15px` Lucide vector SVG icons inside `28×28px` rounded
-//! buttons for crisp visual weight across Retina displays.
+//! Design tokens & craft invariants:
+//! - Neutral dark graphite surface (`#18181B` @ 92%) + 1px translucent hairline
+//! - Zero saturated gradients or "AI purple/blue" chrome; inverted white primary CTA
+//! - Exact concentric nested radii: `outer (12px) = inner (8px) + padding (4px)`
+//! - Compact desktop hit targets (`30×30px`) with explicit `:active` press feedback
+//! - 150ms fast-out entrance and 140ms fast-out secondary sub-pill reveal
 
-use captr_core::annotation::{AnnotationStyle, AnnotationTool, compute_toolbar_origin};
+use captr_core::annotation::{
+    AnnotationStyle, AnnotationTool, MosaicDrawMode, MosaicStyle, compute_toolbar_origin,
+};
 use captr_core::coords::{LogicalRect, LogicalSize};
 use captr_core::image::RgbaColor;
 use captr_core::settings::ResolvedLanguage;
 use gpui_kit::{
-    App, ClickEvent, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, px, rgba, svg,
+    AnimationExt, App, ClickEvent, Context, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, StatefulInteractiveElement, Styled, Window, div, px, rgba, svg,
 };
 
 use super::CaptureOverlayView;
 use super::canvas::pack_rgba;
 use crate::i18n::{fmt_copy_count, strings};
+use crate::tokens::{fast_out_animation, metrics, motion, surface};
 
 const PRESET_COLORS: [RgbaColor; 5] = [
     RgbaColor::new(239, 68, 68, 255),   // Red
@@ -25,7 +34,8 @@ const PRESET_COLORS: [RgbaColor; 5] = [
 ];
 
 /// Renders the compact frosted-glass capsule toolbar docked flush-right beneath
-/// `selection` (flipping cleanly above or inside when near screen edges).
+/// `selection`, plus an optional detached secondary options pill directly below
+/// (or above when near the bottom display edge).
 #[allow(clippy::too_many_arguments)]
 pub fn render_inline_toolbar(
     selection: LogicalRect,
@@ -41,45 +51,46 @@ pub fn render_inline_toolbar(
     cx: &mut Context<CaptureOverlayView>,
 ) -> impl IntoElement {
     let t = strings(lang);
-    let show_style_row = !ocr_active
+    let show_style_subbar = !ocr_active
         && matches!(
             active_tool,
             AnnotationTool::Arrow | AnnotationTool::Rectangle
         );
-    let toolbar_h = 40.0;
-    let est_w = if show_style_row { 510.0 } else { 360.0 };
+    let show_mosaic_subbar = !ocr_active && active_tool == AnnotationTool::Mosaic;
+    let has_subbar = show_style_subbar || show_mosaic_subbar;
+
+    let toolbar_h = f64::from(metrics::CAPSULE_BTN_SIZE + metrics::CAPSULE_PAD * 2.0 + 2.0);
+    let est_w = 380.0;
     let origin =
         compute_toolbar_origin(selection, display_size, LogicalSize::new(est_w, toolbar_h));
 
     // Pin the capsule's right edge flush with `selection.max_x()` (clamped to
-    // screen edges) so it aligns pixel-perfectly regardless of label width.
+    // screen edges) so the main bar never jumps horizontally when switching tools.
     let right_edge = selection
         .max_x()
         .clamp(est_w + 8.0, (display_size.width - 8.0).max(est_w + 8.0));
     let right_inset = (display_size.width - right_edge).max(8.0) as f32;
 
-    let stroke_label = if style.stroke_width < 2.5 {
-        "S"
-    } else if style.stroke_width < 4.5 {
-        "M"
+    let copy_label = if ocr_active && ocr_has_results {
+        if ocr_selected_count > 0 {
+            fmt_copy_count(lang, ocr_selected_count)
+        } else {
+            t.tb_copy_text.to_string()
+        }
     } else {
-        "L"
+        t.tb_copy.to_string()
     };
 
-    let mut capsule = div()
+    let main_capsule = div()
         .id("captr-inline-toolbar")
-        .absolute()
-        .right(px(right_inset))
-        .top(px(origin.y as f32))
         .flex()
         .items_center()
-        .gap(px(3.0))
-        .px(px(7.0))
-        .py(px(5.0))
-        .rounded(px(12.0))
-        .bg(rgba(0x0F172AE8))
+        .gap(px(2.0))
+        .p(px(metrics::CAPSULE_PAD))
+        .rounded(px(metrics::CAPSULE_OUTER_RADIUS))
+        .bg(rgba(surface::BG))
         .border_1()
-        .border_color(rgba(0xFFFFFF2E))
+        .border_color(rgba(surface::HAIRLINE))
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
@@ -100,50 +111,7 @@ pub fn render_inline_toolbar(
         .child(toolbar_mosaic_btn(
             active_tool == AnnotationTool::Mosaic,
             cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Mosaic, cx)),
-        ));
-
-    if show_style_row {
-        capsule = capsule.child(toolbar_divider());
-        for (idx, preset) in PRESET_COLORS.iter().copied().enumerate() {
-            let active = style.color == preset;
-            capsule = capsule.child(
-                div()
-                    .id(("color-swatch", idx))
-                    .w(px(20.0))
-                    .h(px(20.0))
-                    .rounded(px(10.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .border_1()
-                    .border_color(if active {
-                        rgba(0xFFFFFFFF)
-                    } else {
-                        rgba(0x00000000)
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_color(preset, cx)))
-                    .child(
-                        div()
-                            .w(px(13.0))
-                            .h(px(13.0))
-                            .rounded(px(7.0))
-                            .bg(rgba(pack_rgba(preset)))
-                            .border_1()
-                            .border_color(rgba(0xFFFFFF29)),
-                    ),
-            );
-        }
-        capsule = capsule.child(toolbar_text_btn(
-            "tool-stroke",
-            stroke_label,
-            false,
-            true,
-            cx.listener(|this, _, _, cx| this.cycle_stroke_width(cx)),
-        ));
-    }
-
-    capsule
+        ))
         .child(toolbar_divider())
         .child(toolbar_icon_btn(
             "action-undo",
@@ -181,27 +149,19 @@ pub fn render_inline_toolbar(
             true,
             cx.listener(|this, _, _, cx| this.save_selection_and_close(cx)),
         ))
-        .child({
-            let copy_label = if ocr_active && ocr_has_results {
-                if ocr_selected_count > 0 {
-                    fmt_copy_count(lang, ocr_selected_count)
-                } else {
-                    t.tb_copy_text.to_string()
-                }
-            } else {
-                t.tb_copy.to_string()
-            };
+        .child(
             div()
                 .id("action-copy")
-                .h(px(28.0))
-                .px(px(10.0))
-                .rounded(px(8.0))
-                .bg(rgba(0x0284C7FF))
-                .hover(|s| s.bg(rgba(0x0EA5E9FF)))
+                .h(px(metrics::CAPSULE_BTN_SIZE))
+                .px(px(11.0))
+                .rounded(px(metrics::CAPSULE_INNER_RADIUS))
+                .bg(rgba(surface::CTA_BG))
+                .hover(|s| s.bg(rgba(surface::CTA_HOVER_BG)))
+                .active(|s| s.bg(rgba(surface::CTA_PRESS_BG)))
                 .flex()
                 .items_center()
                 .gap(px(5.0))
-                .text_color(rgba(0xFFFFFFFF))
+                .text_color(rgba(surface::CTA_INK))
                 .text_xs()
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -215,9 +175,182 @@ pub fn render_inline_toolbar(
                     svg()
                         .path("icons/copy.svg")
                         .size(px(13.0))
-                        .text_color(rgba(0xFFFFFFFF)),
+                        .text_color(rgba(surface::CTA_INK)),
                 )
-                .child(copy_label)
+                .child(copy_label),
+        );
+
+    let subbar_below = origin.y + toolbar_h + 46.0 <= display_size.height - 8.0;
+    let mut stack = div()
+        .absolute()
+        .right(px(right_inset))
+        .top(px(if has_subbar && !subbar_below {
+            (origin.y - toolbar_h - 6.0).max(8.0) as f32
+        } else {
+            origin.y as f32
+        }))
+        .flex()
+        .flex_col()
+        .items_end()
+        .gap(px(6.0));
+
+    let subbar_el = if show_style_subbar {
+        let stroke_label = if style.stroke_width < 2.5 {
+            "S"
+        } else if style.stroke_width < 4.5 {
+            "M"
+        } else {
+            "L"
+        };
+        let mut pill = subbar_shell("captr-style-subbar");
+        for (idx, preset) in PRESET_COLORS.iter().copied().enumerate() {
+            let active = style.color == preset;
+            pill = pill.child(
+                div()
+                    .id(("color-swatch", idx))
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .rounded(px(12.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .border_1()
+                    .border_color(if active {
+                        rgba(surface::INK_STRONG)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(surface::HOVER_BG)))
+                    .active(|s| s.bg(rgba(surface::PRESS_BG)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_color(preset, cx)))
+                    .child(
+                        div()
+                            .w(px(13.0))
+                            .h(px(13.0))
+                            .rounded(px(7.0))
+                            .bg(rgba(pack_rgba(preset)))
+                            .border_1()
+                            .border_color(rgba(0xFFFFFF29)),
+                    ),
+            );
+        }
+        pill = pill.child(toolbar_divider()).child(toolbar_text_btn(
+            "tool-stroke",
+            stroke_label,
+            false,
+            true,
+            cx.listener(|this, _, _, cx| this.cycle_stroke_width(cx)),
+        ));
+        Some(pill.with_animation(
+            "captr-style-subbar-anim",
+            fast_out_animation(motion::SUBBAR_ENTER_MS),
+            |el, delta| el.opacity(0.15 + 0.85 * delta),
+        ))
+    } else if show_mosaic_subbar {
+        let size_label = match style.mosaic_draw_mode {
+            MosaicDrawMode::Area => {
+                if style.mosaic_block_size < 12 {
+                    "S"
+                } else if style.mosaic_block_size < 18 {
+                    "M"
+                } else {
+                    "L"
+                }
+            }
+            MosaicDrawMode::Brush => {
+                if style.brush_radius < 14.0 {
+                    "S"
+                } else if style.brush_radius < 22.0 {
+                    "M"
+                } else {
+                    "L"
+                }
+            }
+        };
+        let pill = subbar_shell("captr-mosaic-subbar")
+            // Effect: Pixelate vs Gaussian Blur
+            .child(toolbar_text_btn(
+                "mosaic-effect-pixel",
+                t.tb_mosaic_pixel,
+                style.mosaic_style == MosaicStyle::Pixelate,
+                true,
+                cx.listener(|this, _, _, cx| this.set_mosaic_style(MosaicStyle::Pixelate, cx)),
+            ))
+            .child(toolbar_icon_label_btn(
+                "mosaic-effect-blur",
+                "icons/droplet.svg",
+                t.tb_mosaic_blur,
+                style.mosaic_style == MosaicStyle::GaussianBlur,
+                cx.listener(|this, _, _, cx| this.set_mosaic_style(MosaicStyle::GaussianBlur, cx)),
+            ))
+            .child(toolbar_divider())
+            // Draw shape: Area (rectangle) vs Brush (freehand)
+            .child(toolbar_icon_label_btn(
+                "mosaic-mode-area",
+                "icons/square-dashed.svg",
+                t.tb_mosaic_area,
+                style.mosaic_draw_mode == MosaicDrawMode::Area,
+                cx.listener(|this, _, _, cx| this.set_mosaic_draw_mode(MosaicDrawMode::Area, cx)),
+            ))
+            .child(toolbar_icon_label_btn(
+                "mosaic-mode-brush",
+                "icons/paintbrush.svg",
+                t.tb_mosaic_brush,
+                style.mosaic_draw_mode == MosaicDrawMode::Brush,
+                cx.listener(|this, _, _, cx| this.set_mosaic_draw_mode(MosaicDrawMode::Brush, cx)),
+            ))
+            .child(toolbar_divider())
+            .child(toolbar_text_btn(
+                "mosaic-size",
+                size_label,
+                false,
+                true,
+                cx.listener(|this, _, _, cx| this.cycle_mosaic_size(cx)),
+            ));
+        Some(pill.with_animation(
+            "captr-mosaic-subbar-anim",
+            fast_out_animation(motion::SUBBAR_ENTER_MS),
+            |el, delta| el.opacity(0.15 + 0.85 * delta),
+        ))
+    } else {
+        None
+    };
+
+    let animated_main = main_capsule.with_animation(
+        "captr-toolbar-enter",
+        fast_out_animation(motion::TOOLBAR_ENTER_MS),
+        |el, delta| el.opacity(0.15 + 0.85 * delta).mt(px((1.0 - delta) * 4.0)),
+    );
+
+    if subbar_below {
+        stack = stack.child(animated_main);
+        if let Some(sub) = subbar_el {
+            stack = stack.child(sub);
+        }
+    } else {
+        if let Some(sub) = subbar_el {
+            stack = stack.child(sub);
+        }
+        stack = stack.child(animated_main);
+    }
+
+    stack
+}
+
+fn subbar_shell(id: &'static str) -> gpui_kit::Stateful<gpui_kit::Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(2.0))
+        .p(px(metrics::CAPSULE_PAD))
+        .rounded(px(metrics::CAPSULE_OUTER_RADIUS))
+        .bg(rgba(surface::BG))
+        .border_1()
+        .border_color(rgba(surface::HAIRLINE))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
         })
 }
 
@@ -226,19 +359,19 @@ fn toolbar_mosaic_btn(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let bg = if active {
-        rgba(0x38BDF848)
+        rgba(surface::ACTIVE_BG)
     } else {
         rgba(0x00000000)
     };
     let solid = if active {
-        rgba(0x7DD3FCFF)
+        rgba(surface::INK_STRONG)
     } else {
-        rgba(0xF3F4F6FF)
+        rgba(surface::INK_PRIMARY)
     };
     let faint = if active {
-        rgba(0x7DD3FC44)
+        rgba(0xFFFFFF4D)
     } else {
-        rgba(0xF3F4F63D)
+        rgba(0xF4F4F538)
     };
 
     // Classic 3×3 checkerboard mosaic icon (14×14px: three 4px cells + two 1px gaps).
@@ -254,15 +387,22 @@ fn toolbar_mosaic_btn(
 
     div()
         .id("tool-mosaic")
-        .w(px(28.0))
-        .h(px(28.0))
+        .w(px(metrics::CAPSULE_BTN_SIZE))
+        .h(px(metrics::CAPSULE_BTN_SIZE))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(7.0))
+        .rounded(px(metrics::CAPSULE_INNER_RADIUS))
         .bg(bg)
+        .border_1()
+        .border_color(if active {
+            rgba(surface::HAIRLINE_ACTIVE)
+        } else {
+            rgba(0x00000000)
+        })
         .cursor_pointer()
-        .hover(|s| s.bg(rgba(0xFFFFFF1A)))
+        .hover(|s| s.bg(rgba(surface::HOVER_BG)))
+        .active(|s| s.bg(rgba(surface::PRESS_BG)))
         .on_click(on_click)
         .child(grid)
 }
@@ -275,33 +415,40 @@ fn toolbar_icon_btn(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let bg = if active {
-        rgba(0x38BDF848)
+        rgba(surface::ACTIVE_BG)
     } else {
         rgba(0x00000000)
     };
     let fg = if !enabled {
-        rgba(0x9CA3AF4D)
+        rgba(surface::INK_DISABLED)
     } else if active {
-        rgba(0x7DD3FCFF)
+        rgba(surface::INK_STRONG)
     } else {
-        rgba(0xF3F4F6FF)
+        rgba(surface::INK_PRIMARY)
     };
 
     let mut el = div()
         .id(id)
-        .w(px(28.0))
-        .h(px(28.0))
+        .w(px(metrics::CAPSULE_BTN_SIZE))
+        .h(px(metrics::CAPSULE_BTN_SIZE))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(7.0))
+        .rounded(px(metrics::CAPSULE_INNER_RADIUS))
         .bg(bg)
+        .border_1()
+        .border_color(if active {
+            rgba(surface::HAIRLINE_ACTIVE)
+        } else {
+            rgba(0x00000000)
+        })
         .child(svg().path(icon_path).size(px(15.0)).text_color(fg));
 
     if enabled {
         el = el
             .cursor_pointer()
-            .hover(|s| s.bg(rgba(0xFFFFFF1A)))
+            .hover(|s| s.bg(rgba(surface::HOVER_BG)))
+            .active(|s| s.bg(rgba(surface::PRESS_BG)))
             .on_click(on_click);
     }
     el
@@ -315,26 +462,33 @@ fn toolbar_icon_label_btn(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let bg = if active {
-        rgba(0x38BDF848)
+        rgba(surface::ACTIVE_BG)
     } else {
         rgba(0x00000000)
     };
     let fg = if active {
-        rgba(0x7DD3FCFF)
+        rgba(surface::INK_STRONG)
     } else {
-        rgba(0xF3F4F6FF)
+        rgba(surface::INK_PRIMARY)
     };
 
     div()
         .id(id)
-        .h(px(28.0))
-        .px(px(8.0))
+        .h(px(metrics::CAPSULE_BTN_SIZE))
+        .px(px(9.0))
         .flex()
         .items_center()
         .gap(px(5.0))
-        .rounded(px(7.0))
+        .rounded(px(metrics::CAPSULE_INNER_RADIUS))
         .bg(bg)
-        .hover(|s| s.bg(rgba(0xFFFFFF1A)))
+        .border_1()
+        .border_color(if active {
+            rgba(surface::HAIRLINE_ACTIVE)
+        } else {
+            rgba(0x00000000)
+        })
+        .hover(|s| s.bg(rgba(surface::HOVER_BG)))
+        .active(|s| s.bg(rgba(surface::PRESS_BG)))
         .text_color(fg)
         .text_xs()
         .cursor_pointer()
@@ -351,27 +505,33 @@ fn toolbar_text_btn(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let bg = if active {
-        rgba(0x38BDF848)
+        rgba(surface::ACTIVE_BG)
     } else {
         rgba(0x00000000)
     };
     let fg = if !enabled {
-        rgba(0x9CA3AF4D)
+        rgba(surface::INK_DISABLED)
     } else if active {
-        rgba(0x7DD3FCFF)
+        rgba(surface::INK_STRONG)
     } else {
-        rgba(0xF3F4F6FF)
+        rgba(surface::INK_PRIMARY)
     };
 
     let mut el = div()
         .id(id)
-        .h(px(28.0))
-        .px(px(7.0))
+        .h(px(metrics::CAPSULE_BTN_SIZE))
+        .px(px(9.0))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(7.0))
+        .rounded(px(metrics::CAPSULE_INNER_RADIUS))
         .bg(bg)
+        .border_1()
+        .border_color(if active {
+            rgba(surface::HAIRLINE_ACTIVE)
+        } else {
+            rgba(0x00000000)
+        })
         .text_color(fg)
         .text_xs()
         .child(label);
@@ -379,7 +539,8 @@ fn toolbar_text_btn(
     if enabled {
         el = el
             .cursor_pointer()
-            .hover(|s| s.bg(rgba(0xFFFFFF1A)))
+            .hover(|s| s.bg(rgba(surface::HOVER_BG)))
+            .active(|s| s.bg(rgba(surface::PRESS_BG)))
             .on_click(on_click);
     }
     el
@@ -389,6 +550,6 @@ fn toolbar_divider() -> impl IntoElement {
     div()
         .w(px(1.0))
         .h(px(16.0))
-        .mx(px(2.0))
-        .bg(rgba(0xFFFFFF22))
+        .mx(px(3.0))
+        .bg(rgba(surface::DIVIDER))
 }

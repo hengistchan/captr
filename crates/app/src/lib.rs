@@ -4,3 +4,4 @@ pub mod i18n;
 pub mod overlay;
 pub mod pin;
 pub mod settings;
+pub mod tokens;

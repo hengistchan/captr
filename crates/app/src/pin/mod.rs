@@ -17,17 +17,18 @@ use captr_core::pin::PinState;
 use captr_core::settings::ResolvedLanguage;
 use captr_platform::{OverlayWindowMode, PlatformServices};
 use gpui_kit::{
-    App, AppContext, AsyncApp, Bounds, ClickEvent, Context, DisplayId, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Render, RenderImage, ScrollEvent, StatefulInteractiveElement,
-    Styled, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
-    canvas as gpui_canvas, div, img, point, px, rgba, size, svg,
+    AnimationExt, App, AppContext, AsyncApp, Bounds, ClickEvent, Context, DisplayId, FocusHandle,
+    Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Render, RenderImage, ScrollEvent,
+    StatefulInteractiveElement, Styled, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowKind, WindowOptions, canvas as gpui_canvas, div, img, point, px, rgba, size, svg,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use self::registry::PinWindowRegistry;
 use crate::i18n::{fmt_copied_text, fmt_pin_ocr_ready, fmt_pin_opacity, strings};
 use crate::overlay::canvas::paint_ocr_layer;
+use crate::tokens::{fast_out_animation, metrics, motion, surface};
 
 const TOAST_AUTO_DISMISS_MS: u64 = 1_600;
 const WINDOW_DRAG_THRESHOLD_PX: f64 = 3.0;
@@ -568,7 +569,7 @@ impl Render for SmartPinView {
             .relative()
             .w(px(w))
             .h(px(h))
-            .rounded(px(8.0))
+            .rounded(px(metrics::PIN_WINDOW_RADIUS))
             .overflow_hidden();
         if ocr_active {
             root = root.cursor_text();
@@ -576,9 +577,9 @@ impl Render for SmartPinView {
         root = root
             .border_1()
             .border_color(if self.state.is_click_through() {
-                rgba(0xF59E0B99)
+                rgba(surface::PIN_PASS_THROUGH_BORDER)
             } else {
-                rgba(0xFFFFFF44)
+                rgba(surface::PIN_BORDER)
             })
             .on_hover(cx.listener(|this, hovered, _, cx| {
                 let mut changed = false;
@@ -627,17 +628,14 @@ impl Render for SmartPinView {
                     self.state.scale_percent() != 100 || self.state.opacity_percent() != 100;
                 let mut bar = div()
                     .id("pin-micro-toolbar")
-                    .absolute()
-                    .top(px(6.0))
-                    .right(px(6.0))
                     .flex()
                     .items_center()
                     .gap(px(2.0))
-                    .p(px(3.0))
-                    .rounded(px(8.0))
-                    .bg(rgba(0x0F172AE8))
+                    .p(px(metrics::PIN_BAR_PAD))
+                    .rounded(px(metrics::PIN_BAR_OUTER_RADIUS))
+                    .bg(rgba(surface::BG))
                     .border_1()
-                    .border_color(rgba(0xFFFFFF2E))
+                    .border_color(rgba(surface::HAIRLINE))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(pin_icon_btn(
                         "pin-ocr",
@@ -680,44 +678,56 @@ impl Render for SmartPinView {
                     ));
                 }
 
-                root = root.child(bar.child(pin_icon_btn(
+                let bar = bar.child(pin_icon_btn(
                     "pin-close",
                     "icons/x.svg",
                     false,
                     cx.listener(|this, _, _, cx| this.close_pin(cx)),
-                )));
+                ));
+
+                root = root.child(div().absolute().top(px(6.0)).right(px(6.0)).child(
+                    bar.with_animation(
+                        "captr-pin-menu-enter",
+                        fast_out_animation(motion::PIN_MENU_ENTER_MS),
+                        |el, delta| el.opacity(0.2 + 0.8 * delta).mt(px((1.0 - delta) * 2.0)),
+                    ),
+                ));
             } else if self.hovered {
                 // Keep the pinned image unobstructed on hover: show only a tiny,
                 // low-profile trigger dot (right-click anywhere also opens actions).
-                root = root.child(
-                    div()
-                        .id("pin-menu-trigger")
-                        .absolute()
-                        .top(px(6.0))
-                        .right(px(6.0))
-                        .w(px(22.0))
-                        .h(px(22.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(11.0))
-                        .bg(rgba(0x11182799))
-                        .hover(|s| s.bg(rgba(0x111827E6)))
-                        .border_1()
-                        .border_color(rgba(0xFFFFFF26))
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.menu_open = true;
-                            cx.notify();
-                        }))
-                        .child(
-                            svg()
-                                .path("icons/ellipsis.svg")
-                                .size(px(12.0))
-                                .text_color(rgba(0xF3F4F6DD)),
-                        ),
-                );
+                let trigger = div()
+                    .id("pin-menu-trigger")
+                    .w(px(metrics::PIN_TRIGGER_SIZE))
+                    .h(px(metrics::PIN_TRIGGER_SIZE))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(metrics::PIN_TRIGGER_SIZE * 0.5))
+                    .bg(rgba(surface::BG_SUBTLE))
+                    .hover(|s| s.bg(rgba(surface::BG)))
+                    .active(|s| s.bg(rgba(surface::PRESS_BG)))
+                    .border_1()
+                    .border_color(rgba(surface::HAIRLINE))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.menu_open = true;
+                        cx.notify();
+                    }))
+                    .child(
+                        svg()
+                            .path("icons/ellipsis.svg")
+                            .size(px(13.0))
+                            .text_color(rgba(surface::INK_PRIMARY)),
+                    );
+
+                root = root.child(div().absolute().top(px(6.0)).right(px(6.0)).child(
+                    trigger.with_animation(
+                        "captr-pin-trigger-enter",
+                        fast_out_animation(motion::PIN_MENU_ENTER_MS),
+                        |el, delta| el.opacity(0.2 + 0.8 * delta),
+                    ),
+                ));
             }
         }
 
@@ -729,11 +739,11 @@ impl Render for SmartPinView {
                     .left(px(8.0))
                     .px(px(8.0))
                     .py(px(3.0))
-                    .rounded(px(6.0))
-                    .bg(rgba(0x111827E6))
+                    .rounded(px(metrics::PIN_BAR_INNER_RADIUS))
+                    .bg(rgba(surface::BG))
                     .border_1()
-                    .border_color(rgba(0xFFFFFF24))
-                    .text_color(rgba(0xF9FAFBFF))
+                    .border_color(rgba(surface::HAIRLINE))
+                    .text_color(rgba(surface::INK_PRIMARY))
                     .text_xs()
                     .child(toast.clone()),
             );
@@ -751,24 +761,31 @@ fn pin_icon_btn(
 ) -> impl IntoElement {
     div()
         .id(id)
-        .w(px(24.0))
-        .h(px(24.0))
+        .w(px(metrics::PIN_BAR_BTN_SIZE))
+        .h(px(metrics::PIN_BAR_BTN_SIZE))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(6.0))
+        .rounded(px(metrics::PIN_BAR_INNER_RADIUS))
         .bg(if active {
-            rgba(0x38BDF848)
+            rgba(surface::ACTIVE_BG)
         } else {
             rgba(0x00000000)
         })
-        .hover(|s| s.bg(rgba(0xFFFFFF1F)))
+        .border_1()
+        .border_color(if active {
+            rgba(surface::HAIRLINE_ACTIVE)
+        } else {
+            rgba(0x00000000)
+        })
+        .hover(|s| s.bg(rgba(surface::HOVER_BG)))
+        .active(|s| s.bg(rgba(surface::PRESS_BG)))
         .cursor_pointer()
         .on_click(on_click)
-        .child(svg().path(icon_path).size(px(13.0)).text_color(if active {
-            rgba(0x7DD3FCFF)
+        .child(svg().path(icon_path).size(px(14.0)).text_color(if active {
+            rgba(surface::INK_STRONG)
         } else {
-            rgba(0xF3F4F6FF)
+            rgba(surface::INK_PRIMARY)
         }))
 }
 

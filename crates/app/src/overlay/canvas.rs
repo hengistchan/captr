@@ -4,10 +4,9 @@
 use std::sync::Arc;
 
 use captr_core::annotation::{AnnotationShape, arrow_head_wings};
-use captr_core::coords::{LogicalRect, PhysicalPoint, PhysicalSize};
-use captr_core::image::{RgbaColor, rgba_to_bgra, sample_pixel};
+use captr_core::coords::{LogicalRect, PhysicalSize};
+use captr_core::image::{RgbaColor, rgba_to_bgra};
 use captr_core::ocr::OcrLayerState;
-use captr_platform::CapturedFrame;
 use gpui_kit::{
     BorderStyle, Bounds, PathBuilder, Pixels, RenderImage, Window, point, px, quad, rgba, size,
 };
@@ -32,52 +31,24 @@ pub fn build_render_image(rgba: &[u8], phys_size: PhysicalSize) -> Arc<RenderIma
     Arc::new(RenderImage::new(frames))
 }
 
-/// Paints committed and in-progress vector annotations (Mosaic, Rectangle, Arrow).
-pub fn paint_annotations(
-    bounds: Bounds<Pixels>,
-    shapes: &[AnnotationShape],
-    frame: &CapturedFrame,
-    window: &mut Window,
-) {
-    let scale = frame.display.scale_factor;
-
+/// Paints committed and in-progress vector annotations (`Rectangle`, `Arrow`).
+///
+/// Pixelate and Gaussian blur annotations are rendered directly through the
+/// real `captr-core` RGBA compositor (`blur_preview` `RenderImage`) so live
+/// previews match exported PNGs pixel-for-pixel.
+pub fn paint_annotations(bounds: Bounds<Pixels>, shapes: &[AnnotationShape], window: &mut Window) {
     for shape in shapes {
-        match *shape {
-            AnnotationShape::Mosaic { rect, block_size } => {
-                let step = f64::from(block_size.max(6));
-                let mut y = rect.y;
-                while y < rect.max_y() {
-                    let h = step.min(rect.max_y() - y);
-                    let mut x = rect.x;
-                    while x < rect.max_x() {
-                        let w = step.min(rect.max_x() - x);
-                        let color =
-                            sample_block_average(&frame.rgba, frame.size, x, y, w, h, scale);
-                        let cell_bounds = Bounds::new(
-                            point(
-                                bounds.origin.x + px(x as f32),
-                                bounds.origin.y + px(y as f32),
-                            ),
-                            size(px(w as f32 + 0.5), px(h as f32 + 0.5)),
-                        );
-                        window.paint_quad(quad(
-                            cell_bounds,
-                            0.0,
-                            rgba(pack_rgba(color)),
-                            0.0,
-                            rgba(0x00000000),
-                            BorderStyle::Solid,
-                        ));
-                        x += step;
-                    }
-                    y += step;
-                }
-            }
+        match shape {
+            AnnotationShape::Mosaic { .. }
+            | AnnotationShape::MosaicBrush { .. }
+            | AnnotationShape::BlurRect { .. }
+            | AnnotationShape::BlurBrush { .. } => {}
             AnnotationShape::Rectangle {
                 rect,
                 color,
                 stroke_width,
             } => {
+                let rect = *rect;
                 let rect_bounds = Bounds::new(
                     point(
                         bounds.origin.x + px(rect.x as f32),
@@ -89,8 +60,8 @@ pub fn paint_annotations(
                     rect_bounds,
                     0.0,
                     rgba(0x00000000),
-                    stroke_width as f32,
-                    rgba(pack_rgba(color)),
+                    *stroke_width as f32,
+                    rgba(pack_rgba(*color)),
                     BorderStyle::Solid,
                 ));
             }
@@ -100,12 +71,12 @@ pub fn paint_annotations(
                 color,
                 stroke_width,
             } => {
-                let (w1, w2) = arrow_head_wings(start, end, stroke_width);
+                let (w1, w2) = arrow_head_wings(*start, *end, *stroke_width);
                 let base_x = (w1.x + w2.x) * 0.5;
                 let base_y = (w1.y + w2.y) * 0.5;
-                let col = rgba(pack_rgba(color));
+                let col = rgba(pack_rgba(*color));
 
-                let mut shaft = PathBuilder::stroke(px(stroke_width as f32));
+                let mut shaft = PathBuilder::stroke(px(*stroke_width as f32));
                 shaft.move_to(point(
                     bounds.origin.x + px(start.x as f32),
                     bounds.origin.y + px(start.y as f32),
@@ -383,47 +354,5 @@ pub fn paint_ocr_layer(bounds: Bounds<Pixels>, ocr: &OcrLayerState, window: &mut
             rgba(0x38BDF8CC),
             BorderStyle::Solid,
         ));
-    }
-}
-
-fn sample_block_average(
-    rgba: &[u8],
-    size: PhysicalSize,
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-    scale: f64,
-) -> RgbaColor {
-    let mut sum_r: u32 = 0;
-    let mut sum_g: u32 = 0;
-    let mut sum_b: u32 = 0;
-    let mut count: u32 = 0;
-
-    // 3x3 stratified sample inside each mosaic block for accurate live blur preview.
-    for sy in [0.18, 0.5, 0.82] {
-        for sx in [0.18, 0.5, 0.82] {
-            let pt = PhysicalPoint::new(
-                ((x + w * sx) * scale).round() as i32,
-                ((y + h * sy) * scale).round() as i32,
-            );
-            if let Some(c) = sample_pixel(rgba, size, pt) {
-                sum_r += u32::from(c.r);
-                sum_g += u32::from(c.g);
-                sum_b += u32::from(c.b);
-                count += 1;
-            }
-        }
-    }
-
-    if let Some(nz) = std::num::NonZeroU32::new(count) {
-        RgbaColor::new(
-            (sum_r / nz) as u8,
-            (sum_g / nz) as u8,
-            (sum_b / nz) as u8,
-            255,
-        )
-    } else {
-        RgbaColor::new(30, 30, 30, 255)
     }
 }

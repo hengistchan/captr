@@ -12,7 +12,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use captr_core::annotation::{
-    AnnotationShape, AnnotationStack, AnnotationStyle, AnnotationTool, composite_annotations,
+    AnnotationShape, AnnotationStack, AnnotationStyle, AnnotationTool, MosaicDrawMode, MosaicStyle,
+    composite_annotations,
 };
 use captr_core::capture::{CapturePhase, CaptureSessionState};
 use captr_core::coords::{LogicalPoint, LogicalRect, LogicalSize};
@@ -36,6 +37,7 @@ use crate::i18n::{fmt_copied_hex, fmt_copied_text, fmt_ocr_ready, resolve_langua
 use crate::pin::registry::PinWindowRegistry;
 use crate::pin::spawn_smart_pin;
 use crate::settings::SharedSettings;
+use crate::tokens::surface;
 
 const TOAST_AUTO_DISMISS_MS: u64 = 1_800;
 const UI_ELEMENT_PROBE_INTERVAL: Duration = Duration::from_millis(32);
@@ -52,7 +54,10 @@ pub struct CaptureOverlayView {
     style: AnnotationStyle,
     annotations: AnnotationStack,
     draft_origin: Option<LogicalPoint>,
+    draft_brush_points: Vec<LogicalPoint>,
     draft_shape: Option<AnnotationShape>,
+    blur_preview: Option<(LogicalRect, Arc<RenderImage>)>,
+    last_blur_preview_at: Option<Instant>,
     ocr_active: bool,
     ocr_loading: bool,
     ocr_layer: Option<OcrLayerState>,
@@ -98,7 +103,10 @@ impl CaptureOverlayView {
             style: AnnotationStyle::default(),
             annotations: AnnotationStack::new(),
             draft_origin: None,
+            draft_brush_points: Vec::new(),
             draft_shape: None,
+            blur_preview: None,
+            last_blur_preview_at: None,
             ocr_active: false,
             ocr_loading: false,
             ocr_layer: None,
@@ -123,8 +131,119 @@ impl CaptureOverlayView {
             self.ocr_active = false;
         }
         self.draft_origin = None;
+        self.draft_brush_points.clear();
         self.draft_shape = None;
         cx.notify();
+    }
+
+    pub(super) fn set_mosaic_style(&mut self, mosaic_style: MosaicStyle, cx: &mut Context<Self>) {
+        self.style.mosaic_style = mosaic_style;
+        self.draft_origin = None;
+        self.draft_brush_points.clear();
+        self.draft_shape = None;
+        cx.notify();
+    }
+
+    pub(super) fn set_mosaic_draw_mode(
+        &mut self,
+        draw_mode: MosaicDrawMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.style.mosaic_draw_mode = draw_mode;
+        self.draft_origin = None;
+        self.draft_brush_points.clear();
+        self.draft_shape = None;
+        cx.notify();
+    }
+
+    pub(super) fn cycle_mosaic_size(&mut self, cx: &mut Context<Self>) {
+        match self.style.mosaic_draw_mode {
+            MosaicDrawMode::Area => {
+                self.style.mosaic_block_size = if self.style.mosaic_block_size < 12 {
+                    14
+                } else if self.style.mosaic_block_size < 18 {
+                    20
+                } else {
+                    10
+                };
+            }
+            MosaicDrawMode::Brush => {
+                self.style.brush_radius = if self.style.brush_radius < 14.0 {
+                    16.0
+                } else if self.style.brush_radius < 22.0 {
+                    26.0
+                } else {
+                    11.0
+                };
+            }
+        }
+        cx.notify();
+    }
+
+    fn is_mosaic_or_blur(shape: &AnnotationShape) -> bool {
+        matches!(
+            shape,
+            AnnotationShape::Mosaic { .. }
+                | AnnotationShape::MosaicBrush { .. }
+                | AnnotationShape::BlurRect { .. }
+                | AnnotationShape::BlurBrush { .. }
+        )
+    }
+
+    /// Rebuilds the real RGBA-composited selection preview for Pixelate /
+    /// Gaussian Blur annotations so live editing matches WeChat/Feishu quality
+    /// and exported PNGs pixel-for-pixel.
+    fn rebuild_blur_preview(&mut self, force: bool) {
+        let Some(sel) = self.session.selection() else {
+            self.blur_preview = None;
+            return;
+        };
+        let Some(phys_rect) = self.session.selection_physical_rect() else {
+            self.blur_preview = None;
+            return;
+        };
+
+        let mut shapes: Vec<AnnotationShape> = self
+            .annotations
+            .items()
+            .iter()
+            .filter(|s| Self::is_mosaic_or_blur(s))
+            .cloned()
+            .collect();
+        if let Some(draft) = &self.draft_shape
+            && Self::is_mosaic_or_blur(draft)
+        {
+            shapes.push(draft.clone());
+        }
+
+        if shapes.is_empty() {
+            self.blur_preview = None;
+            return;
+        }
+
+        let now = Instant::now();
+        if !force
+            && self
+                .last_blur_preview_at
+                .is_some_and(|prev| now.duration_since(prev) < Duration::from_millis(18))
+        {
+            return;
+        }
+        self.last_blur_preview_at = Some(now);
+
+        let Some(mut cropped) = crop_rgba(&self.frame.rgba, self.frame.size, phys_rect) else {
+            self.blur_preview = None;
+            return;
+        };
+        let sel_rect = sel.rect();
+        composite_annotations(
+            &mut cropped,
+            LogicalPoint::new(sel_rect.x, sel_rect.y),
+            self.frame.display.scale_factor,
+            &shapes,
+        );
+        let img = build_render_image(&cropped.rgba, cropped.size);
+        self.blur_preview = Some((sel_rect, img));
     }
 
     pub(super) fn set_color(&mut self, color: RgbaColor, cx: &mut Context<Self>) {
@@ -146,6 +265,7 @@ impl CaptureOverlayView {
     pub(super) fn undo(&mut self, cx: &mut Context<Self>) {
         if self.annotations.undo() {
             self.ocr_layer = None;
+            self.rebuild_blur_preview(true);
             cx.notify();
         }
     }
@@ -153,6 +273,7 @@ impl CaptureOverlayView {
     pub(super) fn redo(&mut self, cx: &mut Context<Self>) {
         if self.annotations.redo() {
             self.ocr_layer = None;
+            self.rebuild_blur_preview(true);
             cx.notify();
         }
     }
@@ -407,10 +528,20 @@ impl CaptureOverlayView {
             }
             AnnotationTool::Mosaic => {
                 let rect = LogicalRect::from_points(start, end);
-                (!rect.is_empty()).then_some(AnnotationShape::Mosaic {
-                    rect,
-                    block_size: self.style.mosaic_block_size,
-                })
+                if rect.is_empty() {
+                    None
+                } else {
+                    match self.style.mosaic_style {
+                        MosaicStyle::Pixelate => Some(AnnotationShape::Mosaic {
+                            rect,
+                            block_size: self.style.mosaic_block_size,
+                        }),
+                        MosaicStyle::GaussianBlur => Some(AnnotationShape::BlurRect {
+                            rect,
+                            blur_radius: self.style.mosaic_block_size,
+                        }),
+                    }
+                }
             }
         }
     }
@@ -445,8 +576,34 @@ impl CaptureOverlayView {
             return;
         }
 
+        if !self.draft_brush_points.is_empty() {
+            if let Some(last) = self.draft_brush_points.last() {
+                let dist = ((pos.x - last.x).powi(2) + (pos.y - last.y).powi(2)).sqrt();
+                if dist >= 3.0 {
+                    self.draft_brush_points.push(pos);
+                    self.draft_shape = Some(match self.style.mosaic_style {
+                        MosaicStyle::Pixelate => AnnotationShape::MosaicBrush {
+                            points: self.draft_brush_points.clone(),
+                            block_size: self.style.mosaic_block_size,
+                            radius: self.style.brush_radius,
+                        },
+                        MosaicStyle::GaussianBlur => AnnotationShape::BlurBrush {
+                            points: self.draft_brush_points.clone(),
+                            radius: self.style.brush_radius,
+                        },
+                    });
+                    self.rebuild_blur_preview(false);
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
         if let Some(origin) = self.draft_origin {
             self.draft_shape = self.build_draft(origin, pos);
+            if self.active_tool == AnnotationTool::Mosaic {
+                self.rebuild_blur_preview(false);
+            }
             cx.notify();
             return;
         }
@@ -551,14 +708,34 @@ impl CaptureOverlayView {
         if self.session.phase() == CapturePhase::Selected
             && self.active_tool != AnnotationTool::Select
         {
-            self.draft_origin = Some(pos);
-            self.draft_shape = None;
+            if self.active_tool == AnnotationTool::Mosaic
+                && self.style.mosaic_draw_mode == MosaicDrawMode::Brush
+            {
+                self.draft_brush_points.clear();
+                self.draft_brush_points.push(pos);
+                self.draft_shape = Some(match self.style.mosaic_style {
+                    MosaicStyle::Pixelate => AnnotationShape::MosaicBrush {
+                        points: self.draft_brush_points.clone(),
+                        block_size: self.style.mosaic_block_size,
+                        radius: self.style.brush_radius,
+                    },
+                    MosaicStyle::GaussianBlur => AnnotationShape::BlurBrush {
+                        points: self.draft_brush_points.clone(),
+                        radius: self.style.brush_radius,
+                    },
+                });
+                self.rebuild_blur_preview(true);
+            } else {
+                self.draft_origin = Some(pos);
+                self.draft_shape = None;
+            }
             cx.notify();
             return;
         }
 
         self.ocr_layer = None;
         self.ocr_active = false;
+        self.blur_preview = None;
         self.session.on_pointer_down(pos);
         cx.notify();
     }
@@ -580,12 +757,34 @@ impl CaptureOverlayView {
             return;
         }
 
+        if !self.draft_brush_points.is_empty() {
+            let points = std::mem::take(&mut self.draft_brush_points);
+            let shape = match self.style.mosaic_style {
+                MosaicStyle::Pixelate => AnnotationShape::MosaicBrush {
+                    points,
+                    block_size: self.style.mosaic_block_size,
+                    radius: self.style.brush_radius,
+                },
+                MosaicStyle::GaussianBlur => AnnotationShape::BlurBrush {
+                    points,
+                    radius: self.style.brush_radius,
+                },
+            };
+            self.annotations.push(shape);
+            self.ocr_layer = None;
+            self.draft_shape = None;
+            self.rebuild_blur_preview(true);
+            cx.notify();
+            return;
+        }
+
         if let Some(origin) = self.draft_origin.take() {
             if let Some(shape) = self.build_draft(origin, pos) {
                 self.annotations.push(shape);
                 self.ocr_layer = None;
             }
             self.draft_shape = None;
+            self.rebuild_blur_preview(true);
             cx.notify();
             return;
         }
@@ -840,7 +1039,6 @@ impl Render for CaptureOverlayView {
         if let Some(draft) = self.draft_shape.clone() {
             all_shapes.push(draft);
         }
-        let frame_for_canvas = Arc::clone(&self.frame);
         let ocr_for_canvas = if self.ocr_active {
             self.ocr_layer.clone()
         } else {
@@ -851,7 +1049,7 @@ impl Render for CaptureOverlayView {
             |_, _, _| (),
             move |bounds, _, window, _| {
                 if !all_shapes.is_empty() {
-                    paint_annotations(bounds, &all_shapes, &frame_for_canvas, window);
+                    paint_annotations(bounds, &all_shapes, window);
                 }
                 paint_dimmed_mask_and_guides(bounds, highlight, is_selected, show_handles, window);
                 if let Some(ocr) = &ocr_for_canvas {
@@ -884,8 +1082,20 @@ impl Render for CaptureOverlayView {
                     .inset_0()
                     .w(px(display_w))
                     .h(px(display_h)),
-            )
-            .child(overlay_canvas);
+            );
+
+        if let Some((blur_rect, blur_img)) = &self.blur_preview {
+            root = root.child(
+                img(blur_img.clone())
+                    .absolute()
+                    .left(px(blur_rect.x as f32))
+                    .top(px(blur_rect.y as f32))
+                    .w(px(blur_rect.width as f32))
+                    .h(px(blur_rect.height as f32)),
+            );
+        }
+
+        root = root.child(overlay_canvas);
 
         // Pixel dimension ruler badge with breathing room above top-left handle.
         if let Some(rect) = highlight
@@ -908,10 +1118,10 @@ impl Render for CaptureOverlayView {
                     .px(px(8.0))
                     .py(px(3.0))
                     .rounded(px(6.0))
-                    .bg(rgba(0x111827E6))
+                    .bg(rgba(surface::BG))
                     .border_1()
-                    .border_color(rgba(0xFFFFFF24))
-                    .text_color(rgba(0xF9FAFBFF))
+                    .border_color(rgba(surface::HAIRLINE))
+                    .text_color(rgba(surface::INK_PRIMARY))
                     .text_xs()
                     .child(format!("{phys_w} × {phys_h} px")),
             );
@@ -969,8 +1179,10 @@ impl Render for CaptureOverlayView {
                             .px(px(8.0))
                             .py(px(3.0))
                             .rounded(px(6.0))
-                            .bg(rgba(0x111827E6))
-                            .text_color(rgba(0xF9FAFBFF))
+                            .bg(rgba(surface::BG))
+                            .border_1()
+                            .border_color(rgba(surface::HAIRLINE))
+                            .text_color(rgba(surface::INK_PRIMARY))
                             .text_xs()
                             .child(
                                 div()
@@ -1028,10 +1240,10 @@ impl Render for CaptureOverlayView {
                             .px(px(14.0))
                             .py(px(6.0))
                             .rounded(px(999.0))
-                            .bg(rgba(0x111827E6))
+                            .bg(rgba(surface::BG))
                             .border_1()
-                            .border_color(rgba(0xFFFFFF24))
-                            .text_color(rgba(0xF9FAFBFF))
+                            .border_color(rgba(surface::HAIRLINE))
+                            .text_color(rgba(surface::INK_PRIMARY))
                             .text_xs()
                             .child(toast.clone()),
                     ),

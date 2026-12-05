@@ -643,7 +643,7 @@ fn e2e_stage4_ocr_and_smart_pin_flows() {
     });
     let prefs_reg = PreferencesWindowRegistry::default();
     let prefs_win_light: gpui_kit::AnyWindowHandle = cx
-        .open_offscreen_window(size(px(560.0), px(430.0)), |window, cx| {
+        .open_offscreen_window(size(px(560.0), px(476.0)), |window, cx| {
             apply_theme_preference(light_settings.get().theme, Some(window), cx);
             cx.new(|cx| {
                 PreferencesView::new(
@@ -663,11 +663,12 @@ fn e2e_stage4_ocr_and_smart_pin_flows() {
     let dark_settings = SharedSettings::in_memory(AppSettings {
         theme: captr_core::settings::ThemePreference::Dark,
         language: LanguagePreference::SimplifiedChinese,
+        ui_element_snap: true,
         ..AppSettings::default()
     });
     let mut prefs_entity = None;
     let prefs_win_dark: gpui_kit::AnyWindowHandle = cx
-        .open_offscreen_window(size(px(560.0), px(430.0)), |window, cx| {
+        .open_offscreen_window(size(px(560.0), px(468.0)), |window, cx| {
             apply_theme_preference(dark_settings.get().theme, Some(window), cx);
             let view =
                 cx.new(|cx| PreferencesView::new(dark_settings, services, prefs_reg, window, cx));

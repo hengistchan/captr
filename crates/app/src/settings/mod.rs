@@ -1,18 +1,20 @@
 //! Persistent user settings store and native macOS-style Preferences window
-//! (centered icon toolbar tabs + right-aligned two-column form grid).
+//! (centered icon toolbar tabs + right-aligned two-column form grid + minimal footer).
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
 use captr_core::settings::{
-    AppSettings, CaptureHotkeyPreset, LanguagePreference, SaveLocation, ThemePreference,
+    AppSettings, CaptureHotkeyPreset, LanguagePreference, ResolvedLanguage, SaveLocation,
+    ThemePreference,
 };
 use captr_platform::{PermissionStatus, PlatformServices};
-use gpui_kit::component::switch::Switch;
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::theme::{ActiveTheme, Theme, ThemeMode};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Bounds, ClickEvent, Context, FocusHandle, Focusable, Hsla,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render,
     StatefulInteractiveElement, Styled, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
     point, px, rgba, size, svg,
 };
@@ -73,10 +75,10 @@ impl SharedSettings {
         }
     }
 
-    /// Returns a copy of the current [`AppSettings`].
+    /// Returns a cloned snapshot of the current [`AppSettings`].
     #[must_use]
     pub fn get(&self) -> AppSettings {
-        self.inner.read().map(|g| *g).unwrap_or_default()
+        self.inner.read().map(|g| g.clone()).unwrap_or_default()
     }
 
     /// Mutates settings and persists them to disk if backed by a file path.
@@ -84,7 +86,7 @@ impl SharedSettings {
         let updated = match self.inner.write() {
             Ok(mut guard) => {
                 f(&mut guard);
-                *guard
+                guard.clone()
             }
             Err(_) => return self.get(),
         };
@@ -102,9 +104,15 @@ impl SharedSettings {
     /// Resolves the active destination directory for saved PNG screenshots.
     #[must_use]
     pub fn save_directory(&self) -> PathBuf {
-        let loc = self.get().save_location;
+        let current = self.get();
+        if let Some(custom) = current.custom_save_dir {
+            let candidate = PathBuf::from(custom);
+            if candidate.is_dir() {
+                return candidate;
+            }
+        }
         if let Ok(home) = std::env::var("HOME") {
-            let dir = PathBuf::from(home).join(loc.home_subdir());
+            let dir = PathBuf::from(home).join(current.save_location.home_subdir());
             if dir.is_dir() {
                 return dir;
             }
@@ -176,7 +184,7 @@ impl PreferencesWindowRegistry {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(560.0), px(430.0)),
+                size(px(560.0), px(468.0)),
                 cx,
             ))),
             titlebar: Some(TitlebarOptions {
@@ -213,12 +221,13 @@ impl PreferencesWindowRegistry {
     }
 }
 
-/// Native macOS-style Preferences view (centered icon toolbar + two-column form).
+/// Native macOS-style Preferences view (centered icon toolbar + two-column form + footer).
 pub struct PreferencesView {
     settings: SharedSettings,
     services: PlatformServices,
     registry: PreferencesWindowRegistry,
     active_tab: PreferencesTab,
+    save_menu_open: bool,
     focus_handle: FocusHandle,
     status_note: Option<String>,
 }
@@ -245,6 +254,7 @@ impl PreferencesView {
             services,
             registry,
             active_tab: PreferencesTab::General,
+            save_menu_open: false,
             focus_handle,
             status_note: None,
         }
@@ -254,6 +264,7 @@ impl PreferencesView {
     pub fn select_tab(&mut self, tab: PreferencesTab, cx: &mut Context<Self>) {
         if self.active_tab != tab {
             self.active_tab = tab;
+            self.save_menu_open = false;
             self.status_note = None;
             cx.notify();
         }
@@ -261,6 +272,7 @@ impl PreferencesView {
 
     fn select_hotkey(&mut self, preset: CaptureHotkeyPreset, cx: &mut Context<Self>) {
         let lang = resolve_language(self.settings.get().language);
+        self.save_menu_open = false;
         match self.services.overlay.set_capture_hotkey(preset) {
             Ok(()) => {
                 self.settings.update(|s| s.capture_hotkey = preset);
@@ -276,12 +288,47 @@ impl PreferencesView {
 
     fn select_save_location(&mut self, loc: SaveLocation, cx: &mut Context<Self>) {
         let lang = resolve_language(self.settings.get().language);
-        self.settings.update(|s| s.save_location = loc);
-        self.status_note = Some(fmt_save_updated(lang, loc.home_subdir()));
+        self.save_menu_open = false;
+        self.settings.update(|s| {
+            s.save_location = loc;
+            s.custom_save_dir = None;
+        });
+        let display = format!("~/{}", loc.home_subdir());
+        self.status_note = Some(fmt_save_updated(lang, &display));
         cx.notify();
     }
 
+    fn choose_custom_save_dir(&mut self, cx: &mut Context<Self>) {
+        self.save_menu_open = false;
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(chosen) = paths.into_iter().next() else {
+                return;
+            };
+            let raw = chosen.to_string_lossy().to_string();
+            let _ = this.update(cx, |view, cx| {
+                let lang = resolve_language(view.settings.get().language);
+                view.settings.update(|s| {
+                    s.custom_save_dir = Some(raw.clone());
+                });
+                let display = shorten_home_path(&raw);
+                view.status_note = Some(fmt_save_updated(lang, &display));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn select_theme(&mut self, pref: ThemePreference, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_menu_open = false;
         self.settings.update(|s| s.theme = pref);
         apply_theme_preference(pref, Some(window), cx);
         cx.notify();
@@ -293,6 +340,7 @@ impl PreferencesView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.save_menu_open = false;
         self.settings.update(|s| s.language = pref);
         let resolved = resolve_language(pref);
         let _ = self.services.overlay.set_shell_language(resolved);
@@ -320,9 +368,14 @@ impl PreferencesView {
         cx.notify();
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, _cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let cmd = event.keystroke.modifiers.platform;
+        if key == "escape" && self.save_menu_open {
+            self.save_menu_open = false;
+            cx.notify();
+            return;
+        }
         if key == "escape" || (cmd && key == "w") {
             window.remove_window();
         }
@@ -330,7 +383,8 @@ impl PreferencesView {
 
     fn render_general_tab(
         &self,
-        current: AppSettings,
+        current: &AppSettings,
+        lang: ResolvedLanguage,
         t: &'static Strings,
         p: NativePalette,
         cx: &mut Context<Self>,
@@ -347,17 +401,126 @@ impl PreferencesView {
             ));
         }
 
-        let mut save_seg = mac_segmented_track(p);
-        for (idx, loc) in SaveLocation::all().iter().copied().enumerate() {
-            let active = current.save_location == loc;
-            save_seg = save_seg.child(mac_segment(
-                ("save-loc", idx),
-                t.save_location_label(loc),
-                active,
-                p,
-                cx.listener(move |this, _, _, cx| this.select_save_location(loc, cx)),
-            ));
+        let save_display = format_save_display(current, lang, t);
+        let mut save_row = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(5.0))
+            .child(
+                div()
+                    .w_full()
+                    .p(px(3.0))
+                    .rounded(px(8.0))
+                    .bg(p.track_bg)
+                    .border_1()
+                    .border_color(p.subtle_border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("save-location-dropdown-trigger")
+                            .flex_1()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.hover_bg))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_menu_open = !this.save_menu_open;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .child(
+                                        svg()
+                                            .path("icons/folder.svg")
+                                            .size(px(14.0))
+                                            .text_color(p.folder_blue),
+                                    )
+                                    .child(div().text_xs().text_color(p.fg).child(save_display)),
+                            )
+                            .child(
+                                svg()
+                                    .path("icons/chevron-down.svg")
+                                    .size(px(13.0))
+                                    .text_color(p.muted),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("choose-save-dir-btn")
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(p.btn_bg)
+                            .border_1()
+                            .border_color(p.btn_border)
+                            .hover(|s| s.bg(p.btn_hover))
+                            .active(|s| s.bg(p.tab_active_bg))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(p.fg)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.choose_custom_save_dir(cx);
+                            }))
+                            .child(t.btn_choose_dir),
+                    ),
+            );
+
+        if self.save_menu_open {
+            let mut menu = div()
+                .w_full()
+                .p(px(3.0))
+                .rounded(px(7.0))
+                .bg(p.menu_bg)
+                .border_1()
+                .border_color(p.btn_border)
+                .flex()
+                .flex_col()
+                .gap(px(2.0));
+            for (idx, loc) in SaveLocation::all().iter().copied().enumerate() {
+                let selected = current.custom_save_dir.is_none() && current.save_location == loc;
+                let item_label = format_preset_label(loc, lang, t);
+                menu = menu.child(
+                    div()
+                        .id(("save-preset-opt", idx))
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .bg(if selected {
+                            p.segment_active_bg
+                        } else {
+                            rgba(0x00000000).into()
+                        })
+                        .hover(|s| s.bg(p.hover_bg))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .text_color(if selected { p.active_fg } else { p.fg })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_save_location(loc, cx);
+                        }))
+                        .child(item_label),
+                );
+            }
+            save_row = save_row.child(menu);
         }
+
+        save_row = save_row.child(caption_text(t.save_location_desc, p));
 
         let mut theme_seg = mac_segmented_track(p);
         for (idx, pref) in ThemePreference::all().iter().copied().enumerate() {
@@ -386,60 +549,43 @@ impl PreferencesView {
         div()
             .flex()
             .flex_col()
-            .gap(px(18.0))
+            .gap(px(20.0))
             .child(form_row(
                 t.capture_shortcut,
+                t.colon,
                 div()
                     .flex()
                     .flex_col()
                     .items_start()
                     .gap(px(5.0))
                     .child(hotkey_seg)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.muted)
-                            .child(t.capture_shortcut_desc),
-                    ),
+                    .child(caption_text(t.capture_shortcut_desc, p)),
                 p,
             ))
-            .child(form_row(
-                t.save_location,
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .gap(px(5.0))
-                    .child(save_seg)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.muted)
-                            .child(t.save_location_desc),
-                    ),
-                p,
-            ))
+            .child(form_row(t.save_location, t.colon, save_row, p))
             .child(form_row(
                 t.appearance,
+                t.colon,
                 div().flex().items_start().child(theme_seg),
                 p,
             ))
             .child(form_row(
                 t.language,
+                t.colon,
                 div()
                     .flex()
                     .flex_col()
                     .items_start()
                     .gap(px(5.0))
                     .child(lang_seg)
-                    .child(div().text_xs().text_color(p.muted).child(t.language_desc)),
+                    .child(caption_text(t.language_desc, p)),
                 p,
             ))
     }
 
     fn render_permissions_tab(
         &self,
-        current: AppSettings,
+        current: &AppSettings,
         t: &'static Strings,
         p: NativePalette,
         cx: &mut Context<Self>,
@@ -454,6 +600,7 @@ impl PreferencesView {
             .gap(px(20.0))
             .child(form_row(
                 t.screen_recording,
+                t.colon,
                 div()
                     .w_full()
                     .flex()
@@ -474,14 +621,13 @@ impl PreferencesView {
                                 screen_ok,
                                 p,
                             ))
-                            .child(mac_push_button(
+                            .child(mac_neutral_button(
                                 "req-screen-recording",
                                 if screen_ok {
                                     t.btn_refresh
                                 } else {
                                     t.btn_grant
                                 },
-                                false,
                                 p,
                                 cx.listener(|this, _, _, cx| {
                                     if this.services.permissions.screen_recording_status()
@@ -494,16 +640,12 @@ impl PreferencesView {
                                 }),
                             )),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.muted)
-                            .child(t.screen_recording_desc),
-                    ),
+                    .child(caption_text(t.screen_recording_desc, p)),
                 p,
             ))
             .child(form_row(
                 t.ui_element_snap,
+                t.colon,
                 div()
                     .w_full()
                     .flex()
@@ -519,16 +661,16 @@ impl PreferencesView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(10.0))
-                                    .child(
-                                        Switch::new("toggle-ui-snap")
-                                            .checked(current.ui_element_snap)
-                                            .on_click(cx.listener(
-                                                |this, checked: &bool, _, cx| {
-                                                    this.toggle_ui_element_snap(*checked, cx);
-                                                },
-                                            )),
-                                    )
+                                    .gap(px(9.0))
+                                    .child(mac_capsule_toggle(
+                                        "toggle-ui-snap",
+                                        current.ui_element_snap,
+                                        p,
+                                        cx.listener(|this, _, _, cx| {
+                                            let next = !this.settings.get().ui_element_snap;
+                                            this.toggle_ui_element_snap(next, cx);
+                                        }),
+                                    ))
                                     .child(status_dot_row(
                                         if ax_ok {
                                             t.badge_granted
@@ -540,10 +682,9 @@ impl PreferencesView {
                                     )),
                             )
                             .child(if current.ui_element_snap && !ax_ok {
-                                div().child(mac_push_button(
+                                div().child(mac_blue_tint_button(
                                     "grant-ax",
                                     t.btn_grant_ax,
-                                    true,
                                     p,
                                     cx.listener(|this, _, _, cx| {
                                         let t =
@@ -557,21 +698,17 @@ impl PreferencesView {
                                 div()
                             }),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.muted)
-                            .child(t.ui_element_snap_desc),
-                    ),
+                    .child(caption_text(t.ui_element_snap_desc, p)),
                 p,
             ));
 
         if current.ui_element_snap && !ax_ok {
             col = col.child(form_row(
                 "",
+                "",
                 div()
-                    .text_xs()
-                    .text_color(rgba(0xD97706FF))
+                    .text_size(px(12.0))
+                    .text_color(p.warning_amber)
                     .child(t.ax_needed_hint),
                 p,
             ));
@@ -592,8 +729,8 @@ impl PreferencesView {
                     .gap(px(8.0))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(p.muted)
+                            .text_size(px(11.5))
+                            .text_color(p.caption)
                             .pb(px(2.0))
                             .child(t.shortcuts_capture_group),
                     )
@@ -613,8 +750,8 @@ impl PreferencesView {
                     .gap(px(8.0))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(p.muted)
+                            .text_size(px(11.5))
+                            .text_color(p.caption)
                             .pb(px(2.0))
                             .child(t.shortcuts_pin_group),
                     )
@@ -639,15 +776,32 @@ struct NativePalette {
     bg: Hsla,
     toolbar_bg: Hsla,
     tab_active_bg: Hsla,
-    accent: Hsla,
+    tab_inactive_fg: Hsla,
+    active_fg: Hsla,
     fg: Hsla,
     muted: Hsla,
-    divider: Hsla,
+    caption: Hsla,
+    top_divider: Hsla,
+    footer_divider: Hsla,
     track_bg: Hsla,
-    thumb_bg: Hsla,
-    thumb_border: Hsla,
+    segment_active_bg: Hsla,
+    subtle_border: Hsla,
+    hover_bg: Hsla,
+    menu_bg: Hsla,
     btn_bg: Hsla,
     btn_hover: Hsla,
+    btn_border: Hsla,
+    blue_tint_bg: Hsla,
+    blue_tint_hover: Hsla,
+    blue_tint_border: Hsla,
+    blue_tint_fg: Hsla,
+    folder_blue: Hsla,
+    granted_dot: Hsla,
+    granted_fg: Hsla,
+    inactive_dot: Hsla,
+    toggle_track_off: Hsla,
+    toggle_track_on: Hsla,
+    warning_amber: Hsla,
 }
 
 impl Render for PreferencesView {
@@ -659,38 +813,73 @@ impl Render for PreferencesView {
         let is_dark = cx.theme().is_dark();
         let p = if is_dark {
             NativePalette {
-                bg: rgba(0x1E1E1EFF).into(),
-                toolbar_bg: rgba(0x252527FF).into(),
-                tab_active_bg: rgba(0xFFFFFF14).into(),
-                accent: rgba(0x38BDF8FF).into(),
-                fg: rgba(0xF3F4F6FF).into(),
-                muted: rgba(0x9CA3AFFF).into(),
-                divider: rgba(0xFFFFFF18).into(),
-                track_bg: rgba(0x00000044).into(),
-                thumb_bg: rgba(0x3F3F46FF).into(),
-                thumb_border: rgba(0xFFFFFF1A).into(),
-                btn_bg: rgba(0xFFFFFF14).into(),
-                btn_hover: rgba(0xFFFFFF22).into(),
+                bg: rgba(0x141416FF).into(),
+                toolbar_bg: rgba(0x18181BFF).into(),
+                tab_active_bg: rgba(0xFFFFFF14).into(), // rgba(255,255,255,0.08)
+                tab_inactive_fg: rgba(0xFFFFFF73).into(), // rgba(255,255,255,0.45)
+                active_fg: rgba(0xFFFFFFFF).into(),     // pure white
+                fg: rgba(0xF4F4F5EB).into(),            // crisp neutral primary
+                muted: rgba(0xFFFFFF99).into(),         // secondary label
+                caption: rgba(0xFFFFFF66).into(),       // rgba(255,255,255,0.40)
+                top_divider: rgba(0xFFFFFF0D).into(),   // rgba(255,255,255,0.05)
+                footer_divider: rgba(0xFFFFFF0F).into(), // rgba(255,255,255,0.06)
+                track_bg: rgba(0xFFFFFF0A).into(),      // rgba(255,255,255,0.04)
+                segment_active_bg: rgba(0xFFFFFF1F).into(), // rgba(255,255,255,0.12)
+                subtle_border: rgba(0xFFFFFF0D).into(),
+                hover_bg: rgba(0xFFFFFF0F).into(),
+                menu_bg: rgba(0x1C1C1FFF).into(),
+                btn_bg: rgba(0xFFFFFF14).into(), // rgba(255,255,255,0.08)
+                btn_hover: rgba(0xFFFFFF1F).into(),
+                btn_border: rgba(0xFFFFFF1A).into(),
+                blue_tint_bg: rgba(0x0A84FF26).into(), // rgba(10,132,255,0.15)
+                blue_tint_hover: rgba(0x0A84FF38).into(),
+                blue_tint_border: rgba(0x0A84FF4D).into(),
+                blue_tint_fg: rgba(0x409CFFFF).into(), // bright macOS blue
+                folder_blue: rgba(0x38BDF8FF).into(),
+                granted_dot: rgba(0x4ADE80B8).into(), // muted soft green dot
+                granted_fg: rgba(0x86EFACD9).into(),  // gentle non-glaring green
+                inactive_dot: rgba(0xFFFFFF4D).into(), // dim grey dot
+                toggle_track_off: rgba(0xFFFFFF1C).into(),
+                toggle_track_on: rgba(0x30D158CC).into(),
+                warning_amber: rgba(0xF59E0BB3).into(), // rgba(245,158,11,0.70)
             }
         } else {
             NativePalette {
-                bg: rgba(0xFFFFFFFF).into(),
-                toolbar_bg: rgba(0xF6F6F6FF).into(),
-                tab_active_bg: rgba(0x0000000D).into(),
-                accent: rgba(0x007AFFFF).into(),
-                fg: rgba(0x1D1D1FFF).into(),
-                muted: rgba(0x6E6E73FF).into(),
-                divider: rgba(0x00000014).into(),
-                track_bg: rgba(0x0000000D).into(),
-                thumb_bg: rgba(0xFFFFFFFF).into(),
-                thumb_border: rgba(0x0000001A).into(),
-                btn_bg: rgba(0x0000000D).into(),
-                btn_hover: rgba(0x00000017).into(),
+                bg: rgba(0xFAFAFAFF).into(),
+                toolbar_bg: rgba(0xF4F4F5FF).into(),
+                tab_active_bg: rgba(0x18181B0F).into(),
+                tab_inactive_fg: rgba(0x18181B73).into(),
+                active_fg: rgba(0x18181BFF).into(),
+                fg: rgba(0x18181BFF).into(),
+                muted: rgba(0x52525BFF).into(),
+                caption: rgba(0x18181B66).into(),
+                top_divider: rgba(0x18181B0F).into(),
+                footer_divider: rgba(0x18181B12).into(),
+                track_bg: rgba(0x18181B0B).into(),
+                segment_active_bg: rgba(0xFFFFFFFF).into(),
+                subtle_border: rgba(0x18181B12).into(),
+                hover_bg: rgba(0x18181B0A).into(),
+                menu_bg: rgba(0xFFFFFFFF).into(),
+                btn_bg: rgba(0x18181B0D).into(),
+                btn_hover: rgba(0x18181B17).into(),
+                btn_border: rgba(0x18181B1A).into(),
+                blue_tint_bg: rgba(0x007AFF1A).into(),
+                blue_tint_hover: rgba(0x007AFF29).into(),
+                blue_tint_border: rgba(0x007AFF40).into(),
+                blue_tint_fg: rgba(0x0066D6FF).into(),
+                folder_blue: rgba(0x0284C7FF).into(),
+                granted_dot: rgba(0x22C55ECC).into(),
+                granted_fg: rgba(0x15803DE6).into(),
+                inactive_dot: rgba(0x18181B45).into(),
+                toggle_track_off: rgba(0x18181B24).into(),
+                toggle_track_on: rgba(0x22C55ED9).into(),
+                warning_amber: rgba(0xB45309CC).into(),
             }
         };
 
         // Top macOS toolbar: centered window title + centered icon-above-label tabs.
         let toolbar = div()
+            .flex_shrink_0()
             .w_full()
             .bg(p.toolbar_bg)
             .pt(px(10.0))
@@ -700,12 +889,8 @@ impl Render for PreferencesView {
             .items_center()
             .gap(px(8.0))
             .border_b_1()
-            .border_color(p.divider)
-            .child(div().text_sm().text_color(p.fg).child(format!(
-                "{}  v{}",
-                t.prefs_window_title,
-                env!("CARGO_PKG_VERSION")
-            )))
+            .border_color(p.top_divider)
+            .child(div().text_sm().text_color(p.fg).child(t.prefs_window_title))
             .child(
                 div()
                     .flex()
@@ -743,39 +928,71 @@ impl Render for PreferencesView {
                     )),
             );
 
-        let mut body = div()
-            .flex_1()
-            .w_full()
-            .px(px(28.0))
-            .py(px(24.0))
-            .flex()
-            .flex_col()
-            .justify_between();
-
         let tab_content = match self.active_tab {
-            PreferencesTab::General => div().child(self.render_general_tab(current, t, p, cx)),
+            PreferencesTab::General => {
+                div().child(self.render_general_tab(&current, lang, t, p, cx))
+            }
             PreferencesTab::Permissions => {
-                div().child(self.render_permissions_tab(current, t, p, cx))
+                div().child(self.render_permissions_tab(&current, t, p, cx))
             }
             PreferencesTab::Shortcuts => div().child(self.render_shortcuts_tab(t, p)),
         };
 
-        body = body.child(tab_content);
-
-        if let Some(note) = &self.status_note {
-            body = body.child(
+        let body = div()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .overflow_y_scrollbar()
+            .child(
                 div()
-                    .pt(px(8.0))
-                    .text_xs()
-                    .text_color(p.muted)
-                    .child(note.clone()),
+                    .w_full()
+                    .px(px(28.0))
+                    .py(px(22.0))
+                    .flex()
+                    .flex_col()
+                    .child(tab_content),
             );
-        }
+
+        // Minimal macOS-native footer status bar: optional left note + bottom-right version & status.
+        let footer = div()
+            .flex_shrink_0()
+            .w_full()
+            .px(px(16.0))
+            .py(px(8.0))
+            .border_t_1()
+            .border_color(p.footer_divider)
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(p.caption)
+                    .child(self.status_note.clone().unwrap_or_default()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(11.0))
+                    .text_color(p.caption)
+                    .child(format!("v{}", env!("CARGO_PKG_VERSION")))
+                    .child(
+                        svg()
+                            .path("icons/circle-check.svg")
+                            .size(px(12.0))
+                            .text_color(p.caption),
+                    )
+                    .child(t.status_up_to_date),
+            );
 
         div()
             .id("captr-preferences-root")
             .track_focus(&self.focus_handle)
             .size_full()
+            .rounded(px(12.0))
+            .overflow_hidden()
             .bg(p.bg)
             .text_color(p.fg)
             .flex()
@@ -783,7 +1000,45 @@ impl Render for PreferencesView {
             .on_key_down(cx.listener(Self::on_key_down))
             .child(toolbar)
             .child(body)
+            .child(footer)
     }
+}
+
+fn format_preset_label(loc: SaveLocation, lang: ResolvedLanguage, t: &'static Strings) -> String {
+    match lang {
+        ResolvedLanguage::ZhCn => {
+            format!("~/{} ({})", loc.home_subdir(), t.save_location_label(loc))
+        }
+        ResolvedLanguage::En => format!("~/{}", loc.home_subdir()),
+    }
+}
+
+fn format_save_display(
+    current: &AppSettings,
+    lang: ResolvedLanguage,
+    t: &'static Strings,
+) -> String {
+    if let Some(custom) = &current.custom_save_dir {
+        shorten_home_path(custom)
+    } else {
+        format_preset_label(current.save_location, lang, t)
+    }
+}
+
+fn shorten_home_path(raw: &str) -> String {
+    if let Ok(home) = std::env::var("HOME")
+        && let Some(rest) = raw.strip_prefix(&home)
+    {
+        if rest.is_empty() {
+            return "~".to_string();
+        }
+        return format!("~{rest}");
+    }
+    raw.to_string()
+}
+
+fn caption_text(text: &'static str, p: NativePalette) -> impl IntoElement {
+    div().text_size(px(11.5)).text_color(p.caption).child(text)
 }
 
 fn toolbar_tab(
@@ -794,19 +1049,23 @@ fn toolbar_tab(
     p: NativePalette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let fg = if active { p.accent } else { p.muted };
+    let fg = if active {
+        p.active_fg
+    } else {
+        p.tab_inactive_fg
+    };
     div()
         .id(id)
         .min_w(px(74.0))
         .px(px(12.0))
         .py(px(6.0))
-        .rounded(px(8.0))
+        .rounded(px(6.0))
         .bg(if active {
             p.tab_active_bg
         } else {
             rgba(0x00000000).into()
         })
-        .hover(|s| if active { s } else { s.bg(p.tab_active_bg) })
+        .hover(|s| if active { s } else { s.bg(p.hover_bg) })
         .cursor_pointer()
         .flex()
         .flex_col()
@@ -817,11 +1076,16 @@ fn toolbar_tab(
         .child(div().text_xs().text_color(fg).child(label))
 }
 
-fn form_row(label: &'static str, content: impl IntoElement, p: NativePalette) -> impl IntoElement {
+fn form_row(
+    label: &'static str,
+    colon: &'static str,
+    content: impl IntoElement,
+    p: NativePalette,
+) -> impl IntoElement {
     let label_text = if label.is_empty() {
         String::new()
     } else {
-        format!("{label}:")
+        format!("{label}{colon}")
     };
     div()
         .w_full()
@@ -843,8 +1107,8 @@ fn form_row(label: &'static str, content: impl IntoElement, p: NativePalette) ->
 
 fn mac_segmented_track(p: NativePalette) -> gpui_kit::Div {
     div()
-        .p(px(2.0))
-        .rounded(px(7.0))
+        .p(px(3.0))
+        .rounded(px(8.0))
         .bg(p.track_bg)
         .flex()
         .items_center()
@@ -860,32 +1124,26 @@ fn mac_segment(
 ) -> impl IntoElement {
     div()
         .id(id)
-        .px(px(10.0))
+        .px(px(11.0))
         .py(px(4.0))
         .rounded(px(5.0))
         .cursor_pointer()
         .text_xs()
         .bg(if active {
-            p.thumb_bg
+            p.segment_active_bg
         } else {
             rgba(0x00000000).into()
         })
-        .border_1()
-        .border_color(if active {
-            p.thumb_border
-        } else {
-            rgba(0x00000000).into()
-        })
-        .text_color(if active { p.fg } else { p.muted })
+        .text_color(if active { p.active_fg } else { p.muted })
         .hover(|s| if active { s } else { s.text_color(p.fg) })
+        .active(|s| s.bg(p.segment_active_bg))
         .on_click(on_click)
         .child(label)
 }
 
-fn mac_push_button(
+fn mac_neutral_button(
     id: &'static str,
     label: &'static str,
-    primary: bool,
     p: NativePalette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -896,29 +1154,82 @@ fn mac_push_button(
         .rounded(px(6.0))
         .cursor_pointer()
         .text_xs()
-        .bg(if primary { p.accent } else { p.btn_bg })
-        .hover(|s| if primary { s } else { s.bg(p.btn_hover) })
-        .text_color(if primary {
-            rgba(0xFFFFFFFF).into()
-        } else {
-            p.fg
-        })
+        .bg(p.btn_bg)
+        .border_1()
+        .border_color(p.btn_border)
+        .hover(|s| s.bg(p.btn_hover))
+        .active(|s| s.bg(p.tab_active_bg))
+        .text_color(p.fg)
         .on_click(on_click)
         .child(label)
 }
 
+fn mac_blue_tint_button(
+    id: &'static str,
+    label: &'static str,
+    p: NativePalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px(px(12.0))
+        .py(px(4.0))
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .text_xs()
+        .bg(p.blue_tint_bg)
+        .border_1()
+        .border_color(p.blue_tint_border)
+        .hover(|s| s.bg(p.blue_tint_hover))
+        .active(|s| s.bg(p.blue_tint_bg))
+        .text_color(p.blue_tint_fg)
+        .on_click(on_click)
+        .child(label)
+}
+
+fn mac_capsule_toggle(
+    id: &'static str,
+    checked: bool,
+    p: NativePalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .w(px(36.0))
+        .h(px(20.0))
+        .p(px(2.0))
+        .rounded(px(10.0))
+        .bg(if checked {
+            p.toggle_track_on
+        } else {
+            p.toggle_track_off
+        })
+        .border_1()
+        .border_color(p.subtle_border)
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_start()
+        .when(checked, |this| this.justify_end())
+        .on_click(on_click)
+        .child(
+            div()
+                .w(px(14.0))
+                .h(px(14.0))
+                .rounded(px(7.0))
+                .bg(rgba(0xFFFFFFFF)),
+        )
+}
+
 fn status_dot_row(label: &'static str, ok: bool, p: NativePalette) -> impl IntoElement {
-    let dot_color = if ok {
-        rgba(0x22C55EFF)
-    } else {
-        rgba(0x9CA3AFFF)
-    };
+    let dot_color = if ok { p.granted_dot } else { p.inactive_dot };
+    let text_color = if ok { p.granted_fg } else { p.muted };
     div()
         .flex()
         .items_center()
-        .gap(px(7.0))
-        .child(div().w(px(8.0)).h(px(8.0)).rounded(px(4.0)).bg(dot_color))
-        .child(div().text_sm().text_color(p.fg).child(label))
+        .gap(px(6.0))
+        .child(div().w(px(7.0)).h(px(7.0)).rounded(px(3.5)).bg(dot_color))
+        .child(div().text_sm().text_color(text_color).child(label))
 }
 
 fn shortcut_item(label: &'static str, keys: &[&'static str], p: NativePalette) -> impl IntoElement {
@@ -931,7 +1242,7 @@ fn shortcut_item(label: &'static str, keys: &[&'static str], p: NativePalette) -
                 .rounded(px(5.0))
                 .bg(p.track_bg)
                 .border_1()
-                .border_color(p.thumb_border)
+                .border_color(p.subtle_border)
                 .text_xs()
                 .text_color(p.fg)
                 .child(key),
