@@ -30,10 +30,12 @@ use captr_app::pin::registry::PinWindowRegistry;
 fn main() {
     init_tracing();
 
-    gpui_kit::application().run(|cx: &mut App| {
-        gpui_kit::init(cx);
-        bootstrap_app(cx);
-    });
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(|cx: &mut App| {
+            gpui_kit::init(cx);
+            bootstrap_app(cx);
+        });
 }
 
 fn init_tracing() {

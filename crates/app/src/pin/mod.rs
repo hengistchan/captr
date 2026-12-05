@@ -20,7 +20,7 @@ use gpui_kit::{
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, Render, RenderImage, ScrollEvent, StatefulInteractiveElement,
     Styled, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
-    canvas as gpui_canvas, div, img, point, px, rgba, size,
+    canvas as gpui_canvas, div, img, point, px, rgba, size, svg,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -28,7 +28,7 @@ use self::registry::PinWindowRegistry;
 use crate::overlay::canvas::paint_ocr_layer;
 
 const TOAST_AUTO_DISMISS_MS: u64 = 1_600;
-const COMPACT_TOOLBAR_THRESHOLD_PX: f32 = 220.0;
+const WINDOW_DRAG_THRESHOLD_PX: f64 = 3.0;
 
 /// Floating borderless Smart Pin view mounted in its own always-on-top window.
 pub struct SmartPinView {
@@ -42,7 +42,10 @@ pub struct SmartPinView {
     state: PinState,
     ocr_layer: Option<OcrLayerState>,
     ocr_loading: bool,
+    drag_pending_origin: Option<LogicalPoint>,
+    last_viewport_size: Option<LogicalSize>,
     hovered: bool,
+    menu_open: bool,
     focus_handle: FocusHandle,
     status_toast: Option<String>,
     toast_seq: u64,
@@ -84,7 +87,10 @@ impl SmartPinView {
             state: PinState::new(base_size),
             ocr_layer: None,
             ocr_loading: false,
+            drag_pending_origin: None,
+            last_viewport_size: None,
             hovered: false,
+            menu_open: false,
             focus_handle,
             status_toast: None,
             toast_seq: 0,
@@ -105,6 +111,12 @@ impl SmartPinView {
         } else {
             cx.notify();
         }
+    }
+
+    fn show_persistent_toast(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        self.status_toast = Some(message.into());
+        cx.notify();
     }
 
     fn show_toast(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
@@ -208,6 +220,7 @@ impl SmartPinView {
         let enabled = self.state.toggle_click_through();
         if enabled {
             self.hovered = false;
+            self.menu_open = false;
             self.show_toast("Pass-through ON", cx);
         } else {
             self.show_toast("Pass-through OFF", cx);
@@ -243,7 +256,7 @@ impl SmartPinView {
 
         self.ocr_loading = true;
         self.state.set_ocr_active(true);
-        self.show_toast("OCR…", cx);
+        self.show_persistent_toast("OCR…", cx);
 
         let rgba = Arc::clone(&self.rgba);
         let phys_size = self.phys_size;
@@ -344,6 +357,19 @@ impl SmartPinView {
         });
     }
 
+    fn on_right_mouse_down(
+        &mut self,
+        _event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle.focus(window, cx);
+        if !self.state.is_click_through() {
+            self.menu_open = !self.menu_open;
+            cx.notify();
+        }
+    }
+
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -355,6 +381,10 @@ impl SmartPinView {
         }
         self.focus_handle.focus(window, cx);
         self.clear_toast();
+        if self.menu_open {
+            self.menu_open = false;
+            cx.notify();
+        }
 
         if self.state.is_ocr_active()
             && let Some(layer) = &mut self.ocr_layer
@@ -369,36 +399,61 @@ impl SmartPinView {
         }
 
         if event.click_count >= 2 {
+            self.drag_pending_origin = None;
             self.close_pin(cx);
             return;
         }
 
-        window.start_window_move();
+        // Defer `window.start_window_move()` until the pointer actually drags
+        // past `WINDOW_DRAG_THRESHOLD_PX` so simple clicks / double-clicks
+        // never trigger AppKit's "Window move completed without beginning".
+        self.drag_pending_origin = Some(LogicalPoint::new(
+            f64::from(f32::from(event.position.x)),
+            f64::from(f32::from(event.position.y)),
+        ));
     }
 
     fn on_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let pos = LogicalPoint::new(
+            f64::from(f32::from(event.position.x)),
+            f64::from(f32::from(event.position.y)),
+        );
+
+        if let Some(origin) = self.drag_pending_origin {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.drag_pending_origin = None;
+            } else {
+                let dist = ((pos.x - origin.x).powi(2) + (pos.y - origin.y).powi(2)).sqrt();
+                if dist >= WINDOW_DRAG_THRESHOLD_PX {
+                    self.drag_pending_origin = None;
+                    window.start_window_move();
+                }
+            }
+            return;
+        }
+
         if !self.state.is_ocr_active() {
             return;
         }
         let Some(layer) = &mut self.ocr_layer else {
             return;
         };
-        let pos = LogicalPoint::new(
-            f64::from(f32::from(event.position.x)),
-            f64::from(f32::from(event.position.y)),
-        );
         if layer.on_pointer_move(pos) {
             cx.notify();
         }
     }
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if event.button != MouseButton::Left || !self.state.is_ocr_active() {
+        if event.button != MouseButton::Left {
+            return;
+        }
+        self.drag_pending_origin = None;
+        if !self.state.is_ocr_active() {
             return;
         }
         let Some(layer) = &mut self.ocr_layer else {
@@ -432,7 +487,10 @@ impl SmartPinView {
 
         match key {
             "escape" => {
-                if self.state.is_ocr_active() {
+                if self.menu_open {
+                    self.menu_open = false;
+                    cx.notify();
+                } else if self.state.is_ocr_active() {
                     self.toggle_ocr(cx);
                 } else {
                     self.close_pin(cx);
@@ -468,8 +526,26 @@ impl Focusable for SmartPinView {
 }
 
 impl Render for SmartPinView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let cur_size = self.state.current_size();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let viewport_w = f64::from(f32::from(viewport.width));
+        let viewport_h = f64::from(f32::from(viewport.height));
+        let cur_size = if viewport_w > 1.0 && viewport_h > 1.0 {
+            let live = LogicalSize::new(viewport_w, viewport_h);
+            let viewport_changed = self.last_viewport_size.is_some_and(|prev| {
+                (prev.width - live.width).abs() > 0.5 || (prev.height - live.height).abs() > 0.5
+            });
+            self.last_viewport_size = Some(live);
+            if viewport_changed {
+                self.state.sync_scale_from_size(live);
+                if let Some(layer) = &mut self.ocr_layer {
+                    layer.reproject(LogicalRect::new(0.0, 0.0, live.width, live.height));
+                }
+            }
+            live
+        } else {
+            self.state.current_size()
+        };
         let w = cur_size.width as f32;
         let h = cur_size.height as f32;
         let ocr_active = self.state.is_ocr_active();
@@ -498,12 +574,21 @@ impl Render for SmartPinView {
                 rgba(0xFFFFFF44)
             })
             .on_hover(cx.listener(|this, hovered, _, cx| {
+                let mut changed = false;
                 if this.hovered != *hovered {
                     this.hovered = *hovered;
+                    changed = true;
+                }
+                if !*hovered && this.menu_open {
+                    this.menu_open = false;
+                    changed = true;
+                }
+                if changed {
                     cx.notify();
                 }
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll(cx.listener(Self::on_scroll))
@@ -529,58 +614,90 @@ impl Render for SmartPinView {
             root = root.child(ocr_canvas);
         }
 
-        if self.hovered && !self.state.is_click_through() {
-            let compact = w < COMPACT_TOOLBAR_THRESHOLD_PX;
-            let ocr_label = if compact { "T" } else { "OCR" };
-            let pass_label = if compact { "◎" } else { "Pass" };
-            let copy_label = if compact {
-                "⎘"
-            } else if ocr_active && self.ocr_layer.as_ref().is_some_and(|l| !l.is_empty()) {
-                "Copy Text"
-            } else {
-                "Copy"
-            };
-            root = root.child(
-                div()
-                    .id("pin-micro-toolbar")
-                    .absolute()
-                    .top(px(8.0))
-                    .right(px(8.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .px(px(6.0))
-                    .py(px(4.0))
-                    .rounded(px(10.0))
-                    .bg(rgba(0x111827E6))
-                    .border_1()
-                    .border_color(rgba(0xFFFFFF33))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(pin_btn(
-                        "pin-ocr",
-                        ocr_label,
-                        ocr_active,
-                        cx.listener(|this, _, _, cx| this.toggle_ocr(cx)),
-                    ))
-                    .child(pin_btn(
-                        "pin-pass",
-                        pass_label,
-                        self.state.is_click_through(),
-                        cx.listener(|this, _, _, cx| this.toggle_click_through(cx)),
-                    ))
-                    .child(pin_btn(
-                        "pin-copy",
-                        copy_label,
-                        false,
-                        cx.listener(|this, _, _, cx| this.copy_action(cx)),
-                    ))
-                    .child(pin_btn(
-                        "pin-close",
-                        "×",
-                        false,
-                        cx.listener(|this, _, _, cx| this.close_pin(cx)),
-                    )),
-            );
+        if !self.state.is_click_through() {
+            if self.menu_open {
+                root = root.child(
+                    div()
+                        .id("pin-micro-toolbar")
+                        .absolute()
+                        .top(px(6.0))
+                        .right(px(6.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .p(px(3.0))
+                        .rounded(px(8.0))
+                        .bg(rgba(0x111827E8))
+                        .border_1()
+                        .border_color(rgba(0xFFFFFF2E))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(pin_icon_btn(
+                            "pin-ocr",
+                            "icons/scan-text.svg",
+                            ocr_active,
+                            cx.listener(|this, _, _, cx| {
+                                this.menu_open = false;
+                                this.toggle_ocr(cx);
+                            }),
+                        ))
+                        .child(pin_icon_btn(
+                            "pin-pass",
+                            "icons/ghost.svg",
+                            self.state.is_click_through(),
+                            cx.listener(|this, _, _, cx| {
+                                this.menu_open = false;
+                                this.toggle_click_through(cx);
+                            }),
+                        ))
+                        .child(pin_icon_btn(
+                            "pin-copy",
+                            "icons/copy.svg",
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                this.menu_open = false;
+                                this.copy_action(cx);
+                            }),
+                        ))
+                        .child(pin_icon_btn(
+                            "pin-close",
+                            "icons/x.svg",
+                            false,
+                            cx.listener(|this, _, _, cx| this.close_pin(cx)),
+                        )),
+                );
+            } else if self.hovered {
+                // Keep the pinned image unobstructed on hover: show only a tiny,
+                // low-profile trigger dot (right-click anywhere also opens actions).
+                root = root.child(
+                    div()
+                        .id("pin-menu-trigger")
+                        .absolute()
+                        .top(px(6.0))
+                        .right(px(6.0))
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(11.0))
+                        .bg(rgba(0x11182799))
+                        .hover(|s| s.bg(rgba(0x111827E6)))
+                        .border_1()
+                        .border_color(rgba(0xFFFFFF26))
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.menu_open = true;
+                            cx.notify();
+                        }))
+                        .child(
+                            svg()
+                                .path("icons/ellipsis.svg")
+                                .size(px(12.0))
+                                .text_color(rgba(0xF3F4F6DD)),
+                        ),
+                );
+            }
         }
 
         if let Some(toast) = &self.status_toast {
@@ -605,32 +722,33 @@ impl Render for SmartPinView {
     }
 }
 
-fn pin_btn(
+fn pin_icon_btn(
     id: &'static str,
-    label: &'static str,
+    icon_path: &'static str,
     active: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id)
-        .px(px(7.0))
-        .py(px(3.0))
+        .w(px(24.0))
+        .h(px(24.0))
+        .flex()
+        .items_center()
+        .justify_center()
         .rounded(px(6.0))
         .bg(if active {
             rgba(0x38BDF848)
         } else {
             rgba(0x00000000)
         })
-        .hover(|s| s.bg(rgba(0xFFFFFF1A)))
-        .text_color(if active {
+        .hover(|s| s.bg(rgba(0xFFFFFF1F)))
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(svg().path(icon_path).size(px(13.0)).text_color(if active {
             rgba(0x7DD3FCFF)
         } else {
             rgba(0xF3F4F6FF)
-        })
-        .text_xs()
-        .cursor_pointer()
-        .on_click(on_click)
-        .child(label)
+        }))
 }
 
 /// Spawns a new borderless always-on-top Smart Pin window positioned at
@@ -662,7 +780,7 @@ pub fn spawn_smart_pin(
         show: false,
         kind: WindowKind::PopUp,
         is_movable: true,
-        is_resizable: false,
+        is_resizable: true,
         is_minimizable: false,
         inactive_frame_interval: None,
         low_power_frame_interval: None,

@@ -34,11 +34,24 @@ impl WindowOverlayExt for MacWindowOverlayExt {
         let window = ns_view.window().ok_or(PlatformError::InvalidWindowHandle)?;
 
         let clear = NSColor::clearColor();
-        // Preserve `NonactivatingPanel` on GPUI's `NSPanel` so interacting with
-        // the capture overlay never activates Captr or steals Space/app focus
-        // from underlying apps on other monitors (eliminating cross-monitor
-        // focus-change flashes on dismiss).
-        window.setStyleMask(NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel);
+        let desired_mask = match mode {
+            OverlayWindowMode::CaptureOverlay { .. } => {
+                // Preserve `NonactivatingPanel` on GPUI's `NSPanel` so interacting with
+                // the capture overlay never activates Captr or steals Space/app focus
+                // from underlying apps on other monitors.
+                NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel
+            }
+            OverlayWindowMode::SmartPin { .. } => {
+                // Include `Resizable` so users can drag any edge or corner of a
+                // borderless Smart Pin to resize it smoothly while keeping aspect ratio.
+                NSWindowStyleMask::Borderless
+                    | NSWindowStyleMask::Resizable
+                    | NSWindowStyleMask::NonactivatingPanel
+            }
+        };
+        if window.styleMask() != desired_mask {
+            window.setStyleMask(desired_mask);
+        }
         if let Some(panel) = window.downcast_ref::<NSPanel>() {
             // Allow borderless `NonactivatingPanel` overlays and Smart Pins to
             // become key immediately on `makeKeyAndOrderFront` or click so
@@ -105,10 +118,17 @@ impl WindowOverlayExt for MacWindowOverlayExt {
                     NSWindowCollectionBehavior::CanJoinAllSpaces
                         | NSWindowCollectionBehavior::FullScreenAuxiliary,
                 );
+                window.setMinSize(NSSize::new(48.0, 48.0));
                 window.setAlphaValue(opacity.clamp(0.2, 1.0));
                 window.setIgnoresMouseEvents(click_through);
 
                 if let Some(target_bounds) = bounds {
+                    if target_bounds.width > 1.0 && target_bounds.height > 1.0 {
+                        window.setContentAspectRatio(NSSize::new(
+                            target_bounds.width,
+                            target_bounds.height,
+                        ));
+                    }
                     let screens = NSScreen::screens(mtm);
                     if let Some(primary) = screens.firstObject() {
                         let primary_height = primary.frame().size.height;
@@ -170,8 +190,13 @@ impl WindowOverlayExt for MacWindowOverlayExt {
         // SAFETY: `ns_view` is a valid live `NSView` on the main thread before GPUI removes it.
         let ns_view = unsafe { &*appkit.ns_view.as_ptr().cast::<NSView>() };
         if let Some(window) = ns_view.window() {
+            // Hide instantaneously with zero animation and pass-through clicks
+            // without calling `orderOut:` ahead of GPUI's `remove_window()`,
+            // preventing late `windowDidResignKey:` callbacks from logging
+            // "window not found" after GPUI removes the `WindowId`.
             window.setAnimationBehavior(NSWindowAnimationBehavior::None);
-            window.orderOut(None);
+            window.setIgnoresMouseEvents(true);
+            window.setAlphaValue(0.0);
         }
         Ok(())
     }

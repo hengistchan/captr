@@ -94,8 +94,20 @@ impl PinState {
         if !delta_y.is_finite() || delta_y.abs() < 1e-6 {
             return self.current_size();
         }
-        let step = (delta_y * 0.004).clamp(-0.25, 0.25);
+        let step = (delta_y * 0.01).clamp(-0.25, 0.25);
         self.zoom_by_factor(1.0 + step)
+    }
+
+    /// Synchronizes [`Self::scale`] from an externally resized window size
+    /// (e.g. native macOS corner/edge drag resize) so subsequent scroll zoom
+    /// continues seamlessly from the new size.
+    pub fn sync_scale_from_size(&mut self, actual_size: LogicalSize) {
+        if actual_size.width > 1.0 && self.base_size.width > 1.0 {
+            let ratio = actual_size.width / self.base_size.width;
+            if ratio.is_finite() {
+                self.scale = ratio.clamp(MIN_PIN_SCALE, MAX_PIN_SCALE);
+            }
+        }
     }
 
     /// Adjusts opacity by `delta` (clamped to `[MIN_PIN_OPACITY, MAX_PIN_OPACITY]`).

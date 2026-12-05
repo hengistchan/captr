@@ -187,7 +187,7 @@ impl CaptureOverlayView {
 
         self.ocr_active = true;
         self.ocr_loading = true;
-        self.show_toast("Recognizing text…", cx);
+        self.show_persistent_toast("Recognizing text…", cx);
 
         let frame = Arc::clone(&self.frame);
         let annotations = self.annotations.items().to_vec();
@@ -344,6 +344,12 @@ impl CaptureOverlayView {
             }
         })
         .detach();
+    }
+
+    fn show_persistent_toast(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        self.status_toast = Some(message.into());
+        cx.notify();
     }
 
     pub(super) fn show_toast(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
