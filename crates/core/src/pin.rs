@@ -88,6 +88,16 @@ impl PinState {
         self.current_size()
     }
 
+    /// Applies a trackpad two-finger pinch magnification delta (`0.1` = +10%
+    /// zoom in, `-0.1` = -10% zoom out) and returns the resulting logical size.
+    pub fn zoom_by_pinch(&mut self, delta: f64) -> LogicalSize {
+        if !delta.is_finite() || delta.abs() < 1e-6 {
+            return self.current_size();
+        }
+        let factor = (1.0 + delta).clamp(0.5, 2.0);
+        self.zoom_by_factor(factor)
+    }
+
     /// Applies a scroll-wheel vertical delta (positive = zoom in, negative =
     /// zoom out) and returns the resulting logical size.
     pub fn zoom_by_scroll(&mut self, delta_y: f64) -> LogicalSize {
@@ -210,6 +220,13 @@ mod tests {
 
         pin.zoom_by_factor(0.001);
         assert!((pin.scale() - MIN_PIN_SCALE).abs() < 1e-9);
+
+        pin.reset_transform();
+        assert_eq!(pin.scale_percent(), 100);
+        pin.zoom_by_pinch(0.25);
+        assert_eq!(pin.scale_percent(), 125);
+        pin.zoom_by_pinch(-0.2);
+        assert_eq!(pin.scale_percent(), 100);
     }
 
     #[test]

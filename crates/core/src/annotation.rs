@@ -189,39 +189,183 @@ impl AnnotationStack {
     }
 }
 
-/// Computes the display-local top-left origin for the inline frosted-glass
-/// toolbar beneath `selection`, flipping above or inside the selection when
-/// near screen edges so the toolbar is never clipped.
+/// Vertical placement mode for the primary and secondary inline toolbars.
+///
+/// The secondary options bar always expands **away from the selection** so it
+/// never covers the user's selected capture area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolbarPlacement {
+    /// Default: `[Selection] -> gap(8) -> [Primary] -> gap(6) -> [Secondary]`.
+    BelowSelection,
+    /// Flipped above when near the bottom display edge:
+    /// `[Secondary] -> gap(6) -> [Primary] -> gap(8) -> [Selection]`.
+    AboveSelection,
+    /// Fallback for full-screen or tall selections when neither below nor above
+    /// fits: docked inside the bottom edge of the selection (`12px` inset) as
+    /// `[Secondary] -> gap(6) -> [Primary]`.
+    InsideBottom,
+}
+
+/// Computed display-local geometry for both the primary capture capsule and
+/// its detached secondary options capsule.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ToolbarLayout {
+    /// Active vertical placement mode.
+    pub placement: ToolbarPlacement,
+    /// Bounding rectangle of the primary toolbar.
+    pub primary: LogicalRect,
+    /// Bounding rectangle of the secondary toolbar (left-aligned to `primary`,
+    /// clamped within display bounds).
+    pub secondary: LogicalRect,
+}
+
+/// Computes non-overlapping, anti-jump layout rectangles for the primary and
+/// secondary toolbars relative to `selection` inside `display_size`.
+///
+/// Always reserves the combined height (`primary + 6px + secondary + gaps`)
+/// when choosing [`ToolbarPlacement`] so expanding a secondary tool bar never
+/// causes the primary bar to jump between below and above.
+#[must_use]
+pub fn compute_toolbar_layout(
+    selection: LogicalRect,
+    display_size: LogicalSize,
+    primary_size: LogicalSize,
+    secondary_size: LogicalSize,
+) -> ToolbarLayout {
+    const SELECTION_GAP: f64 = 8.0;
+    const SUBBAR_GAP: f64 = 6.0;
+    const SCREEN_MARGIN: f64 = 8.0;
+    const INSIDE_BOTTOM_PAD: f64 = 12.0;
+
+    // Right-align primary toolbar to selection by default, clamped strictly inside display.
+    let preferred_primary_x = selection.max_x() - primary_size.width;
+    let max_primary_x =
+        (display_size.width - primary_size.width - SCREEN_MARGIN).max(SCREEN_MARGIN);
+    let primary_x = preferred_primary_x.clamp(SCREEN_MARGIN, max_primary_x);
+
+    // Left-align secondary toolbar to primary toolbar (where Arrow/Rect/Mosaic live),
+    // clamped inside display bounds so it never clips off the right edge.
+    let max_secondary_x =
+        (display_size.width - secondary_size.width - SCREEN_MARGIN).max(SCREEN_MARGIN);
+    let secondary_x = primary_x.clamp(SCREEN_MARGIN, max_secondary_x);
+
+    let reserved_stack_h = primary_size.height + SUBBAR_GAP + secondary_size.height;
+
+    let below_primary_y = selection.max_y() + SELECTION_GAP;
+    let above_secondary_y = selection.y - SELECTION_GAP - reserved_stack_h;
+
+    let (placement, primary_y, secondary_y) =
+        if below_primary_y + reserved_stack_h + SCREEN_MARGIN <= display_size.height {
+            let sec_y = below_primary_y + primary_size.height + SUBBAR_GAP;
+            (ToolbarPlacement::BelowSelection, below_primary_y, sec_y)
+        } else if above_secondary_y >= SCREEN_MARGIN {
+            let pri_y = selection.y - SELECTION_GAP - primary_size.height;
+            let sec_y = pri_y - SUBBAR_GAP - secondary_size.height;
+            (ToolbarPlacement::AboveSelection, pri_y, sec_y)
+        } else {
+            let anchor_bottom = selection.max_y().min(display_size.height) - INSIDE_BOTTOM_PAD;
+            let max_pri_y =
+                (display_size.height - primary_size.height - SCREEN_MARGIN).max(SCREEN_MARGIN);
+            let pri_y = (anchor_bottom - primary_size.height).clamp(SCREEN_MARGIN, max_pri_y);
+            let sec_y = (pri_y - SUBBAR_GAP - secondary_size.height).max(SCREEN_MARGIN);
+            (ToolbarPlacement::InsideBottom, pri_y, sec_y)
+        };
+
+    ToolbarLayout {
+        placement,
+        primary: LogicalRect::new(
+            primary_x,
+            primary_y,
+            primary_size.width,
+            primary_size.height,
+        ),
+        secondary: LogicalRect::new(
+            secondary_x,
+            secondary_y,
+            secondary_size.width,
+            secondary_size.height,
+        ),
+    }
+}
+
+/// Computes the display-local top-left origin for the primary inline toolbar
+/// beneath `selection` (convenience wrapper around [`compute_toolbar_layout`]).
 #[must_use]
 pub fn compute_toolbar_origin(
     selection: LogicalRect,
     display_size: LogicalSize,
     toolbar_size: LogicalSize,
 ) -> LogicalPoint {
-    const GAP: f64 = 10.0;
+    let layout = compute_toolbar_layout(selection, display_size, toolbar_size, toolbar_size);
+    LogicalPoint::new(layout.primary.x, layout.primary.y)
+}
+
+/// Which quadrant around the cursor the pixel magnifier (loupe) is placed in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoupeQuadrant {
+    /// Default: below-right of cursor.
+    BottomRight,
+    /// Flipped left when near the right display edge.
+    BottomLeft,
+    /// Flipped above when near the bottom display edge.
+    TopRight,
+    /// Flipped both left and above when near the bottom-right corner.
+    TopLeft,
+}
+
+/// Computed display-local placement for the circular pixel loupe and its
+/// attached HEX/coordinate pill.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoupeLayout {
+    /// Active quadrant relative to the cursor.
+    pub quadrant: LoupeQuadrant,
+    /// Display-local bounding rectangle of the loupe + color pill widget.
+    pub rect: LogicalRect,
+}
+
+/// Computes the four-quadrant anti-clipping placement for the pixel magnifier
+/// widget around `cursor`, keeping a tight `16px` gap from the cursor center
+/// to the outer edge of the widget.
+#[must_use]
+pub fn compute_loupe_layout(
+    cursor: LogicalPoint,
+    display_size: LogicalSize,
+    widget_size: LogicalSize,
+) -> LoupeLayout {
+    const CURSOR_OFFSET: f64 = 16.0;
     const EDGE_MARGIN: f64 = 8.0;
 
-    // Right-align toolbar to selection by default, clamped strictly inside display.
-    let preferred_x = selection.max_x() - toolbar_size.width;
-    let max_x = (display_size.width - toolbar_size.width - EDGE_MARGIN).max(EDGE_MARGIN);
-    let x = preferred_x.clamp(EDGE_MARGIN, max_x);
+    let flip_left = cursor.x + CURSOR_OFFSET + widget_size.width + EDGE_MARGIN > display_size.width;
+    let flip_top =
+        cursor.y + CURSOR_OFFSET + widget_size.height + EDGE_MARGIN > display_size.height;
 
-    let below_y = selection.max_y() + GAP;
-    let above_y = selection.y - toolbar_size.height - GAP;
-
-    let y = if below_y + toolbar_size.height + EDGE_MARGIN <= display_size.height {
-        below_y
-    } else if above_y >= EDGE_MARGIN {
-        above_y
+    let raw_x = if flip_left {
+        cursor.x - CURSOR_OFFSET - widget_size.width
     } else {
-        // Full-height or bottom-touching selection fallback: dock comfortably
-        // inside the bottom edge of the selection so it is never hidden off-screen.
-        let inside_y = selection.max_y().min(display_size.height) - toolbar_size.height - 20.0;
-        let max_y = (display_size.height - toolbar_size.height - 16.0).max(EDGE_MARGIN);
-        inside_y.clamp(EDGE_MARGIN, max_y)
+        cursor.x + CURSOR_OFFSET
+    };
+    let raw_y = if flip_top {
+        cursor.y - CURSOR_OFFSET - widget_size.height
+    } else {
+        cursor.y + CURSOR_OFFSET
     };
 
-    LogicalPoint::new(x, y)
+    let max_x = (display_size.width - widget_size.width - EDGE_MARGIN).max(EDGE_MARGIN);
+    let max_y = (display_size.height - widget_size.height - EDGE_MARGIN).max(EDGE_MARGIN);
+    let x = raw_x.clamp(EDGE_MARGIN, max_x);
+    let y = raw_y.clamp(EDGE_MARGIN, max_y);
+
+    let quadrant = match (flip_left, flip_top) {
+        (false, false) => LoupeQuadrant::BottomRight,
+        (true, false) => LoupeQuadrant::BottomLeft,
+        (false, true) => LoupeQuadrant::TopRight,
+        (true, true) => LoupeQuadrant::TopLeft,
+    };
+
+    LoupeLayout {
+        quadrant,
+        rect: LogicalRect::new(x, y, widget_size.width, widget_size.height),
+    }
 }
 
 /// Computes the two wing points of an arrowhead at `end` pointing away from `start`.
@@ -870,32 +1014,75 @@ mod tests {
         assert_eq!(stack.items().len(), 2);
     }
 
+    fn rects_overlap(a: LogicalRect, b: LogicalRect) -> bool {
+        a.x < b.max_x() && a.max_x() > b.x && a.y < b.max_y() && a.max_y() > b.y
+    }
+
     #[test]
-    fn toolbar_placement_flips_above_when_near_bottom_edge() {
+    fn toolbar_placement_all_three_modes_and_zero_selection_overlap() {
         let display = LogicalSize::new(1440.0, 900.0);
-        let toolbar = LogicalSize::new(360.0, 40.0);
+        let primary = LogicalSize::new(380.0, 40.0);
+        let secondary = LogicalSize::new(260.0, 40.0);
 
-        // Plenty of space below
-        let normal = compute_toolbar_origin(
-            LogicalRect::new(200.0, 200.0, 400.0, 300.0),
-            display,
-            toolbar,
-        );
-        assert_eq!(normal, LogicalPoint::new(240.0, 510.0));
+        // 1. Normal position -> BelowSelection: [Selection] -> 8 -> [Primary] -> 6 -> [Secondary]
+        let normal_sel = LogicalRect::new(200.0, 200.0, 400.0, 300.0);
+        let below = compute_toolbar_layout(normal_sel, display, primary, secondary);
+        assert_eq!(below.placement, ToolbarPlacement::BelowSelection);
+        assert_eq!(below.primary.y, normal_sel.max_y() + 8.0);
+        assert_eq!(below.secondary.y, below.primary.max_y() + 6.0);
+        assert_eq!(below.secondary.x, below.primary.x);
+        assert!(!rects_overlap(below.primary, normal_sel));
+        assert!(!rects_overlap(below.secondary, normal_sel));
 
-        // Near bottom edge -> flips above selection
-        let flipped = compute_toolbar_origin(
-            LogicalRect::new(200.0, 600.0, 400.0, 280.0),
-            display,
-            toolbar,
-        );
-        assert_eq!(flipped, LogicalPoint::new(240.0, 550.0));
+        // 2. Near bottom edge -> AboveSelection: [Secondary] -> 6 -> [Primary] -> 8 -> [Selection]
+        let bottom_sel = LogicalRect::new(200.0, 560.0, 400.0, 300.0);
+        let above = compute_toolbar_layout(bottom_sel, display, primary, secondary);
+        assert_eq!(above.placement, ToolbarPlacement::AboveSelection);
+        assert_eq!(above.primary.max_y(), bottom_sel.y - 8.0);
+        assert_eq!(above.secondary.max_y(), above.primary.y - 6.0);
+        assert_eq!(above.secondary.x, above.primary.x);
+        assert!(!rects_overlap(above.primary, bottom_sel));
+        assert!(!rects_overlap(above.secondary, bottom_sel));
 
-        // Full-screen selection -> docks cleanly inside bottom
-        let fullscreen =
-            compute_toolbar_origin(LogicalRect::new(0.0, 0.0, 1440.0, 900.0), display, toolbar);
-        assert!(fullscreen.y >= 8.0 && fullscreen.y + toolbar.height <= display.height - 8.0);
-        assert!(fullscreen.x >= 8.0 && fullscreen.x + toolbar.width <= display.width - 8.0);
+        // 3. Full-screen selection -> InsideBottom: [Secondary] -> 6 -> [Primary], 12px bottom inset
+        let full_sel = LogicalRect::new(0.0, 0.0, 1440.0, 900.0);
+        let inside = compute_toolbar_layout(full_sel, display, primary, secondary);
+        assert_eq!(inside.placement, ToolbarPlacement::InsideBottom);
+        assert_eq!(inside.primary.max_y(), display.height - 12.0);
+        assert_eq!(inside.secondary.max_y(), inside.primary.y - 6.0);
+        assert_eq!(inside.secondary.x, inside.primary.x);
+        assert!(inside.primary.x >= 8.0 && inside.primary.max_x() <= display.width - 8.0);
+        assert!(inside.secondary.x >= 8.0 && inside.secondary.max_x() <= display.width - 8.0);
+    }
+
+    #[test]
+    fn loupe_layout_flips_across_all_four_quadrants_without_clipping() {
+        let display = LogicalSize::new(1440.0, 900.0);
+        let widget = LogicalSize::new(144.0, 140.0);
+
+        // Center -> BottomRight with exact 16px cursor offset
+        let br = compute_loupe_layout(LogicalPoint::new(400.0, 300.0), display, widget);
+        assert_eq!(br.quadrant, LoupeQuadrant::BottomRight);
+        assert_eq!(br.rect.x, 416.0);
+        assert_eq!(br.rect.y, 316.0);
+
+        // Near right edge -> BottomLeft
+        let bl = compute_loupe_layout(LogicalPoint::new(1380.0, 300.0), display, widget);
+        assert_eq!(bl.quadrant, LoupeQuadrant::BottomLeft);
+        assert_eq!(bl.rect.max_x(), 1380.0 - 16.0);
+        assert!(bl.rect.x >= 8.0 && bl.rect.max_x() <= display.width - 8.0);
+
+        // Near bottom edge -> TopRight
+        let tr = compute_loupe_layout(LogicalPoint::new(400.0, 840.0), display, widget);
+        assert_eq!(tr.quadrant, LoupeQuadrant::TopRight);
+        assert_eq!(tr.rect.max_y(), 840.0 - 16.0);
+        assert!(tr.rect.y >= 8.0 && tr.rect.max_y() <= display.height - 8.0);
+
+        // Near bottom-right corner -> TopLeft
+        let tl = compute_loupe_layout(LogicalPoint::new(1400.0, 860.0), display, widget);
+        assert_eq!(tl.quadrant, LoupeQuadrant::TopLeft);
+        assert!(tl.rect.x >= 8.0 && tl.rect.max_x() <= display.width - 8.0);
+        assert!(tl.rect.y >= 8.0 && tl.rect.max_y() <= display.height - 8.0);
     }
 
     #[test]
