@@ -28,12 +28,13 @@ use captr_core::coords::PhysicalSize;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager as NativeHotKeyManager, HotKeyState};
 use objc2::rc::Retained;
-use objc2::{AnyThread, MainThreadMarker};
+use objc2::runtime::AnyObject;
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSImage, NSMenu, NSSquareStatusItemLength,
-    NSStatusBar, NSStatusItem,
+    NSStatusBar, NSStatusBarButton, NSStatusItem, NSView,
 };
-use objc2_foundation::{NSData, NSSize, NSString};
+use objc2_foundation::{NSData, NSObject, NSPoint, NSSize, NSString};
 use tray_icon::menu::{ContextMenu, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 
 use crate::error::PlatformError;
@@ -150,13 +151,62 @@ impl GlobalHotkeyManager for MacGlobalHotkeyManager {
     }
 }
 
+struct StatusItemTargetIvars {
+    menu: Retained<NSMenu>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = StatusItemTargetIvars]
+    struct StatusItemClickTarget;
+
+    impl StatusItemClickTarget {
+        /// Intercepts clicks on `NSStatusBarButton` and opens the `NSMenu`
+        /// explicitly anchored to the button's live `NSView` bounds via
+        /// `popUpMenuPositioningItem:atLocation:inView:`.
+        ///
+        /// This bypasses a known macOS 15+ / Tahoe bug where `NSStatusItem::setMenu`
+        /// uses a stale cached X coordinate on the very first click after launch.
+        #[unsafe(method(onStatusButtonClick:))]
+        fn on_status_button_click(&self, sender: Option<&AnyObject>) {
+            let Some(sender) = sender else {
+                return;
+            };
+            let Some(button) = sender.downcast_ref::<NSStatusBarButton>() else {
+                return;
+            };
+            let view: &NSView = button;
+            let bounds = view.bounds();
+            let anchor = if view.isFlipped() {
+                NSPoint::new(0.0, bounds.size.height + 4.0)
+            } else {
+                NSPoint::new(0.0, -4.0)
+            };
+            let _ = self
+                .ivars()
+                .menu
+                .popUpMenuPositioningItem_atLocation_inView(None, anchor, Some(view));
+        }
+    }
+);
+
+impl StatusItemClickTarget {
+    fn new(mtm: MainThreadMarker, menu: Retained<NSMenu>) -> Retained<Self> {
+        let this = mtm.alloc().set_ivars(StatusItemTargetIvars { menu });
+        // SAFETY: `NSObject::init` is the standard designated initializer.
+        unsafe { objc2::msg_send![super(this), init] }
+    }
+}
+
 /// Pure native AppKit macOS menu-bar status item and context menu manager.
 ///
-/// Uses `NSStatusBar::systemStatusBar().statusItemWithLength(NSSquareStatusItemLength)`
-/// directly (without `tray-icon`'s custom `TrayTarget` subview or `performClick`
-/// hack) so macOS natively anchors the dropdown menu directly below the icon.
+/// Anchors the dropdown via `NSMenu::popUpMenuPositioningItem_atLocation_inView`
+/// relative to the live `NSStatusBarButton` bounds so the menu never shifts on
+/// the first click after launch.
 pub struct MacTrayManager {
     status_item: Retained<NSStatusItem>,
+    _click_target: Option<Retained<StatusItemClickTarget>>,
     _menu: Menu,
     capture_id: MenuId,
     preferences_id: MenuId,
@@ -191,25 +241,37 @@ impl MacTrayManager {
 
         let status_bar = NSStatusBar::systemStatusBar();
         let status_item = status_bar.statusItemWithLength(NSSquareStatusItemLength);
+        let autosave = NSString::from_str("com.captr.status_item");
+        status_item.setAutosaveName(Some(&autosave));
+
+        let raw_menu = menu.ns_menu();
+        let click_target = if !raw_menu.is_null() {
+            // SAFETY: `ContextMenu::ns_menu()` returns a valid `NSMenu*` on the
+            // main thread; `Retained::retain` increments its retain count.
+            unsafe { Retained::retain(raw_menu.cast::<NSMenu>()) }
+                .map(|ns_menu| StatusItemClickTarget::new(mtm, ns_menu))
+        } else {
+            None
+        };
 
         if let Some(button) = status_item.button(mtm) {
             let image = build_retina_template_ns_image()?;
             button.setImage(Some(&image));
             let tooltip = NSString::from_str("Captr — Fast Desktop Screenshot");
             button.setToolTip(Some(&tooltip));
-        }
-
-        let raw_menu = menu.ns_menu();
-        if !raw_menu.is_null() {
-            // SAFETY: `menu` is owned by `MacTrayManager` for the lifetime of
-            // `status_item`, and `ContextMenu::ns_menu()` returns a valid `NSMenu*`
-            // on the macOS main thread.
-            let ns_menu = unsafe { &*raw_menu.cast::<NSMenu>() };
-            status_item.setMenu(Some(ns_menu));
+            if let Some(target) = &click_target {
+                // SAFETY: `target` is retained by `MacTrayManager` for the full
+                // lifetime of `status_item` and responds to `onStatusButtonClick:`.
+                unsafe {
+                    button.setTarget(Some(target));
+                    button.setAction(Some(sel!(onStatusButtonClick:)));
+                }
+            }
         }
 
         Ok(Self {
             status_item,
+            _click_target: click_target,
             _menu: menu,
             capture_id,
             preferences_id,
