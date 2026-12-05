@@ -24,15 +24,20 @@ pub use windows::MacWindowDetector;
 
 use std::sync::Arc;
 
+use captr_core::coords::PhysicalSize;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager as NativeHotKeyManager, HotKeyState};
-use objc2::MainThreadMarker;
-use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSMenu};
-use objc2_foundation::NSString;
+use objc2::rc::Retained;
+use objc2::{AnyThread, MainThreadMarker};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSImage, NSMenu, NSSquareStatusItemLength,
+    NSStatusBar, NSStatusItem,
+};
+use objc2_foundation::{NSData, NSSize, NSString};
 use tray_icon::menu::{ContextMenu, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 use crate::error::PlatformError;
+use crate::export::encode_rgba_to_png;
 use crate::services::ShellEvent;
 use crate::traits::{GlobalHotkeyManager, TrayAction, TrayManager};
 
@@ -145,20 +150,32 @@ impl GlobalHotkeyManager for MacGlobalHotkeyManager {
     }
 }
 
-/// macOS menu-bar tray icon and context menu manager.
+/// Pure native AppKit macOS menu-bar status item and context menu manager.
+///
+/// Uses `NSStatusBar::systemStatusBar().statusItemWithLength(NSSquareStatusItemLength)`
+/// directly (without `tray-icon`'s custom `TrayTarget` subview or `performClick`
+/// hack) so macOS natively anchors the dropdown menu directly below the icon.
 pub struct MacTrayManager {
-    _tray_icon: TrayIcon,
+    status_item: Retained<NSStatusItem>,
     _menu: Menu,
     capture_id: MenuId,
     preferences_id: MenuId,
     quit_id: MenuId,
 }
 
+impl Drop for MacTrayManager {
+    fn drop(&mut self) {
+        NSStatusBar::systemStatusBar().removeStatusItem(&self.status_item);
+    }
+}
+
 impl MacTrayManager {
-    /// Creates the Captr menu-bar status item and dropdown menu.
+    /// Creates the Captr menu-bar status item and native `NSMenu` dropdown.
     ///
-    /// Must be called on the macOS main thread after NSApplication is initialized.
+    /// Must be called on the macOS main thread after `NSApplication` is initialized.
     pub fn new() -> Result<Self, PlatformError> {
+        let mtm = MainThreadMarker::new().ok_or(PlatformError::NotMainThread)?;
+
         let menu = Menu::new();
         let capture_item = MenuItem::new("Capture Area (⌘⇧X)", true, None);
         let preferences_item = MenuItem::new("Preferences…", true, None);
@@ -172,47 +189,27 @@ impl MacTrayManager {
         menu.append_items(&[&capture_item, &preferences_item, &separator, &quit_item])
             .map_err(|err| PlatformError::Tray(err.to_string()))?;
 
-        let icon = build_template_icon()?;
-        // Do NOT pass `.with_menu(...)` to `TrayIconBuilder`: `tray-icon` uses a
-        // temporary `setMenu -> performClick -> setMenu(None)` workaround that
-        // mispositions the dropdown menu horizontally on macOS 15+ / multi-monitor
-        // setups. Instead, attach the `NSMenu` natively to `NSStatusItem::setMenu`.
-        let tray_icon = TrayIconBuilder::new()
-            .with_menu_on_left_click(false)
-            .with_tooltip("Captr — Fast Desktop Screenshot")
-            .with_icon_templated(icon)
-            .build()
-            .map_err(|err| PlatformError::Tray(err.to_string()))?;
+        let status_bar = NSStatusBar::systemStatusBar();
+        let status_item = status_bar.statusItemWithLength(NSSquareStatusItemLength);
 
-        if let Some(status_item) = tray_icon.ns_status_item() {
-            let autosave = NSString::from_str("com.captr.status_item");
-            status_item.setAutosaveName(Some(&autosave));
+        if let Some(button) = status_item.button(mtm) {
+            let image = build_retina_template_ns_image()?;
+            button.setImage(Some(&image));
+            let tooltip = NSString::from_str("Captr — Fast Desktop Screenshot");
+            button.setToolTip(Some(&tooltip));
+        }
 
-            // Detach `tray-icon`'s custom button target/action so clicks go
-            // strictly through AppKit's native `NSStatusItem::menu` handling.
-            if let Some(mtm) = MainThreadMarker::new()
-                && let Some(button) = status_item.button(mtm)
-            {
-                // SAFETY: Clearing target/action on the status item button is
-                // standard AppKit usage on the main thread when using `setMenu`.
-                unsafe {
-                    button.setTarget(None);
-                    button.setAction(None);
-                }
-            }
-
-            let raw_menu = menu.ns_menu();
-            if !raw_menu.is_null() {
-                // SAFETY: `menu` is owned by `MacTrayManager` for the lifetime of
-                // `tray_icon`, and `ContextMenu::ns_menu()` returns a valid `NSMenu*`
-                // on the macOS main thread.
-                let ns_menu = unsafe { &*raw_menu.cast::<NSMenu>() };
-                status_item.setMenu(Some(ns_menu));
-            }
+        let raw_menu = menu.ns_menu();
+        if !raw_menu.is_null() {
+            // SAFETY: `menu` is owned by `MacTrayManager` for the lifetime of
+            // `status_item`, and `ContextMenu::ns_menu()` returns a valid `NSMenu*`
+            // on the macOS main thread.
+            let ns_menu = unsafe { &*raw_menu.cast::<NSMenu>() };
+            status_item.setMenu(Some(ns_menu));
         }
 
         Ok(Self {
-            _tray_icon: tray_icon,
+            status_item,
             _menu: menu,
             capture_id,
             preferences_id,
@@ -239,19 +236,24 @@ impl TrayManager for MacTrayManager {
     }
 }
 
-/// Builds a crisp 18x18 monochrome viewfinder template icon for the macOS menu bar.
-fn build_template_icon() -> Result<Icon, PlatformError> {
-    const SIZE: usize = 18;
+/// Builds a crisp 2x Retina (36x36 px -> 18x18 pt) monochrome viewfinder
+/// template `NSImage` for the macOS menu bar.
+fn build_retina_template_ns_image() -> Result<Retained<NSImage>, PlatformError> {
+    const SIZE: usize = 36;
     let mut rgba = vec![0u8; SIZE * SIZE * 4];
 
     for y in 0..SIZE {
         for x in 0..SIZE {
-            let on_border = (x == 2 || x == SIZE - 3) && (2..=SIZE - 3).contains(&y)
-                || (y == 2 || y == SIZE - 3) && (2..=SIZE - 3).contains(&x);
-            let corner_cut = ((6..=11).contains(&x) && (y == 2 || y == SIZE - 3))
-                || ((6..=11).contains(&y) && (x == 2 || x == SIZE - 3));
-            let center_cross = (x == 8 || x == 9) && (7..=10).contains(&y)
-                || (y == 8 || y == 9) && (7..=10).contains(&x);
+            let on_border = ((4..=6).contains(&x) || (SIZE - 7..=SIZE - 5).contains(&x))
+                && (4..=SIZE - 5).contains(&y)
+                || ((4..=6).contains(&y) || (SIZE - 7..=SIZE - 5).contains(&y))
+                    && (4..=SIZE - 5).contains(&x);
+            let corner_cut = ((12..=23).contains(&x)
+                && ((4..=6).contains(&y) || (SIZE - 7..=SIZE - 5).contains(&y)))
+                || ((12..=23).contains(&y)
+                    && ((4..=6).contains(&x) || (SIZE - 7..=SIZE - 5).contains(&x)));
+            let center_cross = ((17..=18).contains(&x) && (14..=21).contains(&y))
+                || ((17..=18).contains(&y) && (14..=21).contains(&x));
 
             if (on_border && !corner_cut) || center_cross {
                 let idx = (y * SIZE + x) * 4;
@@ -263,6 +265,11 @@ fn build_template_icon() -> Result<Icon, PlatformError> {
         }
     }
 
-    Icon::from_rgba(rgba, SIZE as u32, SIZE as u32)
-        .map_err(|err| PlatformError::Tray(err.to_string()))
+    let png_bytes = encode_rgba_to_png(&rgba, PhysicalSize::new(SIZE as u32, SIZE as u32))?;
+    let data = NSData::with_bytes(&png_bytes);
+    let image = NSImage::initWithData(NSImage::alloc(), &data)
+        .ok_or_else(|| PlatformError::Tray("failed to create NSImage from PNG".to_string()))?;
+    image.setSize(NSSize::new(18.0, 18.0));
+    image.setTemplate(true);
+    Ok(image)
 }
