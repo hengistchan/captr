@@ -34,10 +34,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          target: ${{ matrix.target }}
+      - name: Install Rust toolchain & target
+        run: |
+          rustup show active-toolchain
+          rustup target add "${{ matrix.target }}"
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
