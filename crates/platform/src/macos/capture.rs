@@ -71,7 +71,7 @@ impl ScreenCapturer for MacScreenCapturer {
         let sc_displays = unsafe { shareable.displays() };
         let empty_windows: Retained<NSArray<SCWindow>> = NSArray::new();
 
-        let mut frames = Vec::with_capacity(display_infos.len());
+        let mut pending = Vec::with_capacity(display_infos.len());
         for info in display_infos {
             let Some(sc_display) = find_sc_display(&sc_displays, info.id) else {
                 tracing::warn!(
@@ -84,14 +84,53 @@ impl ScreenCapturer for MacScreenCapturer {
                 .physical_size()
                 .map_err(|err| PlatformError::Backend(err.to_string()))?;
 
-            let cg_image = capture_single_display(&sc_display, &empty_windows, physical)?;
-            let rgba = cg_image_to_rgba(&cg_image, physical)?;
-            frames.push(CapturedFrame {
-                display: info,
-                size: physical,
-                rgba,
-            });
+            // Dispatch all ScreenCaptureKit screenshot requests concurrently so
+            // multi-monitor freeze latency is max(t_i) instead of sum(t_i).
+            let rx = dispatch_display_capture(&sc_display, &empty_windows, physical);
+            pending.push((info, physical, rx));
         }
+
+        let mut captured_images = Vec::with_capacity(pending.len());
+        for (info, physical, rx) in pending {
+            let cg_image = rx
+                .recv_timeout(CAPTURE_TIMEOUT)
+                .map_err(|_| {
+                    PlatformError::Backend("timed out waiting for SCScreenshotManager".to_string())
+                })?
+                .map_err(PlatformError::Backend)?;
+            captured_images.push((info, physical, cg_image));
+        }
+
+        // Convert CGImages into tightly packed RGBA8 buffers in parallel across cores.
+        let frames: Vec<CapturedFrame> = std::thread::scope(|scope| {
+            let handles: Vec<_> = captured_images
+                .into_iter()
+                .map(|(info, physical, cg_image)| {
+                    scope.spawn(move || {
+                        let rgba = cg_image_to_rgba(&cg_image, physical)?;
+                        Ok::<CapturedFrame, PlatformError>(CapturedFrame {
+                            display: info,
+                            size: physical,
+                            rgba,
+                        })
+                    })
+                })
+                .collect();
+
+            let mut out = Vec::with_capacity(handles.len());
+            for handle in handles {
+                match handle.join() {
+                    Ok(Ok(frame)) => out.push(frame),
+                    Ok(Err(err)) => return Err(err),
+                    Err(_) => {
+                        return Err(PlatformError::Backend(
+                            "display RGBA conversion thread panicked".to_string(),
+                        ));
+                    }
+                }
+            }
+            Ok(out)
+        })?;
 
         if frames.is_empty() {
             return Err(PlatformError::Backend(
@@ -168,11 +207,11 @@ fn fetch_shareable_content() -> Result<Retained<SCShareableContent>, PlatformErr
         .map_err(PlatformError::Backend)
 }
 
-fn capture_single_display(
+fn dispatch_display_capture(
     display: &SCDisplay,
     excluding_windows: &NSArray<SCWindow>,
     physical: PhysicalSize,
-) -> Result<CFRetained<CGImage>, PlatformError> {
+) -> mpsc::Receiver<Result<CFRetained<CGImage>, String>> {
     // SAFETY: `SCContentFilter` and `SCStreamConfiguration` are initialized with
     // valid Objective-C objects and positive pixel dimensions.
     let (filter, config) = unsafe {
@@ -218,11 +257,7 @@ fn capture_single_display(
         );
     }
 
-    rx.recv_timeout(CAPTURE_TIMEOUT)
-        .map_err(|_| {
-            PlatformError::Backend("timed out waiting for SCScreenshotManager".to_string())
-        })?
-        .map_err(PlatformError::Backend)
+    rx
 }
 
 fn cg_image_to_rgba(image: &CGImage, size: PhysicalSize) -> Result<Vec<u8>, PlatformError> {

@@ -1,19 +1,26 @@
 //! Cross-platform OS trait abstractions and native backends for Captr.
 //!
 //! This crate owns all operating-system integrations behind platform-agnostic
-//! traits. It intentionally has **zero** dependency on GPUI or `gpui-kit`.
+//! traits and the [`PlatformServices`] dependency-injection container. It
+//! intentionally has **zero** dependency on GPUI or `gpui-kit`.
 //!
 //! - macOS 15+ implementation lives under [`macos`] (`#[cfg(target_os = "macos")]`).
 //! - Future Windows and Linux backends can implement the exact same traits under
 //!   `src/windows/` and `src/linux/` without modifying `captr-core` or `captr-app`.
 
 pub mod error;
+pub mod export;
+pub mod services;
 pub mod traits;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
 
 pub use error::PlatformError;
+pub use export::{encode_rgba_to_png, save_rgba_as_png};
+pub use services::{
+    PlatformServices, PlatformShellHandle, ShellEvent, default_services, init_platform_shell,
+};
 pub use traits::{
     CapturedFrame, ClipboardProvider, GlobalHotkeyManager, HotkeySpec, OcrBlock, OcrEngine,
     OverlayWindowMode, PermissionChecker, PermissionStatus, ScreenCapturer, TrayAction,

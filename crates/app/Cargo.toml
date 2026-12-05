@@ -15,6 +15,7 @@ gpui-fast = ["gpui-kit/gpui-fast"]
 
 [dependencies]
 anyhow.workspace = true
+async-channel.workspace = true
 captr-core.workspace = true
 captr-platform.workspace = true
 gpui-kit.workspace = true

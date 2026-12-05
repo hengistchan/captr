@@ -19,6 +19,7 @@ captr-core = { path = "crates/core" }
 captr-platform = { path = "crates/platform" }
 
 anyhow = "1.0"
+async-channel = "2.5"
 thiserror = "2.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

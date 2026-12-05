@@ -17,20 +17,68 @@ pub mod windows;
 
 pub use accessibility::MacUiElementDetector;
 pub use capture::MacScreenCapturer;
-pub use clipboard::{MacClipboardProvider, encode_rgba_to_png, save_rgba_as_png};
+pub use clipboard::MacClipboardProvider;
 pub use overlay::MacWindowOverlayExt;
 pub use permissions::MacPermissionChecker;
 pub use windows::MacWindowDetector;
 
+use std::sync::Arc;
+
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager as NativeHotKeyManager};
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager as NativeHotKeyManager, HotKeyState};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 use crate::error::PlatformError;
+use crate::services::ShellEvent;
 use crate::traits::{GlobalHotkeyManager, TrayAction, TrayManager};
+
+/// Keeps the macOS menu-bar tray icon and global hotkey manager alive.
+pub struct MacShellGuard {
+    _tray: MacTrayManager,
+    _hotkeys: MacGlobalHotkeyManager,
+}
+
+/// Initializes macOS menu-bar-only mode, tray icon, and event-driven hotkey +
+/// menu callbacks (0% idle CPU, sub-millisecond trigger latency).
+pub fn init_macos_shell(
+    on_event: Arc<dyn Fn(ShellEvent) + Send + Sync>,
+) -> Result<MacShellGuard, PlatformError> {
+    configure_menu_bar_only_app()?;
+
+    let tray = MacTrayManager::new()?;
+    let mut hotkeys = MacGlobalHotkeyManager::new()?;
+    let capture_hotkey_id = hotkeys.register_capture_hotkey().ok();
+
+    let hotkey_cb = Arc::clone(&on_event);
+    GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
+        if capture_hotkey_id.is_some_and(|id| event.id() == id)
+            && event.state() == HotKeyState::Pressed
+        {
+            hotkey_cb(ShellEvent::Capture);
+        }
+    }));
+
+    let capture_id = tray.capture_id.clone();
+    let preferences_id = tray.preferences_id.clone();
+    let quit_id = tray.quit_id.clone();
+    MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
+        if event.id == capture_id {
+            on_event(ShellEvent::Capture);
+        } else if event.id == preferences_id {
+            on_event(ShellEvent::OpenPreferences);
+        } else if event.id == quit_id {
+            on_event(ShellEvent::Quit);
+        }
+    })));
+
+    Ok(MacShellGuard {
+        _tray: tray,
+        _hotkeys: hotkeys,
+    })
+}
 
 /// Switches the current macOS process to menu-bar-only (`Accessory`) mode so
 /// no Dock icon appears even when running locally via `cargo run`.

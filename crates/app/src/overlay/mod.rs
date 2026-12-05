@@ -1,0 +1,572 @@
+//! Per-display GPUI capture overlay view and submodules.
+//!
+//! This module is 100% platform-agnostic: all OS interactions flow through the
+//! injected [`PlatformServices`] bundle.
+
+pub mod canvas;
+pub mod registry;
+mod toolbar;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use captr_core::annotation::{
+    AnnotationShape, AnnotationStack, AnnotationStyle, AnnotationTool, composite_annotations,
+};
+use captr_core::capture::{CapturePhase, CaptureSessionState};
+use captr_core::coords::{LogicalPoint, LogicalRect, LogicalSize};
+use captr_core::image::{RgbaColor, RgbaImageData, crop_rgba, extract_loupe_grid, sample_pixel};
+use captr_core::window::WindowSnapshot;
+use captr_platform::{CapturedFrame, PlatformServices, save_rgba_as_png};
+use gpui_kit::{
+    App, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, RenderImage,
+    Styled, Window, canvas as gpui_canvas, div, img, px, rgba,
+};
+
+use self::canvas::{
+    pack_rgba, paint_annotations, paint_dimmed_mask_and_guides, paint_loupe_pixels,
+};
+use self::registry::OverlayWindowRegistry;
+use self::toolbar::render_inline_toolbar;
+
+/// Interactive capture overlay view mounted inside a single display's borderless window.
+pub struct CaptureOverlayView {
+    frame: Arc<CapturedFrame>,
+    render_image: Arc<RenderImage>,
+    window_snapshot: Arc<WindowSnapshot>,
+    services: PlatformServices,
+    own_pid: i32,
+    session: CaptureSessionState,
+    active_tool: AnnotationTool,
+    style: AnnotationStyle,
+    annotations: AnnotationStack,
+    draft_origin: Option<LogicalPoint>,
+    draft_shape: Option<AnnotationShape>,
+    focus_handle: FocusHandle,
+    registry: OverlayWindowRegistry,
+    status_toast: Option<String>,
+}
+
+impl CaptureOverlayView {
+    /// Constructs a new per-display overlay view from a frozen frame and its
+    /// pre-built BGRA [`RenderImage`] (converted off the main thread).
+    pub fn new(
+        frame: CapturedFrame,
+        render_image: Arc<RenderImage>,
+        window_snapshot: Arc<WindowSnapshot>,
+        services: PlatformServices,
+        registry: OverlayWindowRegistry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let frame = Arc::new(frame);
+        let session = CaptureSessionState::new(frame.display);
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+
+        Self {
+            frame,
+            render_image,
+            window_snapshot,
+            services,
+            own_pid: std::process::id() as i32,
+            session,
+            active_tool: AnnotationTool::Select,
+            style: AnnotationStyle::default(),
+            annotations: AnnotationStack::new(),
+            draft_origin: None,
+            draft_shape: None,
+            focus_handle,
+            registry,
+            status_toast: None,
+        }
+    }
+
+    pub(super) fn toggle_tool(&mut self, tool: AnnotationTool, cx: &mut Context<Self>) {
+        if self.active_tool == tool {
+            self.active_tool = AnnotationTool::Select;
+        } else {
+            self.active_tool = tool;
+        }
+        self.draft_origin = None;
+        self.draft_shape = None;
+        cx.notify();
+    }
+
+    pub(super) fn set_color(&mut self, color: RgbaColor, cx: &mut Context<Self>) {
+        self.style.color = color;
+        cx.notify();
+    }
+
+    pub(super) fn cycle_stroke_width(&mut self, cx: &mut Context<Self>) {
+        self.style.stroke_width = if self.style.stroke_width < 2.5 {
+            3.0
+        } else if self.style.stroke_width < 4.5 {
+            5.0
+        } else {
+            2.0
+        };
+        cx.notify();
+    }
+
+    pub(super) fn undo(&mut self, cx: &mut Context<Self>) {
+        if self.annotations.undo() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn redo(&mut self, cx: &mut Context<Self>) {
+        if self.annotations.redo() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn show_toast(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.status_toast = Some(message.into());
+        cx.notify();
+    }
+
+    fn build_draft(&self, start: LogicalPoint, end: LogicalPoint) -> Option<AnnotationShape> {
+        match self.active_tool {
+            AnnotationTool::Select => None,
+            AnnotationTool::Arrow => Some(AnnotationShape::Arrow {
+                start,
+                end,
+                color: self.style.color,
+                stroke_width: self.style.stroke_width,
+            }),
+            AnnotationTool::Rectangle => {
+                let rect = LogicalRect::from_points(start, end);
+                (!rect.is_empty()).then_some(AnnotationShape::Rectangle {
+                    rect,
+                    color: self.style.color,
+                    stroke_width: self.style.stroke_width,
+                })
+            }
+            AnnotationTool::Mosaic => {
+                let rect = LogicalRect::from_points(start, end);
+                (!rect.is_empty()).then_some(AnnotationShape::Mosaic {
+                    rect,
+                    block_size: self.style.mosaic_block_size,
+                })
+            }
+        }
+    }
+
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pos = LogicalPoint::new(
+            f64::from(f32::from(event.position.x)),
+            f64::from(f32::from(event.position.y)),
+        );
+
+        if let Some(origin) = self.draft_origin {
+            self.draft_shape = self.build_draft(origin, pos);
+            cx.notify();
+            return;
+        }
+
+        // Fast path: when selection is locked and user is merely moving the
+        // pointer without dragging, avoid triggering redundant full-screen repaints.
+        if self.session.phase() == CapturePhase::Selected {
+            return;
+        }
+
+        let prev_phys = self.session.cursor_physical();
+        let prev_snap = self.session.hovered_snap();
+        let prev_sel = self.session.selection();
+
+        self.session
+            .on_pointer_move(pos, &self.window_snapshot, Some(self.own_pid), None);
+
+        if self.session.cursor_physical() != prev_phys
+            || self.session.hovered_snap() != prev_snap
+            || self.session.selection() != prev_sel
+        {
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.button != MouseButton::Left {
+            return;
+        }
+        self.focus_handle.focus(window, cx);
+        let pos = LogicalPoint::new(
+            f64::from(f32::from(event.position.x)),
+            f64::from(f32::from(event.position.y)),
+        );
+
+        if self.session.phase() == CapturePhase::Selected
+            && self.active_tool != AnnotationTool::Select
+        {
+            self.draft_origin = Some(pos);
+            self.draft_shape = None;
+            cx.notify();
+            return;
+        }
+
+        self.session.on_pointer_down(pos);
+        cx.notify();
+    }
+
+    fn on_mouse_up(&mut self, event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if event.button != MouseButton::Left {
+            return;
+        }
+        let pos = LogicalPoint::new(
+            f64::from(f32::from(event.position.x)),
+            f64::from(f32::from(event.position.y)),
+        );
+
+        if let Some(origin) = self.draft_origin.take() {
+            if let Some(shape) = self.build_draft(origin, pos) {
+                self.annotations.push(shape);
+            }
+            self.draft_shape = None;
+            cx.notify();
+            return;
+        }
+
+        self.session.on_pointer_up(pos);
+        cx.notify();
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let cmd = event.keystroke.modifiers.platform;
+        let shift = event.keystroke.modifiers.shift;
+
+        match key {
+            "escape" => {
+                if self.active_tool != AnnotationTool::Select {
+                    self.active_tool = AnnotationTool::Select;
+                    self.draft_origin = None;
+                    self.draft_shape = None;
+                    cx.notify();
+                } else {
+                    self.close_session(cx);
+                }
+            }
+            "z" if cmd && shift => self.redo(cx),
+            "z" if cmd => self.undo(cx),
+            "enter" => self.copy_selection_and_close(cx),
+            "c" if cmd => self.copy_selection_and_close(cx),
+            "s" if cmd => self.save_selection_and_close(cx),
+            "c" if !cmd => self.copy_hovered_color(cx),
+            _ => {}
+        }
+    }
+
+    fn copy_hovered_color(&mut self, cx: &mut Context<Self>) {
+        let phys = self.session.cursor_physical();
+        let Some(color) = sample_pixel(&self.frame.rgba, self.frame.size, phys) else {
+            return;
+        };
+        let hex = color.to_hex();
+        if let Err(err) = self.services.clipboard.write_text(&hex) {
+            tracing::error!(error = %err, "failed to copy hex color to clipboard");
+            return;
+        }
+        tracing::info!(hex = %hex, "copied pixel hex color to clipboard");
+        self.show_toast(format!("Copied {hex}"), cx);
+    }
+
+    fn render_composited_crop(&self) -> Option<RgbaImageData> {
+        let sel = self.session.selection()?;
+        let phys_rect = self.session.selection_physical_rect()?;
+        let mut cropped = crop_rgba(&self.frame.rgba, self.frame.size, phys_rect)?;
+        composite_annotations(
+            &mut cropped,
+            LogicalPoint::new(sel.rect().x, sel.rect().y),
+            self.frame.display.scale_factor,
+            self.annotations.items(),
+        );
+        Some(cropped)
+    }
+
+    pub(super) fn copy_selection_and_close(&mut self, cx: &mut Context<Self>) {
+        let Some(cropped) = self.render_composited_crop() else {
+            tracing::warn!("selected region was empty after clamping");
+            return;
+        };
+
+        if let Err(err) = self
+            .services
+            .clipboard
+            .write_image_rgba(&cropped.rgba, cropped.size)
+        {
+            tracing::error!(error = %err, "failed to copy cropped screenshot to clipboard");
+            return;
+        }
+        tracing::info!(
+            width = cropped.size.width,
+            height = cropped.size.height,
+            annotations = self.annotations.items().len(),
+            "copied composited Retina screenshot to clipboard"
+        );
+        self.close_session(cx);
+    }
+
+    pub(super) fn save_selection_and_close(&mut self, cx: &mut Context<Self>) {
+        let Some(cropped) = self.render_composited_crop() else {
+            return;
+        };
+
+        let path = default_save_path();
+        if let Err(err) = save_rgba_as_png(&cropped.rgba, cropped.size, &path) {
+            tracing::error!(error = %err, path = %path.display(), "failed to save PNG");
+            return;
+        }
+        tracing::info!(path = %path.display(), "saved composited screenshot PNG");
+        self.close_session(cx);
+    }
+
+    fn close_session(&self, cx: &mut Context<Self>) {
+        let registry = self.registry.clone();
+        cx.defer(move |cx| {
+            registry.close_all(cx);
+        });
+    }
+}
+
+impl Focusable for CaptureOverlayView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for CaptureOverlayView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let display_w = self.frame.display.bounds.width as f32;
+        let display_h = self.frame.display.bounds.height as f32;
+        let display_size = LogicalSize::new(
+            self.frame.display.bounds.width,
+            self.frame.display.bounds.height,
+        );
+        let highlight = self.session.active_highlight_rect();
+        let is_selected = self.session.phase() == CapturePhase::Selected
+            || matches!(
+                self.session.phase(),
+                CapturePhase::MovingSelection { .. } | CapturePhase::ResizingSelection { .. }
+            );
+        let show_handles = is_selected && self.active_tool == AnnotationTool::Select;
+
+        let show_loupe = matches!(
+            self.session.phase(),
+            CapturePhase::HoverSnap | CapturePhase::DraggingNew { .. }
+        );
+        let cursor = self.session.cursor();
+        let cursor_phys = self.session.cursor_physical();
+        let hovered_color =
+            sample_pixel(&self.frame.rgba, self.frame.size, cursor_phys).unwrap_or_default();
+        let loupe_grid = if show_loupe {
+            extract_loupe_grid(&self.frame.rgba, self.frame.size, cursor_phys, 5)
+        } else {
+            Vec::new()
+        };
+
+        let committed_empty = self.annotations.items().is_empty();
+        let mut all_shapes: Vec<AnnotationShape> = if committed_empty {
+            Vec::new()
+        } else {
+            self.annotations.items().to_vec()
+        };
+        if let Some(draft) = self.draft_shape.clone() {
+            all_shapes.push(draft);
+        }
+        let frame_for_canvas = Arc::clone(&self.frame);
+
+        let overlay_canvas = gpui_canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                if !all_shapes.is_empty() {
+                    paint_annotations(bounds, &all_shapes, &frame_for_canvas, window);
+                }
+                paint_dimmed_mask_and_guides(bounds, highlight, is_selected, show_handles, window);
+            },
+        )
+        .absolute()
+        .inset_0()
+        .size_full();
+
+        let mut root = div()
+            .id("captr-overlay-root")
+            .track_focus(&self.focus_handle)
+            .relative()
+            .w(px(display_w))
+            .h(px(display_h))
+            .overflow_hidden()
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_key_down(cx.listener(Self::on_key_down))
+            .child(
+                img(self.render_image.clone())
+                    .absolute()
+                    .inset_0()
+                    .w(px(display_w))
+                    .h(px(display_h)),
+            )
+            .child(overlay_canvas);
+
+        // Pixel dimension ruler badge.
+        if let Some(rect) = highlight
+            && !rect.is_empty()
+        {
+            let phys_w = (rect.width * self.frame.display.scale_factor).round() as u32;
+            let phys_h = (rect.height * self.frame.display.scale_factor).round() as u32;
+            let badge_y = if rect.y >= 30.0 {
+                rect.y as f32 - 26.0
+            } else {
+                rect.y as f32 + 8.0
+            };
+            let badge_x = (rect.x as f32).clamp(8.0, (display_w - 130.0).max(8.0));
+
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(px(badge_x))
+                    .top(px(badge_y))
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .bg(rgba(0x111827D9))
+                    .text_color(rgba(0xF9FAFBFF))
+                    .text_xs()
+                    .child(format!("{phys_w} × {phys_h} px")),
+            );
+        }
+
+        // Circular pixel loupe + HEX/RGB readout while hovering or dragging.
+        if show_loupe && !loupe_grid.is_empty() {
+            const LOUPE_SIZE: f32 = 110.0;
+            const OFFSET: f32 = 22.0;
+            let loupe_x = if cursor.x as f32 + OFFSET + LOUPE_SIZE + 16.0 > display_w {
+                (cursor.x as f32 - OFFSET - LOUPE_SIZE).max(8.0)
+            } else {
+                cursor.x as f32 + OFFSET
+            };
+            let loupe_y = if cursor.y as f32 + OFFSET + LOUPE_SIZE + 52.0 > display_h {
+                (cursor.y as f32 - OFFSET - LOUPE_SIZE - 44.0).max(8.0)
+            } else {
+                cursor.y as f32 + OFFSET
+            };
+
+            let loupe_canvas = gpui_canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    paint_loupe_pixels(bounds, &loupe_grid, 11, window);
+                },
+            )
+            .w(px(LOUPE_SIZE))
+            .h(px(LOUPE_SIZE));
+
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(px(loupe_x))
+                    .top(px(loupe_y))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .w(px(LOUPE_SIZE))
+                            .h(px(LOUPE_SIZE))
+                            .rounded(px(LOUPE_SIZE * 0.5))
+                            .overflow_hidden()
+                            .border_2()
+                            .border_color(rgba(0xFFFFFFFF))
+                            .bg(rgba(0x000000FF))
+                            .child(loupe_canvas),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(6.0))
+                            .bg(rgba(0x111827E6))
+                            .text_color(rgba(0xF9FAFBFF))
+                            .text_xs()
+                            .child(
+                                div()
+                                    .w(px(10.0))
+                                    .h(px(10.0))
+                                    .rounded(px(2.0))
+                                    .bg(rgba(pack_rgba(hovered_color))),
+                            )
+                            .child(format!(
+                                "{}  ({}, {})",
+                                hovered_color.to_hex(),
+                                cursor_phys.x,
+                                cursor_phys.y
+                            )),
+                    ),
+            );
+        }
+
+        // Inline frosted-glass capsule toolbar docked beneath the selection.
+        if self.session.phase() == CapturePhase::Selected
+            && let Some(sel) = self.session.selection()
+        {
+            root = root.child(render_inline_toolbar(
+                sel.rect(),
+                display_size,
+                self.active_tool,
+                self.style,
+                self.annotations.can_undo(),
+                self.annotations.can_redo(),
+                cx,
+            ));
+        }
+
+        if let Some(toast) = &self.status_toast {
+            root = root.child(
+                div()
+                    .absolute()
+                    .top(px(18.0))
+                    .left(px((display_w * 0.5 - 120.0).max(12.0)))
+                    .px(px(12.0))
+                    .py(px(5.0))
+                    .rounded(px(999.0))
+                    .bg(rgba(0x111827E6))
+                    .text_color(rgba(0xF9FAFBFF))
+                    .text_xs()
+                    .child(toast.clone()),
+            );
+        }
+
+        root
+    }
+}
+
+fn default_save_path() -> PathBuf {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let filename = format!("Captr-{ts}.png");
+    if let Ok(home) = std::env::var("HOME") {
+        let desktop = PathBuf::from(home).join("Desktop");
+        if desktop.is_dir() {
+            return desktop.join(filename);
+        }
+    }
+    PathBuf::from(filename)
+}

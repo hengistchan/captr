@@ -1,39 +1,35 @@
 //! Captr desktop application entry point.
 //!
-//! Boots Captr as a menu-bar-only GPUI application (no Dock icon on macOS),
-//! listens for the global capture hotkey or tray menu actions, snapshots all
-//! displays & desktop windows **before** showing any UI, and spawns one
-//! borderless per-display overlay window per active monitor.
+//! 100% platform-agnostic GPUI orchestration:
+//! - Boots the native menu-bar shell via [`captr_platform::init_platform_shell`]
+//!   using an event-driven channel (0% idle CPU, sub-millisecond trigger latency).
+//! - Acquires an atomic re-entrancy guard before snapshotting displays & windows
+//!   in parallel on a background thread (including off-main-thread RGBA→BGRA
+//!   conversion for GPUI `RenderImage`).
+//! - Spawns one borderless per-display overlay window per active monitor.
 
 mod overlay;
 
 use std::sync::Arc;
-use std::time::Duration;
 
+use captr_platform::{
+    OverlayWindowMode, PermissionStatus, PlatformServices, ShellEvent, default_services,
+    init_platform_shell,
+};
 use gpui_kit::{App, AppContext, Bounds, WindowBounds, WindowKind, WindowOptions, point, px, size};
+use raw_window_handle::HasWindowHandle;
 use tracing_subscriber::EnvFilter;
 
-#[cfg(target_os = "macos")]
-use captr_platform::{
-    GlobalHotkeyManager, OverlayWindowMode, PermissionChecker, PermissionStatus, ScreenCapturer,
-    TrayAction, TrayManager, WindowDetector, WindowOverlayExt,
-    macos::{
-        MacGlobalHotkeyManager, MacPermissionChecker, MacScreenCapturer, MacTrayManager,
-        MacWindowDetector, MacWindowOverlayExt, configure_menu_bar_only_app,
-    },
-};
-#[cfg(target_os = "macos")]
-use raw_window_handle::HasWindowHandle;
-
-#[cfg(target_os = "macos")]
-use crate::overlay::{CaptureOverlayView, OverlayWindowRegistry};
+use crate::overlay::CaptureOverlayView;
+use crate::overlay::canvas::build_render_image;
+use crate::overlay::registry::OverlayWindowRegistry;
 
 fn main() {
     init_tracing();
 
     gpui_kit::application().run(|cx: &mut App| {
         gpui_kit::init(cx);
-        bootstrap_platform_shell(cx);
+        bootstrap_app(cx);
     });
 }
 
@@ -42,94 +38,101 @@ fn init_tracing() {
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 }
 
-#[cfg(target_os = "macos")]
-fn bootstrap_platform_shell(cx: &mut App) {
-    if let Err(err) = configure_menu_bar_only_app() {
-        tracing::error!(error = %err, "failed to configure macOS menu-bar-only mode");
-    }
-
-    let tray = match MacTrayManager::new() {
-        Ok(tray) => tray,
+fn bootstrap_app(cx: &mut App) {
+    let services = match default_services() {
+        Ok(services) => services,
         Err(err) => {
-            tracing::error!(error = %err, "failed to initialize macOS tray icon");
+            tracing::error!(error = %err, "failed to initialize platform services");
             return;
         }
     };
 
-    let mut hotkeys = match MacGlobalHotkeyManager::new() {
-        Ok(hotkeys) => hotkeys,
+    let (tx, rx) = async_channel::unbounded::<ShellEvent>();
+    let shell_handle = match init_platform_shell(move |event| {
+        let _ = tx.try_send(event);
+    }) {
+        Ok(handle) => handle,
         Err(err) => {
-            tracing::error!(error = %err, "failed to initialize global hotkey manager");
+            tracing::error!(error = %err, "failed to initialize native menu-bar shell");
             return;
         }
     };
 
-    if let Err(err) = hotkeys.register_capture_hotkey() {
-        tracing::warn!(error = %err, "could not register default capture hotkey");
-    }
-
-    tracing::info!("Captr menu-bar shell ready (Cmd+Shift+X to capture)");
+    tracing::info!("Captr menu-bar shell ready (event-driven, Cmd+Shift+X to capture)");
 
     let active_overlays = OverlayWindowRegistry::default();
 
     cx.spawn(async move |cx| {
-        let _keep_hotkeys = hotkeys;
-        loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(50))
-                .await;
+        // Hold the native tray & hotkey guard alive for the lifetime of the app.
+        let _keep_shell = shell_handle;
 
-            let mut trigger_capture = _keep_hotkeys.poll_capture_triggered();
-
-            if let Some(action) = tray.poll_action() {
-                match action {
-                    TrayAction::Capture => trigger_capture = true,
-                    TrayAction::OpenPreferences => {
-                        tracing::info!(
-                            "tray Preferences clicked (Stage 5 will open gpui-component settings)"
-                        );
-                    }
-                    TrayAction::Quit => {
-                        tracing::info!("tray Quit clicked, shutting down Captr");
-                        cx.update(|cx| cx.quit());
-                        break;
-                    }
+        while let Ok(event) = rx.recv().await {
+            match event {
+                ShellEvent::Capture => {
+                    let services = services.clone();
+                    let registry = active_overlays.clone();
+                    cx.update(|cx| start_capture_session(services, registry, cx));
                 }
-            }
-
-            if trigger_capture {
-                let registry = active_overlays.clone();
-                cx.update(|cx| start_capture_session(registry, cx));
+                ShellEvent::OpenPreferences => {
+                    tracing::info!(
+                        "tray Preferences clicked (Stage 5 will open gpui-component settings)"
+                    );
+                }
+                ShellEvent::Quit => {
+                    tracing::info!("tray Quit clicked, shutting down Captr");
+                    cx.update(|cx| cx.quit());
+                    break;
+                }
             }
         }
     })
     .detach();
 }
 
-#[cfg(target_os = "macos")]
-fn start_capture_session(registry: OverlayWindowRegistry, cx: &mut App) {
+fn start_capture_session(
+    services: PlatformServices,
+    registry: OverlayWindowRegistry,
+    cx: &mut App,
+) {
+    // Prevent overlapping ScreenCaptureKit snapshots on rapid double-presses.
+    let Some(in_flight_guard) = registry.try_begin_snapshot() else {
+        tracing::debug!("capture snapshot already in flight; ignoring duplicate trigger");
+        return;
+    };
+
     // Dismiss any existing capture overlay before taking a fresh snapshot.
     registry.close_all(cx);
 
-    if MacPermissionChecker.screen_recording_status() != PermissionStatus::Granted {
+    if services.permissions.screen_recording_status() != PermissionStatus::Granted {
         tracing::warn!("Screen Recording permission not granted; requesting access");
-        let _ = MacPermissionChecker.request_screen_recording();
+        let _ = services.permissions.request_screen_recording();
+        drop(in_flight_guard);
         return;
     }
 
-    // Snapshot frames and desktop windows on a background thread BEFORE opening
-    // any overlay window so Captr never pollutes the captured screen or window list.
+    // Snapshot frames, convert RGBA->BGRA RenderImages, and snapshot desktop
+    // windows on a background thread BEFORE opening any overlay window.
     cx.spawn(async move |cx| {
+        let _guard = in_flight_guard;
+        let bg_services = services.clone();
+
         let snapshot_result = cx
             .background_executor()
             .spawn(async move {
-                let frames = MacScreenCapturer.capture_all_displays()?;
-                let windows = MacWindowDetector.snapshot_windows()?;
-                Ok::<_, captr_platform::PlatformError>((frames, windows))
+                let frames = bg_services.capturer.capture_all_displays()?;
+                let windows = bg_services.windows.snapshot_windows()?;
+                let prepared: Vec<_> = frames
+                    .into_iter()
+                    .map(|frame| {
+                        let render_image = build_render_image(&frame.rgba, frame.size);
+                        (frame, render_image)
+                    })
+                    .collect();
+                Ok::<_, captr_platform::PlatformError>((prepared, windows))
             })
             .await;
 
-        let (frames, windows) = match snapshot_result {
+        let (prepared_frames, windows) = match snapshot_result {
             Ok(data) => data,
             Err(err) => {
                 tracing::error!(error = %err, "failed to snapshot displays before overlay");
@@ -140,7 +143,7 @@ fn start_capture_session(registry: OverlayWindowRegistry, cx: &mut App) {
         let window_snapshot = Arc::new(windows);
 
         cx.update(|cx| {
-            for frame in frames {
+            for (frame, render_image) in prepared_frames {
                 let bounds = Bounds::new(
                     point(
                         px(frame.display.bounds.x as f32),
@@ -163,14 +166,18 @@ fn start_capture_session(registry: OverlayWindowRegistry, cx: &mut App) {
 
                 let reg = registry.clone();
                 let snap = Arc::clone(&window_snapshot);
+                let svc = services.clone();
                 match cx.open_window(options, |window, cx| {
                     if let Ok(handle) = HasWindowHandle::window_handle(window)
-                        && let Err(err) = MacWindowOverlayExt
+                        && let Err(err) = svc
+                            .overlay
                             .configure_window(handle.as_raw(), OverlayWindowMode::CaptureOverlay)
                     {
-                        tracing::error!(error = %err, "failed to configure NSWindow overlay mode");
+                        tracing::error!(error = %err, "failed to configure native overlay window");
                     }
-                    cx.new(|cx| CaptureOverlayView::new(frame, snap, reg, window, cx))
+                    cx.new(|cx| {
+                        CaptureOverlayView::new(frame, render_image, snap, svc, reg, window, cx)
+                    })
                 }) {
                     Ok(handle) => registry.register(handle.into()),
                     Err(err) => {
@@ -181,9 +188,4 @@ fn start_capture_session(registry: OverlayWindowRegistry, cx: &mut App) {
         });
     })
     .detach();
-}
-
-#[cfg(not(target_os = "macos"))]
-fn bootstrap_platform_shell(_cx: &mut App) {
-    tracing::warn!("Captr Stage 2 capture overlay is currently implemented for macOS only");
 }

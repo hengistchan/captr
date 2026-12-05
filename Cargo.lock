@@ -855,6 +855,7 @@ name = "captr-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-channel",
  "captr-core",
  "captr-platform",
  "gpui-kit",
