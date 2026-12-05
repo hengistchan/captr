@@ -14,6 +14,7 @@ pub mod clipboard;
 pub mod ocr;
 pub mod overlay;
 pub mod permissions;
+pub mod text;
 pub mod windows;
 
 pub use accessibility::MacUiElementDetector;
@@ -22,6 +23,7 @@ pub use clipboard::MacClipboardProvider;
 pub use ocr::MacVisionOcrEngine;
 pub use overlay::MacWindowOverlayExt;
 pub use permissions::MacPermissionChecker;
+pub use text::MacTextRasterizer;
 pub use windows::MacWindowDetector;
 
 use std::cell::RefCell;

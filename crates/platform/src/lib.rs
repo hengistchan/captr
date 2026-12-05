@@ -24,6 +24,6 @@ pub use services::{
 };
 pub use traits::{
     CapturedFrame, ClipboardProvider, GlobalHotkeyManager, HotkeySpec, OcrBlock, OcrEngine,
-    OverlayWindowMode, PermissionChecker, PermissionStatus, ScreenCapturer, TrayAction,
-    TrayManager, UiElementDetector, WindowDetector, WindowOverlayExt,
+    OverlayWindowMode, PermissionChecker, PermissionStatus, ScreenCapturer, TextRasterizer,
+    TrayAction, TrayManager, UiElementDetector, WindowDetector, WindowOverlayExt,
 };

@@ -16,8 +16,8 @@ use captr_core::settings::{AppSettings, LanguagePreference, ResolvedLanguage};
 use captr_core::window::{WindowInfo, WindowSnapshot};
 use captr_platform::{
     CapturedFrame, ClipboardProvider, OcrBlock, OcrEngine, OverlayWindowMode, PermissionChecker,
-    PermissionStatus, PlatformError, PlatformServices, ScreenCapturer, UiElementDetector,
-    WindowDetector, WindowOverlayExt, save_rgba_as_png,
+    PermissionStatus, PlatformError, PlatformServices, ScreenCapturer, TextRasterizer,
+    UiElementDetector, WindowDetector, WindowOverlayExt, save_rgba_as_png,
 };
 use gpui_kit::{
     AppContext, Keystroke, Modifiers, MouseButton, VisualTestAppContext, point, px, size,
@@ -124,6 +124,18 @@ impl PermissionChecker for NoopPlatform {
     }
 }
 
+impl TextRasterizer for NoopPlatform {
+    fn composite_text_annotations(
+        &self,
+        _image: &mut captr_core::image::RgbaImageData,
+        _selection_origin: LogicalPoint,
+        _scale_factor: f64,
+        _annotations: &[captr_core::annotation::AnnotationShape],
+    ) -> Result<(), PlatformError> {
+        Ok(())
+    }
+}
+
 fn mock_services() -> (PlatformServices, Arc<MockClipboard>) {
     let clipboard = Arc::new(MockClipboard::default());
     let noop = Arc::new(NoopPlatform);
@@ -132,6 +144,7 @@ fn mock_services() -> (PlatformServices, Arc<MockClipboard>) {
         windows: noop.clone(),
         ui_elements: noop.clone(),
         ocr: Arc::new(MockOcrEngine),
+        text_rasterizer: noop.clone(),
         clipboard: clipboard.clone(),
         overlay: noop.clone(),
         permissions: noop,

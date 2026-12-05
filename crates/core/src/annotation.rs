@@ -27,6 +27,8 @@ pub enum AnnotationTool {
     Mosaic,
     /// Auto-incrementing numbered step badge (with optional drag leader arrow).
     Numbered,
+    /// Inline editable text annotation.
+    Text,
 }
 
 /// Fill style for closed geometric shapes (`Rectangle`, `Ellipse`).
@@ -159,6 +161,8 @@ pub struct AnnotationStyle {
     pub fill_mode: ShapeFillMode,
     /// Highlighter stroke width in logical points.
     pub highlighter_width: f64,
+    /// Text annotation font size in logical points.
+    pub font_size: f64,
     /// Active mosaic effect (pixelate blocks vs smooth Gaussian blur).
     pub mosaic_style: MosaicStyle,
     /// Active mosaic drawing mode (rectangular area vs freehand brush).
@@ -176,6 +180,7 @@ impl Default for AnnotationStyle {
             stroke_width: 3.0,
             fill_mode: ShapeFillMode::None,
             highlighter_width: 16.0,
+            font_size: 18.0,
             mosaic_style: MosaicStyle::Pixelate,
             mosaic_draw_mode: MosaicDrawMode::Area,
             mosaic_block_size: 10,
@@ -261,6 +266,17 @@ pub enum AnnotationShape {
         color: RgbaColor,
         /// Badge radius in logical points.
         radius: f64,
+    },
+    /// Inline text annotation anchored at its top-left `position`.
+    Text {
+        /// Top-left anchor in display-local logical coordinates.
+        position: LogicalPoint,
+        /// UTF-8 text content (may contain newlines).
+        text: String,
+        /// Text color.
+        color: RgbaColor,
+        /// Font size in logical points.
+        font_size: f64,
     },
     /// Pixelated mosaic block over a rectangular region.
     Mosaic {
@@ -775,6 +791,10 @@ pub fn composite_annotations(
                 draw_filled_circle(image, cx, cy, halo_r, RgbaColor::new(255, 255, 255, 235));
                 draw_filled_circle(image, cx, cy, phys_r, *color);
                 draw_vector_number(image, cx, cy, phys_r, *number, contrasting_ink(*color));
+            }
+            AnnotationShape::Text { .. } => {
+                // Rasterized via `captr-platform::TextRasterizer` for native OS
+                // typography (full Unicode, CJK, and Emoji support).
             }
         }
     }

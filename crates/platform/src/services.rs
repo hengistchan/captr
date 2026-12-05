@@ -10,8 +10,8 @@ use captr_core::settings::{CaptureHotkeyPreset, ResolvedLanguage};
 
 use crate::error::PlatformError;
 use crate::traits::{
-    ClipboardProvider, OcrEngine, PermissionChecker, ScreenCapturer, UiElementDetector,
-    WindowDetector, WindowOverlayExt,
+    ClipboardProvider, OcrEngine, PermissionChecker, ScreenCapturer, TextRasterizer,
+    UiElementDetector, WindowDetector, WindowOverlayExt,
 };
 
 /// High-level events pushed immediately by native OS hotkey and tray callbacks.
@@ -47,6 +47,8 @@ pub struct PlatformServices {
     pub ui_elements: Arc<dyn UiElementDetector>,
     /// Offline OCR engine (e.g. Apple Vision on macOS).
     pub ocr: Arc<dyn OcrEngine>,
+    /// Native OS text rasterizer for exporting text annotations.
+    pub text_rasterizer: Arc<dyn TextRasterizer>,
     /// System clipboard image & text writer.
     pub clipboard: Arc<dyn ClipboardProvider>,
     /// Native overlay & Smart Pin window configurator.
@@ -64,6 +66,7 @@ pub fn default_services() -> Result<PlatformServices, PlatformError> {
             windows: Arc::new(crate::macos::MacWindowDetector),
             ui_elements: Arc::new(crate::macos::MacUiElementDetector),
             ocr: Arc::new(crate::macos::MacVisionOcrEngine),
+            text_rasterizer: Arc::new(crate::macos::MacTextRasterizer),
             clipboard: Arc::new(crate::macos::MacClipboardProvider),
             overlay: Arc::new(crate::macos::MacWindowOverlayExt),
             permissions: Arc::new(crate::macos::MacPermissionChecker),

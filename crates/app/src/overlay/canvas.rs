@@ -50,7 +50,8 @@ pub fn paint_annotations(bounds: Bounds<Pixels>, shapes: &[AnnotationShape], win
             AnnotationShape::Mosaic { .. }
             | AnnotationShape::MosaicBrush { .. }
             | AnnotationShape::BlurRect { .. }
-            | AnnotationShape::BlurBrush { .. } => {}
+            | AnnotationShape::BlurBrush { .. }
+            | AnnotationShape::Text { .. } => {}
             AnnotationShape::Rectangle {
                 rect,
                 color,

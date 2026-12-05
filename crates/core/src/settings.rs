@@ -271,7 +271,7 @@ impl AppSettings {
     #[must_use]
     pub fn to_config_string(&self) -> String {
         let mut out = format!(
-            "# Captr user settings\ncapture_hotkey={}\nsave_location={}\ntheme={}\nlanguage={}\nui_element_snap={}\nannotation_color={}\nannotation_stroke_width={}\nannotation_fill_mode={}\nhighlighter_width={}\nmosaic_style={}\nmosaic_draw_mode={}\nmosaic_block_size={}\nmosaic_brush_radius={}\n",
+            "# Captr user settings\ncapture_hotkey={}\nsave_location={}\ntheme={}\nlanguage={}\nui_element_snap={}\nannotation_color={}\nannotation_stroke_width={}\nannotation_fill_mode={}\nhighlighter_width={}\nannotation_font_size={}\nmosaic_style={}\nmosaic_draw_mode={}\nmosaic_block_size={}\nmosaic_brush_radius={}\n",
             self.capture_hotkey.id(),
             self.save_location.id(),
             self.theme.id(),
@@ -281,6 +281,7 @@ impl AppSettings {
             self.annotation_style.stroke_width,
             self.annotation_style.fill_mode.id(),
             self.annotation_style.highlighter_width,
+            self.annotation_style.font_size,
             self.annotation_style.mosaic_style.id(),
             self.annotation_style.mosaic_draw_mode.id(),
             self.annotation_style.mosaic_block_size,
@@ -368,6 +369,14 @@ impl AppSettings {
                         settings.annotation_style.highlighter_width = width;
                     }
                 }
+                "annotation_font_size" => {
+                    if let Ok(size) = value.parse::<f64>()
+                        && size.is_finite()
+                        && (8.0..=96.0).contains(&size)
+                    {
+                        settings.annotation_style.font_size = size;
+                    }
+                }
                 "mosaic_style" => {
                     if let Some(style) = MosaicStyle::from_id(value) {
                         settings.annotation_style.mosaic_style = style;
@@ -418,6 +427,7 @@ mod tests {
                 stroke_width: 5.0,
                 fill_mode: ShapeFillMode::Translucent,
                 highlighter_width: 24.0,
+                font_size: 26.0,
                 mosaic_style: MosaicStyle::GaussianBlur,
                 mosaic_draw_mode: MosaicDrawMode::Brush,
                 mosaic_block_size: 20,

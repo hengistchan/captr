@@ -1,0 +1,175 @@
+//! Native macOS CoreGraphics + AppKit text rasterizer for `AnnotationShape::Text`.
+//!
+//! Renders full Unicode (English, CJK, Emoji) directly into an RGBA8 buffer
+//! using `CGBitmapContext` + `NSGraphicsContext` on any thread with zero extra
+//! full-image buffer allocation.
+
+use std::ffi::c_void;
+
+use captr_core::annotation::AnnotationShape;
+use captr_core::coords::LogicalPoint;
+use captr_core::image::RgbaImageData;
+use objc2::runtime::AnyObject;
+use objc2_app_kit::{
+    NSColor, NSFont, NSFontAttributeName, NSFontWeightMedium, NSForegroundColorAttributeName,
+    NSGraphicsContext, NSStringDrawing,
+};
+use objc2_core_foundation::CGPoint;
+use objc2_core_graphics::{
+    CGBitmapContextCreate, CGColorSpace, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo,
+};
+use objc2_foundation::{NSAttributedStringKey, NSDictionary, NSString};
+
+use crate::error::PlatformError;
+use crate::traits::TextRasterizer;
+
+/// macOS native text rasterizer backed by `CGBitmapContext` and `NSStringDrawing`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MacTextRasterizer;
+
+impl TextRasterizer for MacTextRasterizer {
+    fn composite_text_annotations(
+        &self,
+        image: &mut RgbaImageData,
+        selection_origin: LogicalPoint,
+        scale_factor: f64,
+        annotations: &[AnnotationShape],
+    ) -> Result<(), PlatformError> {
+        let has_text = annotations
+            .iter()
+            .any(|shape| matches!(shape, AnnotationShape::Text { text, .. } if !text.is_empty()));
+        if !has_text
+            || image.size.width == 0
+            || image.size.height == 0
+            || !scale_factor.is_finite()
+            || scale_factor <= 0.0
+        {
+            return Ok(());
+        }
+
+        let width = image.size.width as usize;
+        let height = image.size.height as usize;
+        let bytes_per_row = width.saturating_mul(4);
+        if image.rgba.len() < bytes_per_row.saturating_mul(height) {
+            return Err(PlatformError::Backend(
+                "RGBA buffer smaller than declared dimensions".to_string(),
+            ));
+        }
+
+        let color_space = CGColorSpace::new_device_rgb().ok_or_else(|| {
+            PlatformError::Backend("failed to create RGB CGColorSpace".to_string())
+        })?;
+        let bitmap_info =
+            CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
+
+        // SAFETY: `image.rgba` is a valid, exclusively borrowed mutable RGBA8
+        // slice of at least `bytes_per_row * height` bytes that outlives
+        // `cg_ctx` and all drawing calls below.
+        let cg_ctx = unsafe {
+            CGBitmapContextCreate(
+                image.rgba.as_mut_ptr().cast::<c_void>(),
+                width,
+                height,
+                8,
+                bytes_per_row,
+                Some(&color_space),
+                bitmap_info,
+            )
+        }
+        .ok_or_else(|| {
+            PlatformError::Backend(
+                "failed to create CGBitmapContext for text rasterization".to_string(),
+            )
+        })?;
+
+        // Flip CTM to top-left origin (Y downward) to match GPUI / LogicalPoint.
+        CGContext::translate_ctm(Some(&cg_ctx), 0.0, height as f64);
+        CGContext::scale_ctm(Some(&cg_ctx), 1.0, -1.0);
+
+        let prev_ctx = NSGraphicsContext::currentContext();
+        let ns_ctx = NSGraphicsContext::graphicsContextWithCGContext_flipped(&cg_ctx, true);
+        NSGraphicsContext::setCurrentContext(Some(&ns_ctx));
+
+        for shape in annotations {
+            let AnnotationShape::Text {
+                position,
+                text,
+                color,
+                font_size,
+            } = shape
+            else {
+                continue;
+            };
+            if text.is_empty() {
+                continue;
+            }
+
+            let px = (position.x - selection_origin.x) * scale_factor;
+            let py = (position.y - selection_origin.y) * scale_factor;
+            let phys_font_size = (*font_size * scale_factor).clamp(8.0, 256.0);
+
+            // SAFETY: `NSFontWeightMedium`, `NSFontAttributeName`, and
+            // `NSForegroundColorAttributeName` are immutable AppKit constants,
+            // and `drawAtPoint_withAttributes` draws into the active offscreen
+            // `NSGraphicsContext` bound above.
+            unsafe {
+                let font = NSFont::systemFontOfSize_weight(phys_font_size, NSFontWeightMedium);
+                let ns_color = NSColor::colorWithSRGBRed_green_blue_alpha(
+                    f64::from(color.r) / 255.0,
+                    f64::from(color.g) / 255.0,
+                    f64::from(color.b) / 255.0,
+                    f64::from(color.a) / 255.0,
+                );
+                let keys: [&NSAttributedStringKey; 2] =
+                    [NSFontAttributeName, NSForegroundColorAttributeName];
+                let font_obj: &AnyObject = &font;
+                let color_obj: &AnyObject = &ns_color;
+                let values: [&AnyObject; 2] = [font_obj, color_obj];
+                let attrs = NSDictionary::from_slices(&keys, &values);
+
+                let ns_text = NSString::from_str(text);
+                ns_text.drawAtPoint_withAttributes(CGPoint::new(px, py), Some(&attrs));
+            }
+        }
+
+        NSGraphicsContext::setCurrentContext(prev_ctx.as_deref());
+        CGContext::flush(Some(&cg_ctx));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use captr_core::coords::PhysicalSize;
+    use captr_core::image::RgbaColor;
+
+    #[test]
+    fn rasterizes_unicode_text_onto_rgba_buffer() {
+        let size = PhysicalSize::new(240, 80);
+        let mut img = RgbaImageData {
+            size,
+            rgba: vec![255u8; (size.width * size.height * 4) as usize],
+        };
+        let shapes = vec![AnnotationShape::Text {
+            position: LogicalPoint::new(10.0, 12.0),
+            text: "Hello 测试".to_string(),
+            color: RgbaColor::new(239, 68, 68, 255),
+            font_size: 20.0,
+        }];
+
+        MacTextRasterizer
+            .composite_text_annotations(&mut img, LogicalPoint::new(0.0, 0.0), 1.0, &shapes)
+            .expect("text rasterization should succeed");
+
+        // Verify that red-tinted non-white text pixels were painted in the target region.
+        let painted = img
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] > 180 && px[1] < 200 && px[2] < 200)
+            .count();
+        assert!(painted > 40, "expected painted text pixels, got {painted}");
+    }
+}

@@ -60,6 +60,12 @@ const TOOLTIP_HOVER_DELAY_MS: u64 = 320;
 const UI_ELEMENT_PROBE_INTERVAL: Duration = Duration::from_millis(32);
 const BLUR_PREVIEW_THROTTLE: Duration = Duration::from_millis(16);
 
+/// In-progress inline text annotation being typed directly on the overlay.
+struct ActiveTextEdit {
+    position: LogicalPoint,
+    text: String,
+}
+
 /// Interactive capture overlay view mounted inside a single display's borderless window.
 pub struct CaptureOverlayView {
     display: DisplayInfo,
@@ -81,6 +87,7 @@ pub struct CaptureOverlayView {
     draft_origin: Option<LogicalPoint>,
     draft_brush_points: Vec<LogicalPoint>,
     draft_shape: Option<AnnotationShape>,
+    active_text_edit: Option<ActiveTextEdit>,
     blur_preview: Option<(LogicalRect, Arc<RenderImage>)>,
     blur_preview_seq: u64,
     last_blur_preview_at: Option<Instant>,
@@ -149,6 +156,7 @@ impl CaptureOverlayView {
             draft_origin: None,
             draft_brush_points: Vec::new(),
             draft_shape: None,
+            active_text_edit: None,
             blur_preview: None,
             blur_preview_seq: 0,
             last_blur_preview_at: None,
@@ -222,6 +230,7 @@ impl CaptureOverlayView {
         self.draft_origin = None;
         self.draft_brush_points.clear();
         self.draft_shape = None;
+        self.active_text_edit = None;
         self.blur_preview_seq = self.blur_preview_seq.wrapping_add(1);
         self.last_blur_preview_at = None;
         self.ocr_active = false;
@@ -269,8 +278,26 @@ impl CaptureOverlayView {
         self.cached_vector_shapes = Arc::from(shapes);
     }
 
+    fn commit_active_text_edit(&mut self) -> bool {
+        let Some(edit) = self.active_text_edit.take() else {
+            return false;
+        };
+        if !edit.text.trim().is_empty() {
+            self.annotations.push(AnnotationShape::Text {
+                position: edit.position,
+                text: edit.text,
+                color: self.style.color,
+                font_size: self.style.font_size,
+            });
+            self.ocr_layer = None;
+            self.refresh_vector_shapes_cache();
+        }
+        true
+    }
+
     /// Toggles an inline annotation tool on or off (returns to `Select` when clicked again).
     pub fn toggle_tool(&mut self, tool: AnnotationTool, cx: &mut Context<Self>) {
+        self.commit_active_text_edit();
         if self.active_tool == tool {
             self.active_tool = AnnotationTool::Select;
         } else {
@@ -491,6 +518,12 @@ impl CaptureOverlayView {
         cx.notify();
     }
 
+    pub(super) fn set_font_size(&mut self, font_size: f64, cx: &mut Context<Self>) {
+        self.style.font_size = font_size;
+        self.persist_annotation_style();
+        cx.notify();
+    }
+
     pub(super) fn set_fill_mode(&mut self, mode: ShapeFillMode, cx: &mut Context<Self>) {
         self.style.fill_mode = mode;
         self.persist_annotation_style();
@@ -664,6 +697,7 @@ impl CaptureOverlayView {
     /// Composites the active selection and spawns a borderless always-on-top
     /// Smart Pin floating window at the exact screen position of the selection.
     pub fn pin_selection_and_close(&mut self, cx: &mut Context<Self>) {
+        self.commit_active_text_edit();
         let Some(sel) = self.session.selection() else {
             return;
         };
@@ -687,6 +721,7 @@ impl CaptureOverlayView {
             sel_rect.height,
         );
         let services = self.services.clone();
+        let text_rasterizer = Arc::clone(&self.services.text_rasterizer);
         let pin_registry = self.pin_registry.clone();
         let lang = self.session_lang;
 
@@ -700,6 +735,12 @@ impl CaptureOverlayView {
                     let mut cropped =
                         crop_to_rgba(bgra, frame_size, PixelFormat::Bgra8, phys_rect)?;
                     composite_annotations(
+                        &mut cropped,
+                        selection_origin,
+                        scale_factor,
+                        &annotations,
+                    );
+                    let _ = text_rasterizer.composite_text_annotations(
                         &mut cropped,
                         selection_origin,
                         scale_factor,
@@ -797,7 +838,10 @@ impl CaptureOverlayView {
 
     fn build_draft(&self, start: LogicalPoint, end: LogicalPoint) -> Option<AnnotationShape> {
         match self.active_tool {
-            AnnotationTool::Select | AnnotationTool::Pen | AnnotationTool::Highlighter => None,
+            AnnotationTool::Select
+            | AnnotationTool::Pen
+            | AnnotationTool::Highlighter
+            | AnnotationTool::Text => None,
             AnnotationTool::Arrow => Some(AnnotationShape::Arrow {
                 start,
                 end,
@@ -1036,6 +1080,15 @@ impl CaptureOverlayView {
         if self.session.phase() == CapturePhase::Selected
             && self.active_tool != AnnotationTool::Select
         {
+            if self.active_tool == AnnotationTool::Text {
+                self.commit_active_text_edit();
+                self.active_text_edit = Some(ActiveTextEdit {
+                    position: pos,
+                    text: String::new(),
+                });
+                cx.notify();
+                return;
+            }
             let is_freehand = matches!(
                 self.active_tool,
                 AnnotationTool::Pen | AnnotationTool::Highlighter
@@ -1132,6 +1185,10 @@ impl CaptureOverlayView {
     /// Returns `true` if `Esc` exited a sub-mode, or `false` when the capture
     /// overlay session itself should be dismissed.
     pub fn handle_escape_submode(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.commit_active_text_edit() {
+            cx.notify();
+            return true;
+        }
         if self.ocr_active {
             self.toggle_ocr(cx);
             return true;
@@ -1150,7 +1207,50 @@ impl CaptureOverlayView {
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let cmd = event.keystroke.modifiers.platform;
+        let ctrl = event.keystroke.modifiers.control;
         let shift = event.keystroke.modifiers.shift;
+
+        if self.active_text_edit.is_some() {
+            match key {
+                "escape" => {
+                    self.commit_active_text_edit();
+                    cx.notify();
+                }
+                "enter" if shift => {
+                    if let Some(edit) = &mut self.active_text_edit {
+                        edit.text.push('\n');
+                        cx.notify();
+                    }
+                }
+                "enter" => {
+                    self.commit_active_text_edit();
+                    cx.notify();
+                }
+                "backspace" => {
+                    if let Some(edit) = &mut self.active_text_edit {
+                        edit.text.pop();
+                        cx.notify();
+                    }
+                }
+                "space" => {
+                    if let Some(edit) = &mut self.active_text_edit {
+                        edit.text.push(' ');
+                        cx.notify();
+                    }
+                }
+                _ if !cmd && !ctrl => {
+                    if let Some(ch) = &event.keystroke.key_char
+                        && !ch.chars().any(char::is_control)
+                        && let Some(edit) = &mut self.active_text_edit
+                    {
+                        edit.text.push_str(ch);
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
 
         match key {
             "escape" => {
@@ -1201,6 +1301,9 @@ impl CaptureOverlayView {
             "n" if !cmd && self.session.phase() == CapturePhase::Selected => {
                 self.toggle_tool(AnnotationTool::Numbered, cx);
             }
+            "t" if !cmd && self.session.phase() == CapturePhase::Selected => {
+                self.toggle_tool(AnnotationTool::Text, cx);
+            }
             "o" if !cmd && self.session.phase() == CapturePhase::Selected => self.toggle_ocr(cx),
             "p" if !cmd && self.session.phase() == CapturePhase::Selected => {
                 self.pin_selection_and_close(cx);
@@ -1244,6 +1347,7 @@ impl CaptureOverlayView {
     }
 
     pub(super) fn copy_selection_and_close(&mut self, cx: &mut Context<Self>) {
+        self.commit_active_text_edit();
         let Some(sel) = self.session.selection() else {
             return;
         };
@@ -1259,6 +1363,7 @@ impl CaptureOverlayView {
         let selection_origin = LogicalPoint::new(sel.rect().x, sel.rect().y);
         let scale_factor = self.display.scale_factor;
         let clipboard = Arc::clone(&self.services.clipboard);
+        let text_rasterizer = Arc::clone(&self.services.text_rasterizer);
 
         // Dismiss all overlay windows immediately (<2ms perceived latency) and
         // finish crop + composite + PNG clipboard write on a background thread.
@@ -1277,6 +1382,12 @@ impl CaptureOverlayView {
                     return;
                 };
                 composite_annotations(&mut cropped, selection_origin, scale_factor, &annotations);
+                let _ = text_rasterizer.composite_text_annotations(
+                    &mut cropped,
+                    selection_origin,
+                    scale_factor,
+                    &annotations,
+                );
                 let crop_ms = started.elapsed().as_millis();
 
                 if let Err(err) = clipboard.write_image_rgba(&cropped.rgba, cropped.size) {
@@ -1296,6 +1407,7 @@ impl CaptureOverlayView {
     }
 
     pub(super) fn save_selection_and_close(&mut self, cx: &mut Context<Self>) {
+        self.commit_active_text_edit();
         let Some(sel) = self.session.selection() else {
             return;
         };
@@ -1311,6 +1423,7 @@ impl CaptureOverlayView {
         let selection_origin = LogicalPoint::new(sel.rect().x, sel.rect().y);
         let scale_factor = self.display.scale_factor;
         let path = default_save_path(&self.settings);
+        let text_rasterizer = Arc::clone(&self.services.text_rasterizer);
 
         // Dismiss all overlay windows immediately and write PNG off the main thread.
         self.close_session(cx);
@@ -1327,6 +1440,12 @@ impl CaptureOverlayView {
                     return;
                 };
                 composite_annotations(&mut cropped, selection_origin, scale_factor, &annotations);
+                let _ = text_rasterizer.composite_text_annotations(
+                    &mut cropped,
+                    selection_origin,
+                    scale_factor,
+                    &annotations,
+                );
                 if let Err(err) = save_rgba_as_png(&cropped.rgba, cropped.size, &path) {
                     tracing::error!(error = %err, path = %path.display(), "failed to save PNG");
                     return;
@@ -1514,40 +1633,91 @@ impl Render for CaptureOverlayView {
 
         root = root.child(overlay_canvas);
 
-        // Crisp system-font digit labels centered inside Numbered step badges.
+        // Crisp system-font labels for Numbered step badges and Text annotations.
         for shape in self.cached_vector_shapes.iter() {
-            if let AnnotationShape::Numbered {
-                center,
-                number,
-                color,
-                radius,
-                ..
-            } = shape
-            {
-                let d = (*radius * 2.0) as f32;
-                let font_px = if *number >= 100 {
-                    (*radius * 0.86) as f32
-                } else if *number >= 10 {
-                    (*radius * 1.04) as f32
-                } else {
-                    (*radius * 1.18) as f32
-                };
-                let ink = contrasting_ink(*color);
-                root = root.child(
-                    div()
-                        .absolute()
-                        .left(px(center.x as f32 - *radius as f32))
-                        .top(px(center.y as f32 - *radius as f32))
-                        .w(px(d))
-                        .h(px(d))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(rgba(pack_rgba(ink)))
-                        .text_size(px(font_px))
-                        .child(number.to_string()),
-                );
+            match shape {
+                AnnotationShape::Numbered {
+                    center,
+                    number,
+                    color,
+                    radius,
+                    ..
+                } => {
+                    let d = (*radius * 2.0) as f32;
+                    let font_px = if *number >= 100 {
+                        (*radius * 0.86) as f32
+                    } else if *number >= 10 {
+                        (*radius * 1.04) as f32
+                    } else {
+                        (*radius * 1.18) as f32
+                    };
+                    let ink = contrasting_ink(*color);
+                    root = root.child(
+                        div()
+                            .absolute()
+                            .left(px(center.x as f32 - *radius as f32))
+                            .top(px(center.y as f32 - *radius as f32))
+                            .w(px(d))
+                            .h(px(d))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(rgba(pack_rgba(ink)))
+                            .text_size(px(font_px))
+                            .child(number.to_string()),
+                    );
+                }
+                AnnotationShape::Text {
+                    position,
+                    text,
+                    color,
+                    font_size,
+                } => {
+                    root = root.child(
+                        div()
+                            .absolute()
+                            .left(px(position.x as f32))
+                            .top(px(position.y as f32))
+                            .text_color(rgba(pack_rgba(*color)))
+                            .text_size(px(*font_size as f32))
+                            .whitespace_nowrap()
+                            .child(text.clone()),
+                    );
+                }
+                _ => {}
             }
+        }
+
+        // Active inline text editing box with visible caret and placeholder.
+        if let Some(edit) = &self.active_text_edit {
+            let t = strings(self.session_lang);
+            let is_empty = edit.text.is_empty();
+            let display_text = if is_empty {
+                t.text_placeholder.to_string()
+            } else {
+                format!("{}|", edit.text)
+            };
+            let text_col = if is_empty {
+                rgba(surface::INK_MUTED)
+            } else {
+                rgba(pack_rgba(self.style.color))
+            };
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(px(edit.position.x as f32 - 4.0))
+                    .top(px(edit.position.y as f32 - 3.0))
+                    .px(px(4.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(rgba(0x18181B8C))
+                    .border_1()
+                    .border_color(rgba(0x38BDF8CC))
+                    .text_color(text_col)
+                    .text_size(px(self.style.font_size as f32))
+                    .whitespace_nowrap()
+                    .child(display_text),
+            );
         }
 
         // Pixel dimension ruler badge with breathing room above top-left handle.
@@ -1719,7 +1889,9 @@ fn resolve_overlay_cursor(
         CapturePhase::MovingSelection { .. } => CursorStyle::ClosedHand,
         CapturePhase::ResizingSelection { handle } => resize_handle_cursor(handle),
         CapturePhase::Selected => {
-            if active_tool != AnnotationTool::Select {
+            if active_tool == AnnotationTool::Text {
+                CursorStyle::IBeam
+            } else if active_tool != AnnotationTool::Select {
                 CursorStyle::Crosshair
             } else {
                 match hovered_hit {

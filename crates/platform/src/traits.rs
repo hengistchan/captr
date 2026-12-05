@@ -1,7 +1,8 @@
 //! Cross-platform OS capability traits and DTOs.
 
+use captr_core::annotation::AnnotationShape;
 use captr_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalSize};
-use captr_core::image::{PixelFormat, swap_red_blue_in_place};
+use captr_core::image::{PixelFormat, RgbaImageData, swap_red_blue_in_place};
 use captr_core::settings::{CaptureHotkeyPreset, ResolvedLanguage};
 use captr_core::window::WindowSnapshot;
 use raw_window_handle::RawWindowHandle;
@@ -107,6 +108,19 @@ pub trait OcrEngine: Send + Sync {
         rgba: &[u8],
         size: PhysicalSize,
     ) -> Result<Vec<OcrBlock>, PlatformError>;
+}
+
+/// Native OS text rasterizer for compositing [`AnnotationShape::Text`] into
+/// exported physical-pixel RGBA8 images (with full Unicode / CJK / Emoji support).
+pub trait TextRasterizer: Send + Sync {
+    /// Composites all [`AnnotationShape::Text`] entries in `annotations` onto `image`.
+    fn composite_text_annotations(
+        &self,
+        image: &mut RgbaImageData,
+        selection_origin: LogicalPoint,
+        scale_factor: f64,
+        annotations: &[AnnotationShape],
+    ) -> Result<(), PlatformError>;
 }
 
 /// Writes captured images and recognized text to the OS clipboard.

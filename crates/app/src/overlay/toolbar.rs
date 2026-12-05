@@ -32,6 +32,7 @@ const DIVIDER_OUTER_WIDTH: f64 = 7.0; // 1px line + 3px horizontal margin on eac
 const SWATCH_BTN_SIZE: f32 = 24.0;
 const STROKE_WIDTH_PRESETS: [f64; 3] = [2.0, 3.0, 5.0];
 const HIGHLIGHTER_WIDTH_PRESETS: [f64; 3] = [10.0, 16.0, 24.0];
+const FONT_SIZE_PRESETS: [f64; 3] = [14.0, 18.0, 26.0];
 const SIZE_DOT_DIAMETERS: [f32; 3] = [5.0, 8.0, 11.0];
 
 const PRESET_COLORS: [RgbaColor; 8] = [
@@ -74,6 +75,7 @@ pub fn render_inline_toolbar(
                 | AnnotationTool::Pen
                 | AnnotationTool::Highlighter
                 | AnnotationTool::Numbered
+                | AnnotationTool::Text
         );
     let show_fill_modes = matches!(
         active_tool,
@@ -255,6 +257,18 @@ pub fn render_inline_toolbar(
             }),
             cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Numbered, cx)),
         ))
+        .child(toolbar_icon_btn(
+            "tool-text",
+            "icons/type.svg",
+            active_tool == AnnotationTool::Text,
+            true,
+            active_tip("tool-text", t.tip_text),
+            primary_tip_below,
+            cx.listener(|this, hovered, _, cx| {
+                this.on_toolbar_btn_hover("tool-text", *hovered, cx);
+            }),
+            cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Text, cx)),
+        ))
         .child(toolbar_divider())
         .child(toolbar_icon_btn(
             "action-undo",
@@ -338,8 +352,11 @@ pub fn render_inline_toolbar(
 
     let subbar_el = if show_style_subbar {
         let is_highlighter = active_tool == AnnotationTool::Highlighter;
+        let is_text = active_tool == AnnotationTool::Text;
         let active_tier = if is_highlighter {
             highlighter_width_tier(style.highlighter_width)
+        } else if is_text {
+            font_size_tier(style.font_size)
         } else {
             stroke_width_tier(style.stroke_width)
         };
@@ -386,6 +403,8 @@ pub fn render_inline_toolbar(
             let btn_id = size_ids[tier];
             let width = if is_highlighter {
                 HIGHLIGHTER_WIDTH_PRESETS[tier]
+            } else if is_text {
+                FONT_SIZE_PRESETS[tier]
             } else {
                 STROKE_WIDTH_PRESETS[tier]
             };
@@ -401,6 +420,8 @@ pub fn render_inline_toolbar(
                 cx.listener(move |this, _, _, cx| {
                     if is_highlighter {
                         this.set_highlighter_width(width, cx);
+                    } else if is_text {
+                        this.set_font_size(width, cx);
                     } else {
                         this.set_stroke_width(width, cx);
                     }
@@ -545,6 +566,16 @@ fn highlighter_width_tier(width: f64) -> usize {
     }
 }
 
+fn font_size_tier(size: f64) -> usize {
+    if size < 16.0 {
+        0
+    } else if size < 22.0 {
+        1
+    } else {
+        2
+    }
+}
+
 fn mosaic_size_tier(style: AnnotationStyle) -> usize {
     match style.mosaic_draw_mode {
         MosaicDrawMode::Area => {
@@ -601,6 +632,7 @@ fn estimate_primary_toolbar_width(ocr_label: &str, copy_label: &str) -> f64 {
         icon, // highlighter
         icon, // mosaic
         icon, // numbered
+        icon, // text
         DIVIDER_OUTER_WIDTH,
         icon, // undo
         icon, // redo

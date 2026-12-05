@@ -36,10 +36,13 @@ tray-icon = "0.28"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = [
     "NSApplication",
+    "NSAttributedString",
     "NSButton",
     "NSColor",
     "NSControl",
+    "NSFont",
     "NSGraphics",
+    "NSGraphicsContext",
     "NSImage",
     "NSMenu",
     "NSMenuItem",
@@ -51,6 +54,7 @@ objc2-app-kit = { version = "0.3", features = [
     "NSStatusBar",
     "NSStatusBarButton",
     "NSStatusItem",
+    "NSStringDrawing",
     "NSView",
     "NSWindow",
 ] }
@@ -77,6 +81,7 @@ objc2-core-graphics = { version = "0.3", features = [
 ] }
 objc2-foundation = { version = "0.3", features = [
     "NSArray",
+    "NSAttributedString",
     "NSData",
     "NSDictionary",
     "NSError",
