@@ -238,6 +238,23 @@ pub trait WindowOverlayExt: Send + Sync {
         Ok(())
     }
 
+    /// Toggles OS text-input (IME) mode on an active capture overlay window.
+    ///
+    /// On macOS, capture overlays normally use `NonactivatingPanel` and a high
+    /// window level so they never steal focus or jump Spaces. While inline text
+    /// annotation is active, enabling text-input mode activates the app,
+    /// temporarily clears `NonactivatingPanel` so macOS routes input-source
+    /// switches (`Caps Lock`, `Ctrl+Space`, `Globe`) to the overlay, and lowers
+    /// the window level below the system IME candidate bar while staying above
+    /// the menu bar, Dock, and fullscreen apps.
+    fn set_text_input_mode(
+        &self,
+        _handle: RawWindowHandle,
+        _enabled: bool,
+    ) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
     /// Re-registers the system-wide capture shortcut live (and updates the
     /// menu-bar label) without restarting Captr.
     fn set_capture_hotkey(&self, _preset: CaptureHotkeyPreset) -> Result<(), PlatformError> {

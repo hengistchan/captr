@@ -17,6 +17,7 @@ pub mod canvas;
 pub mod registry;
 mod toolbar;
 
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -38,10 +39,12 @@ use captr_core::settings::ResolvedLanguage;
 use captr_core::window::WindowSnapshot;
 use captr_platform::{PlatformServices, save_rgba_as_png};
 use gpui_kit::{
-    App, Context, CursorStyle, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render,
-    RenderImage, Styled, Window, canvas as gpui_canvas, div, img, px, rgba,
+    App, Bounds, Context, CursorStyle, ElementInputHandler, EntityInputHandler, FocusHandle,
+    Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, Styled,
+    UTF16Selection, Window, canvas as gpui_canvas, div, img, point, px, rgba, size,
 };
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use self::canvas::{
     build_loupe_render_image, build_render_image, pack_rgba, paint_annotations,
@@ -60,10 +63,106 @@ const TOOLTIP_HOVER_DELAY_MS: u64 = 320;
 const UI_ELEMENT_PROBE_INTERVAL: Duration = Duration::from_millis(32);
 const BLUR_PREVIEW_THROTTLE: Duration = Duration::from_millis(16);
 
-/// In-progress inline text annotation being typed directly on the overlay.
+/// In-progress inline text annotation being typed directly on the overlay,
+/// with full UTF-16 caret/selection and IME marked-text tracking.
 struct ActiveTextEdit {
     position: LogicalPoint,
     text: String,
+    /// UTF-8 byte range of the current caret or selection in `text`.
+    selected_range: Range<usize>,
+    /// UTF-8 byte range of active IME pre-edit (marked) text, if any.
+    marked_range: Option<Range<usize>>,
+}
+
+impl ActiveTextEdit {
+    fn new(position: LogicalPoint) -> Self {
+        Self {
+            position,
+            text: String::new(),
+            selected_range: 0..0,
+            marked_range: None,
+        }
+    }
+
+    fn offset_from_utf16(&self, offset: usize) -> usize {
+        let mut utf8_offset = 0;
+        let mut utf16_count = 0;
+        for ch in self.text.chars() {
+            if utf16_count >= offset {
+                break;
+            }
+            utf16_count += ch.len_utf16();
+            utf8_offset += ch.len_utf8();
+        }
+        utf8_offset
+    }
+
+    fn offset_to_utf16(&self, offset: usize) -> usize {
+        let mut utf16_offset = 0;
+        let mut utf8_count = 0;
+        for ch in self.text.chars() {
+            if utf8_count >= offset {
+                break;
+            }
+            utf8_count += ch.len_utf8();
+            utf16_offset += ch.len_utf16();
+        }
+        utf16_offset
+    }
+
+    fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
+        let start = self.offset_from_utf16(range_utf16.start);
+        let end = self.offset_from_utf16(range_utf16.end);
+        start.min(end)..start.max(end)
+    }
+
+    fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
+        self.offset_to_utf16(range.start)..self.offset_to_utf16(range.end)
+    }
+
+    fn prev_char_boundary(&self, offset: usize) -> usize {
+        let clamped = offset.min(self.text.len());
+        self.text[..clamped]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(idx, _)| idx)
+    }
+
+    fn next_char_boundary(&self, offset: usize) -> usize {
+        let clamped = offset.min(self.text.len());
+        self.text[clamped..]
+            .chars()
+            .next()
+            .map_or(self.text.len(), |ch| clamped + ch.len_utf8())
+    }
+
+    fn insert_text(&mut self, text: &str) {
+        let range = self
+            .marked_range
+            .take()
+            .unwrap_or_else(|| self.selected_range.clone());
+        let start = range.start.min(self.text.len());
+        let end = range.end.min(self.text.len()).max(start);
+        self.text.replace_range(start..end, text);
+        let cursor = start + text.len();
+        self.selected_range = cursor..cursor;
+    }
+
+    fn delete_backward(&mut self) {
+        if !self.selected_range.is_empty() {
+            let start = self.selected_range.start.min(self.text.len());
+            let end = self.selected_range.end.min(self.text.len()).max(start);
+            self.text.replace_range(start..end, "");
+            self.selected_range = start..start;
+            return;
+        }
+        let end = self.selected_range.end.min(self.text.len());
+        let start = self.prev_char_boundary(end);
+        if start < end {
+            self.text.replace_range(start..end, "");
+            self.selected_range = start..start;
+        }
+    }
 }
 
 /// Interactive capture overlay view mounted inside a single display's borderless window.
@@ -88,6 +187,8 @@ pub struct CaptureOverlayView {
     draft_brush_points: Vec<LogicalPoint>,
     draft_shape: Option<AnnotationShape>,
     active_text_edit: Option<ActiveTextEdit>,
+    raw_handle: Option<RawWindowHandle>,
+    text_input_mode_active: bool,
     blur_preview: Option<(LogicalRect, Arc<RenderImage>)>,
     blur_preview_seq: u64,
     last_blur_preview_at: Option<Instant>,
@@ -139,6 +240,9 @@ impl CaptureOverlayView {
         let session = CaptureSessionState::new(display);
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+        let raw_handle = HasWindowHandle::window_handle(window)
+            .ok()
+            .map(|h| h.as_raw());
         let cfg = settings.get();
 
         Self {
@@ -157,6 +261,8 @@ impl CaptureOverlayView {
             draft_brush_points: Vec::new(),
             draft_shape: None,
             active_text_edit: None,
+            raw_handle,
+            text_input_mode_active: false,
             blur_preview: None,
             blur_preview_seq: 0,
             last_blur_preview_at: None,
@@ -231,6 +337,7 @@ impl CaptureOverlayView {
         self.draft_brush_points.clear();
         self.draft_shape = None;
         self.active_text_edit = None;
+        self.exit_text_input_mode(false);
         self.blur_preview_seq = self.blur_preview_seq.wrapping_add(1);
         self.last_blur_preview_at = None;
         self.ocr_active = false;
@@ -278,10 +385,34 @@ impl CaptureOverlayView {
         self.cached_vector_shapes = Arc::from(shapes);
     }
 
+    fn enter_text_input_mode(&mut self, cx: &mut Context<Self>) {
+        if !self.text_input_mode_active {
+            if let Some(raw) = self.raw_handle {
+                let _ = self.services.overlay.set_text_input_mode(raw, true);
+            }
+            let _ = self.services.overlay.set_capture_escape_enabled(false);
+            self.text_input_mode_active = true;
+        }
+        cx.activate(true);
+    }
+
+    fn exit_text_input_mode(&mut self, restore_escape_hotkey: bool) {
+        if self.text_input_mode_active {
+            if let Some(raw) = self.raw_handle {
+                let _ = self.services.overlay.set_text_input_mode(raw, false);
+            }
+            if restore_escape_hotkey {
+                let _ = self.services.overlay.set_capture_escape_enabled(true);
+            }
+            self.text_input_mode_active = false;
+        }
+    }
+
     fn commit_active_text_edit(&mut self) -> bool {
         let Some(edit) = self.active_text_edit.take() else {
             return false;
         };
+        self.exit_text_input_mode(true);
         if !edit.text.trim().is_empty() {
             self.annotations.push(AnnotationShape::Text {
                 position: edit.position,
@@ -1082,10 +1213,8 @@ impl CaptureOverlayView {
         {
             if self.active_tool == AnnotationTool::Text {
                 self.commit_active_text_edit();
-                self.active_text_edit = Some(ActiveTextEdit {
-                    position: pos,
-                    text: String::new(),
-                });
+                self.active_text_edit = Some(ActiveTextEdit::new(pos));
+                self.enter_text_input_mode(cx);
                 cx.notify();
                 return;
             }
@@ -1211,43 +1340,70 @@ impl CaptureOverlayView {
         let shift = event.keystroke.modifiers.shift;
 
         if self.active_text_edit.is_some() {
+            // While an IME is actively composing marked text, let the OS IME
+            // handle Space / Enter / Backspace / Esc / digits / arrows directly.
+            if self
+                .active_text_edit
+                .as_ref()
+                .is_some_and(|edit| edit.marked_range.is_some())
+            {
+                return;
+            }
             match key {
                 "escape" => {
+                    cx.stop_propagation();
                     self.commit_active_text_edit();
                     cx.notify();
                 }
                 "enter" if shift => {
+                    cx.stop_propagation();
                     if let Some(edit) = &mut self.active_text_edit {
-                        edit.text.push('\n');
-                        cx.notify();
+                        edit.insert_text("\n");
                     }
+                    cx.notify();
                 }
                 "enter" => {
+                    cx.stop_propagation();
                     self.commit_active_text_edit();
                     cx.notify();
                 }
                 "backspace" => {
+                    cx.stop_propagation();
                     if let Some(edit) = &mut self.active_text_edit {
-                        edit.text.pop();
-                        cx.notify();
+                        edit.delete_backward();
                     }
+                    cx.notify();
                 }
-                "space" => {
+                "left" if !cmd && !ctrl => {
+                    cx.stop_propagation();
                     if let Some(edit) = &mut self.active_text_edit {
-                        edit.text.push(' ');
-                        cx.notify();
+                        let next = edit.prev_char_boundary(edit.selected_range.start);
+                        edit.selected_range = next..next;
                     }
+                    cx.notify();
                 }
-                _ if !cmd && !ctrl => {
-                    if let Some(ch) = &event.keystroke.key_char
-                        && !ch.chars().any(char::is_control)
+                "right" if !cmd && !ctrl => {
+                    cx.stop_propagation();
+                    if let Some(edit) = &mut self.active_text_edit {
+                        let next = edit.next_char_boundary(edit.selected_range.end);
+                        edit.selected_range = next..next;
+                    }
+                    cx.notify();
+                }
+                "v" if cmd => {
+                    cx.stop_propagation();
+                    if let Some(pasted) = cx.read_from_clipboard().and_then(|item| item.text())
                         && let Some(edit) = &mut self.active_text_edit
                     {
-                        edit.text.push_str(ch);
+                        edit.insert_text(&pasted);
                         cx.notify();
                     }
                 }
-                _ => {}
+                _ => {
+                    // Leave printable keys and Space unhandled here so GPUI
+                    // forwards them to macOS `interpretKeyEvents:` ->
+                    // `EntityInputHandler` for native IME switching and input.
+                }
             }
             return;
         }
@@ -1474,6 +1630,141 @@ impl Focusable for CaptureOverlayView {
     }
 }
 
+impl EntityInputHandler for CaptureOverlayView {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        actual_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let edit = self.active_text_edit.as_ref()?;
+        let range = edit.range_from_utf16(&range_utf16);
+        actual_range.replace(edit.range_to_utf16(&range));
+        Some(edit.text[range].to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let edit = self.active_text_edit.as_ref()?;
+        Some(UTF16Selection {
+            range: edit.range_to_utf16(&edit.selected_range),
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        let edit = self.active_text_edit.as_ref()?;
+        edit.marked_range
+            .as_ref()
+            .map(|range| edit.range_to_utf16(range))
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(edit) = &mut self.active_text_edit {
+            edit.marked_range = None;
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(edit) = &mut self.active_text_edit else {
+            return;
+        };
+        let range = range_utf16
+            .as_ref()
+            .map(|r| edit.range_from_utf16(r))
+            .or_else(|| edit.marked_range.clone())
+            .unwrap_or_else(|| edit.selected_range.clone());
+        let start = range.start.min(edit.text.len());
+        let end = range.end.min(edit.text.len()).max(start);
+        edit.text.replace_range(start..end, new_text);
+        let cursor = start + new_text.len();
+        edit.selected_range = cursor..cursor;
+        edit.marked_range = None;
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range_utf16: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(edit) = &mut self.active_text_edit else {
+            return;
+        };
+        let range = range_utf16
+            .as_ref()
+            .map(|r| edit.range_from_utf16(r))
+            .or_else(|| edit.marked_range.clone())
+            .unwrap_or_else(|| edit.selected_range.clone());
+        let start = range.start.min(edit.text.len());
+        let end = range.end.min(edit.text.len()).max(start);
+        edit.text.replace_range(start..end, new_text);
+        if new_text.is_empty() {
+            edit.marked_range = None;
+        } else {
+            edit.marked_range = Some(start..start + new_text.len());
+        }
+        let insertion_start_utf16 = edit.offset_to_utf16(start);
+        let inserted_len_utf16 = new_text.encode_utf16().count();
+        edit.selected_range = new_selected_range_utf16
+            .map(|sel| {
+                edit.range_from_utf16(
+                    &(insertion_start_utf16 + sel.start.min(inserted_len_utf16)
+                        ..insertion_start_utf16 + sel.end.min(inserted_len_utf16)),
+                )
+            })
+            .unwrap_or_else(|| {
+                let cursor = start + new_text.len();
+                cursor..cursor
+            });
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        // Anchor the macOS IME candidate window right beneath the active text box.
+        let caret_x = (bounds.right() - px(4.0)).max(bounds.left());
+        Some(Bounds::new(
+            point(caret_x, bounds.top()),
+            size(px(2.0), bounds.size.height.max(px(18.0))),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let edit = self.active_text_edit.as_ref()?;
+        Some(edit.offset_to_utf16(edit.selected_range.end))
+    }
+}
+
 impl Render for CaptureOverlayView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Evict any replaced blur-preview textures from Metal's sprite atlas.
@@ -1688,36 +1979,78 @@ impl Render for CaptureOverlayView {
             }
         }
 
-        // Active inline text editing box with visible caret and placeholder.
+        // Active inline text editing box with GPUI IME input handler, marked-text
+        // underline, visible caret, and placeholder.
         if let Some(edit) = &self.active_text_edit {
             let t = strings(self.session_lang);
             let is_empty = edit.text.is_empty();
-            let display_text = if is_empty {
-                t.text_placeholder.to_string()
-            } else {
-                format!("{}|", edit.text)
-            };
             let text_col = if is_empty {
                 rgba(surface::INK_MUTED)
             } else {
                 rgba(pack_rgba(self.style.color))
             };
-            root = root.child(
-                div()
-                    .absolute()
-                    .left(px(edit.position.x as f32 - 4.0))
-                    .top(px(edit.position.y as f32 - 3.0))
-                    .px(px(4.0))
-                    .py(px(2.0))
-                    .rounded(px(4.0))
-                    .bg(rgba(0x18181B8C))
-                    .border_1()
-                    .border_color(rgba(0x38BDF8CC))
-                    .text_color(text_col)
-                    .text_size(px(self.style.font_size as f32))
-                    .whitespace_nowrap()
-                    .child(display_text),
-            );
+            let ime_focus = self.focus_handle.clone();
+            let ime_entity = cx.entity();
+            let ime_bridge = gpui_canvas(
+                |_, _, _| (),
+                move |bounds, _, window, cx| {
+                    window.handle_input(
+                        &ime_focus,
+                        ElementInputHandler::new(bounds, ime_entity.clone()),
+                        cx,
+                    );
+                },
+            )
+            .absolute()
+            .inset_0()
+            .size_full();
+
+            let mut text_box = div()
+                .absolute()
+                .left(px(edit.position.x as f32 - 4.0))
+                .top(px(edit.position.y as f32 - 3.0))
+                .px(px(4.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .bg(rgba(0x18181B8C))
+                .border_1()
+                .border_color(rgba(0x38BDF8CC))
+                .text_color(text_col)
+                .text_size(px(self.style.font_size as f32))
+                .whitespace_nowrap()
+                .child(ime_bridge);
+
+            if is_empty {
+                text_box = text_box.child(t.text_placeholder.to_string());
+            } else if let Some(marked) = &edit.marked_range {
+                let m_start = marked.start.min(edit.text.len());
+                let m_end = marked.end.min(edit.text.len()).max(m_start);
+                let prefix = edit.text[..m_start].to_string();
+                let composing = edit.text[m_start..m_end].to_string();
+                let suffix = edit.text[m_end..].to_string();
+                let mut row = div().flex().items_center();
+                if !prefix.is_empty() {
+                    row = row.child(prefix);
+                }
+                if !composing.is_empty() {
+                    row = row.child(
+                        div()
+                            .border_b_1()
+                            .border_color(rgba(0x38BDF8E6))
+                            .child(composing),
+                    );
+                }
+                if !suffix.is_empty() {
+                    row = row.child(suffix);
+                }
+                text_box = text_box.child(row);
+            } else {
+                let caret = edit.selected_range.end.min(edit.text.len());
+                let display_text = format!("{}|{}", &edit.text[..caret], &edit.text[caret..]);
+                text_box = text_box.child(display_text);
+            }
+
+            root = root.child(text_box);
         }
 
         // Pixel dimension ruler badge with breathing room above top-left handle.

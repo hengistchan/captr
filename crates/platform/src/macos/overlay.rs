@@ -4,8 +4,9 @@ use captr_core::coords::{LogicalRect, appkit_rect_to_top_left, top_left_rect_to_
 use captr_core::settings::{CaptureHotkeyPreset, ResolvedLanguage};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
-    NSColor, NSFloatingWindowLevel, NSPanel, NSScreen, NSScreenSaverWindowLevel, NSView,
-    NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSApplication, NSColor, NSFloatingWindowLevel, NSPanel, NSScreen, NSScreenSaverWindowLevel,
+    NSStatusWindowLevel, NSView, NSWindowAnimationBehavior, NSWindowCollectionBehavior,
+    NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use raw_window_handle::RawWindowHandle;
@@ -227,6 +228,55 @@ impl WindowOverlayExt for MacWindowOverlayExt {
 
     fn set_capture_escape_enabled(&self, enabled: bool) -> Result<(), PlatformError> {
         crate::macos::set_capture_escape_hotkey_enabled(enabled)
+    }
+
+    fn set_text_input_mode(
+        &self,
+        handle: RawWindowHandle,
+        enabled: bool,
+    ) -> Result<(), PlatformError> {
+        let mtm = MainThreadMarker::new().ok_or(PlatformError::NotMainThread)?;
+        let RawWindowHandle::AppKit(appkit) = handle else {
+            return Err(PlatformError::InvalidWindowHandle);
+        };
+        // SAFETY: `ns_view` is a valid live `NSView` on the main thread.
+        let ns_view = unsafe { &*appkit.ns_view.as_ptr().cast::<NSView>() };
+        let Some(window) = ns_view.window() else {
+            return Ok(());
+        };
+
+        if enabled {
+            // Temporarily drop `NonactivatingPanel` and activate Captr so macOS
+            // routes input-source switches (Caps Lock / Ctrl+Space / Globe) to
+            // this overlay's `NSTextInputContext`. Lower the level to just above
+            // the menu bar / status bar (`NSStatusWindowLevel + 1`) so the system
+            // IME candidate bar and input-source HUD render above the overlay.
+            let desired_mask = NSWindowStyleMask::Borderless;
+            if window.styleMask() != desired_mask {
+                window.setStyleMask(desired_mask);
+            }
+            window.setLevel(NSStatusWindowLevel + 1);
+            let app = NSApplication::sharedApplication(mtm);
+            app.activate();
+            window.makeFirstResponder(Some(ns_view));
+            window.makeKeyAndOrderFront(None);
+        } else {
+            let desired_mask =
+                NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
+            if window.styleMask() != desired_mask {
+                window.setStyleMask(desired_mask);
+            }
+            if let Some(panel) = window.downcast_ref::<NSPanel>() {
+                panel.setBecomesKeyOnlyIfNeeded(false);
+            }
+            window.setLevel(NSScreenSaverWindowLevel);
+            window.makeFirstResponder(Some(ns_view));
+            if window.isVisible() {
+                window.makeKeyAndOrderFront(None);
+            }
+        }
+
+        Ok(())
     }
 
     fn set_capture_hotkey(&self, preset: CaptureHotkeyPreset) -> Result<(), PlatformError> {
