@@ -141,6 +141,7 @@ impl WindowOverlayExt for MacWindowOverlayExt {
                         window.setFrame_display(ns_frame, true);
                     }
                 }
+                window.invalidateShadow();
 
                 if click_through {
                     window.orderFrontRegardless();
