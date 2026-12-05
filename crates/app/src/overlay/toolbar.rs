@@ -54,6 +54,7 @@ pub fn render_inline_toolbar(
     selection: LogicalRect,
     display_size: LogicalSize,
     active_tool: AnnotationTool,
+    selected_shape_tool: Option<AnnotationTool>,
     style: AnnotationStyle,
     can_undo: bool,
     can_redo: bool,
@@ -65,9 +66,14 @@ pub fn render_inline_toolbar(
     cx: &mut Context<CaptureOverlayView>,
 ) -> impl IntoElement {
     let t = strings(lang);
+    let subbar_tool = if active_tool == AnnotationTool::Select {
+        selected_shape_tool.unwrap_or(AnnotationTool::Select)
+    } else {
+        active_tool
+    };
     let show_style_subbar = !ocr_active
         && matches!(
-            active_tool,
+            subbar_tool,
             AnnotationTool::Rectangle
                 | AnnotationTool::Ellipse
                 | AnnotationTool::Line
@@ -78,7 +84,7 @@ pub fn render_inline_toolbar(
                 | AnnotationTool::Text
         );
     let show_fill_modes = matches!(
-        active_tool,
+        subbar_tool,
         AnnotationTool::Rectangle | AnnotationTool::Ellipse
     );
     let show_mosaic_subbar = !ocr_active && active_tool == AnnotationTool::Mosaic;
@@ -351,8 +357,8 @@ pub fn render_inline_toolbar(
     let size_ids = ["size-dot-s", "size-dot-m", "size-dot-l"];
 
     let subbar_el = if show_style_subbar {
-        let is_highlighter = active_tool == AnnotationTool::Highlighter;
-        let is_text = active_tool == AnnotationTool::Text;
+        let is_highlighter = subbar_tool == AnnotationTool::Highlighter;
+        let is_text = subbar_tool == AnnotationTool::Text;
         let active_tier = if is_highlighter {
             highlighter_width_tier(style.highlighter_width)
         } else if is_text {

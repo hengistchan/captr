@@ -23,8 +23,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use captr_core::annotation::{
-    AnnotationShape, AnnotationStack, AnnotationStyle, AnnotationTool, MosaicDrawMode, MosaicStyle,
-    ShapeFillMode, composite_annotations, compute_loupe_layout, contrasting_ink,
+    AnnotationHandle, AnnotationShape, AnnotationStack, AnnotationStyle, AnnotationTool,
+    MosaicDrawMode, MosaicStyle, ShapeFillMode, composite_annotations, compute_loupe_layout,
+    contrasting_ink,
 };
 use captr_core::capture::{CapturePhase, CaptureSessionState, HANDLE_HIT_RADIUS};
 use captr_core::coords::{
@@ -48,7 +49,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use self::canvas::{
     build_loupe_render_image, build_render_image, pack_rgba, paint_annotations,
-    paint_dimmed_mask_and_guides, paint_ocr_layer,
+    paint_dimmed_mask_and_guides, paint_ocr_layer, paint_selected_annotation_overlay,
 };
 use self::registry::OverlayWindowRegistry;
 use self::toolbar::render_inline_toolbar;
@@ -62,6 +63,16 @@ const TOAST_AUTO_DISMISS_MS: u64 = 1_800;
 const TOOLTIP_HOVER_DELAY_MS: u64 = 320;
 const UI_ELEMENT_PROBE_INTERVAL: Duration = Duration::from_millis(32);
 const BLUR_PREVIEW_THROTTLE: Duration = Duration::from_millis(16);
+const ANNOTATION_HIT_TOLERANCE: f64 = 7.0;
+
+/// Active drag state when moving a selected annotation or one of its endpoints.
+#[derive(Debug, Clone, Copy)]
+struct AnnotationDrag {
+    index: usize,
+    handle: AnnotationHandle,
+    last_pos: LogicalPoint,
+    snapshot_taken: bool,
+}
 
 /// In-progress inline text annotation being typed directly on the overlay,
 /// with full UTF-16 caret/selection and IME marked-text tracking.
@@ -72,6 +83,8 @@ struct ActiveTextEdit {
     selected_range: Range<usize>,
     /// UTF-8 byte range of active IME pre-edit (marked) text, if any.
     marked_range: Option<Range<usize>>,
+    /// Index in `AnnotationStack` when re-editing an existing committed `Text` shape.
+    editing_index: Option<usize>,
 }
 
 impl ActiveTextEdit {
@@ -81,6 +94,18 @@ impl ActiveTextEdit {
             text: String::new(),
             selected_range: 0..0,
             marked_range: None,
+            editing_index: None,
+        }
+    }
+
+    fn edit_existing(index: usize, position: LogicalPoint, text: String) -> Self {
+        let end = text.len();
+        Self {
+            position,
+            text,
+            selected_range: end..end,
+            marked_range: None,
+            editing_index: Some(index),
         }
     }
 
@@ -186,6 +211,9 @@ pub struct CaptureOverlayView {
     draft_origin: Option<LogicalPoint>,
     draft_brush_points: Vec<LogicalPoint>,
     draft_shape: Option<AnnotationShape>,
+    selected_annotation: Option<usize>,
+    annotation_drag: Option<AnnotationDrag>,
+    hovered_annotation_hit: Option<(usize, AnnotationHandle)>,
     active_text_edit: Option<ActiveTextEdit>,
     raw_handle: Option<RawWindowHandle>,
     text_input_mode_active: bool,
@@ -260,6 +288,9 @@ impl CaptureOverlayView {
             draft_origin: None,
             draft_brush_points: Vec::new(),
             draft_shape: None,
+            selected_annotation: None,
+            annotation_drag: None,
+            hovered_annotation_hit: None,
             active_text_edit: None,
             raw_handle,
             text_input_mode_active: false,
@@ -336,6 +367,9 @@ impl CaptureOverlayView {
         self.draft_origin = None;
         self.draft_brush_points.clear();
         self.draft_shape = None;
+        self.selected_annotation = None;
+        self.annotation_drag = None;
+        self.hovered_annotation_hit = None;
         self.active_text_edit = None;
         self.exit_text_input_mode(false);
         self.blur_preview_seq = self.blur_preview_seq.wrapping_add(1);
@@ -370,12 +404,14 @@ impl CaptureOverlayView {
     }
 
     fn refresh_vector_shapes_cache(&mut self) {
+        let editing_index = self.active_text_edit.as_ref().and_then(|e| e.editing_index);
         let mut shapes: Vec<AnnotationShape> = self
             .annotations
             .items()
             .iter()
-            .filter(|s| !Self::is_mosaic_or_blur(s))
-            .cloned()
+            .enumerate()
+            .filter(|(idx, s)| !Self::is_mosaic_or_blur(s) && editing_index != Some(*idx))
+            .map(|(_, s)| s.clone())
             .collect();
         if let Some(draft) = &self.draft_shape
             && !Self::is_mosaic_or_blur(draft)
@@ -413,7 +449,23 @@ impl CaptureOverlayView {
             return false;
         };
         self.exit_text_input_mode(true);
-        if !edit.text.trim().is_empty() {
+        if let Some(idx) = edit.editing_index {
+            if edit.text.trim().is_empty() {
+                self.annotations.remove(idx);
+            } else {
+                self.annotations.snapshot_for_edit();
+                if let Some(slot) = self.annotations.get_mut(idx) {
+                    *slot = AnnotationShape::Text {
+                        position: edit.position,
+                        text: edit.text,
+                        color: self.style.color,
+                        font_size: self.style.font_size,
+                    };
+                }
+            }
+            self.ocr_layer = None;
+            self.refresh_vector_shapes_cache();
+        } else if !edit.text.trim().is_empty() {
             self.annotations.push(AnnotationShape::Text {
                 position: edit.position,
                 text: edit.text,
@@ -429,6 +481,9 @@ impl CaptureOverlayView {
     /// Toggles an inline annotation tool on or off (returns to `Select` when clicked again).
     pub fn toggle_tool(&mut self, tool: AnnotationTool, cx: &mut Context<Self>) {
         self.commit_active_text_edit();
+        self.selected_annotation = None;
+        self.annotation_drag = None;
+        self.hovered_annotation_hit = None;
         if self.active_tool == tool {
             self.active_tool = AnnotationTool::Select;
         } else {
@@ -631,38 +686,75 @@ impl CaptureOverlayView {
         .detach();
     }
 
+    fn mutate_selected_annotation(
+        &mut self,
+        f: impl FnOnce(&mut AnnotationShape) -> bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_tool != AnnotationTool::Select {
+            return;
+        }
+        let Some(idx) = self.selected_annotation else {
+            return;
+        };
+        let Some(mut updated) = self.annotations.get(idx).cloned() else {
+            return;
+        };
+        if !f(&mut updated) {
+            return;
+        }
+        let is_mosaic = Self::is_mosaic_or_blur(&updated);
+        self.annotations.snapshot_for_edit();
+        if let Some(slot) = self.annotations.get_mut(idx) {
+            *slot = updated;
+        }
+        self.ocr_layer = None;
+        self.refresh_vector_shapes_cache();
+        if is_mosaic {
+            self.rebuild_blur_preview(true, cx);
+        }
+    }
+
     pub(super) fn set_color(&mut self, color: RgbaColor, cx: &mut Context<Self>) {
         self.style.color = color;
+        self.mutate_selected_annotation(|s| s.set_color(color), cx);
         self.persist_annotation_style();
         cx.notify();
     }
 
     pub(super) fn set_stroke_width(&mut self, width: f64, cx: &mut Context<Self>) {
         self.style.stroke_width = width;
+        self.mutate_selected_annotation(|s| s.set_stroke_width(width), cx);
         self.persist_annotation_style();
         cx.notify();
     }
 
     pub(super) fn set_highlighter_width(&mut self, width: f64, cx: &mut Context<Self>) {
         self.style.highlighter_width = width;
+        self.mutate_selected_annotation(|s| s.set_highlighter_width(width), cx);
         self.persist_annotation_style();
         cx.notify();
     }
 
     pub(super) fn set_font_size(&mut self, font_size: f64, cx: &mut Context<Self>) {
         self.style.font_size = font_size;
+        self.mutate_selected_annotation(|s| s.set_font_size(font_size), cx);
         self.persist_annotation_style();
         cx.notify();
     }
 
     pub(super) fn set_fill_mode(&mut self, mode: ShapeFillMode, cx: &mut Context<Self>) {
         self.style.fill_mode = mode;
+        self.mutate_selected_annotation(|s| s.set_fill_mode(mode), cx);
         self.persist_annotation_style();
         cx.notify();
     }
 
     pub(super) fn undo(&mut self, cx: &mut Context<Self>) {
         if self.annotations.undo() {
+            self.selected_annotation = None;
+            self.annotation_drag = None;
+            self.hovered_annotation_hit = None;
             self.ocr_layer = None;
             self.refresh_vector_shapes_cache();
             self.rebuild_blur_preview(true, cx);
@@ -672,6 +764,9 @@ impl CaptureOverlayView {
 
     pub(super) fn redo(&mut self, cx: &mut Context<Self>) {
         if self.annotations.redo() {
+            self.selected_annotation = None;
+            self.annotation_drag = None;
+            self.hovered_annotation_hit = None;
             self.ocr_layer = None;
             self.refresh_vector_shapes_cache();
             self.rebuild_blur_preview(true, cx);
@@ -702,6 +797,9 @@ impl CaptureOverlayView {
         };
 
         self.active_tool = AnnotationTool::Select;
+        self.selected_annotation = None;
+        self.annotation_drag = None;
+        self.hovered_annotation_hit = None;
         self.draft_origin = None;
         self.draft_shape = None;
         self.refresh_vector_shapes_cache();
@@ -1065,6 +1163,36 @@ impl CaptureOverlayView {
             return;
         }
 
+        if let Some(mut drag) = self.annotation_drag {
+            let dx = pos.x - drag.last_pos.x;
+            let dy = pos.y - drag.last_pos.y;
+            if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                if !drag.snapshot_taken {
+                    self.annotations.snapshot_for_edit();
+                    drag.snapshot_taken = true;
+                }
+                drag.last_pos = pos;
+                let mut is_mosaic = false;
+                if let Some(shape) = self.annotations.get_mut(drag.index) {
+                    match drag.handle {
+                        AnnotationHandle::Body => shape.translate(dx, dy),
+                        AnnotationHandle::Start | AnnotationHandle::End => {
+                            shape.set_endpoint(drag.handle, pos);
+                        }
+                    }
+                    is_mosaic = Self::is_mosaic_or_blur(shape);
+                }
+                self.annotation_drag = Some(drag);
+                if is_mosaic {
+                    self.rebuild_blur_preview(false, cx);
+                } else {
+                    self.refresh_vector_shapes_cache();
+                }
+                cx.notify();
+            }
+            return;
+        }
+
         if !self.draft_brush_points.is_empty() {
             if let Some(last) = self.draft_brush_points.last() {
                 let dist = ((pos.x - last.x).powi(2) + (pos.y - last.y).powi(2)).sqrt();
@@ -1108,20 +1236,27 @@ impl CaptureOverlayView {
         }
 
         // Fast path: when selection is locked and user is merely moving the
-        // pointer without dragging, only repaint when the hovered selection
-        // region (resize handle / interior / outside) changes to update the cursor.
+        // pointer without dragging, only repaint when the hovered annotation or
+        // selection region changes to update the cursor.
         if self.session.phase() == CapturePhase::Selected {
-            let next_hit = if self.active_tool == AnnotationTool::Select && !self.ocr_active {
-                self.session
+            let (next_ann_hit, next_hit) = if self.active_tool == AnnotationTool::Select
+                && !self.ocr_active
+            {
+                let ann_hit = self.annotations.hit_test(pos, ANNOTATION_HIT_TOLERANCE);
+                let sel_hit = self
+                    .session
                     .selection()
                     .map_or(SelectionHit::Outside, |sel| {
                         sel.hit_test(pos, HANDLE_HIT_RADIUS)
-                    })
+                    });
+                (ann_hit, sel_hit)
             } else {
-                SelectionHit::Outside
+                (None, SelectionHit::Outside)
             };
-            if next_hit != self.hovered_selection_hit {
+            if next_hit != self.hovered_selection_hit || next_ann_hit != self.hovered_annotation_hit
+            {
                 self.hovered_selection_hit = next_hit;
+                self.hovered_annotation_hit = next_ann_hit;
                 cx.notify();
             }
             return;
@@ -1247,6 +1382,50 @@ impl CaptureOverlayView {
             return;
         }
 
+        if self.session.phase() == CapturePhase::Selected
+            && self.active_tool == AnnotationTool::Select
+            && !self.ocr_active
+        {
+            if self.active_text_edit.is_some() {
+                self.commit_active_text_edit();
+                cx.notify();
+                return;
+            }
+            if let Some((idx, handle)) = self.annotations.hit_test(pos, ANNOTATION_HIT_TOLERANCE) {
+                if event.click_count >= 2
+                    && let Some(AnnotationShape::Text {
+                        position,
+                        text,
+                        color,
+                        font_size,
+                    }) = self.annotations.get(idx).cloned()
+                {
+                    self.style.color = color;
+                    self.style.font_size = font_size;
+                    self.selected_annotation = None;
+                    self.annotation_drag = None;
+                    self.hovered_annotation_hit = None;
+                    self.active_text_edit =
+                        Some(ActiveTextEdit::edit_existing(idx, position, text));
+                    self.refresh_vector_shapes_cache();
+                    self.enter_text_input_mode(cx);
+                    cx.notify();
+                    return;
+                }
+                self.selected_annotation = Some(idx);
+                self.annotation_drag = Some(AnnotationDrag {
+                    index: idx,
+                    handle,
+                    last_pos: pos,
+                    snapshot_taken: false,
+                });
+                cx.notify();
+                return;
+            }
+            self.selected_annotation = None;
+            self.annotation_drag = None;
+        }
+
         self.ocr_layer = None;
         self.ocr_active = false;
         self.retire_blur_preview();
@@ -1267,6 +1446,21 @@ impl CaptureOverlayView {
             && let Some(layer) = &mut self.ocr_layer
             && Arc::make_mut(layer).on_pointer_up(pos)
         {
+            cx.notify();
+            return;
+        }
+
+        if let Some(drag) = self.annotation_drag.take() {
+            if drag.snapshot_taken {
+                self.ocr_layer = None;
+                if self
+                    .annotations
+                    .get(drag.index)
+                    .is_some_and(Self::is_mosaic_or_blur)
+                {
+                    self.rebuild_blur_preview(true, cx);
+                }
+            }
             cx.notify();
             return;
         }
@@ -1315,6 +1509,11 @@ impl CaptureOverlayView {
     /// overlay session itself should be dismissed.
     pub fn handle_escape_submode(&mut self, cx: &mut Context<Self>) -> bool {
         if self.commit_active_text_edit() {
+            cx.notify();
+            return true;
+        }
+        if self.selected_annotation.take().is_some() {
+            self.annotation_drag = None;
             cx.notify();
             return true;
         }
@@ -1412,6 +1611,20 @@ impl CaptureOverlayView {
             "escape" => {
                 if !self.handle_escape_submode(cx) {
                     self.close_session(cx);
+                }
+            }
+            "backspace" | "delete" if self.selected_annotation.is_some() => {
+                if let Some(idx) = self.selected_annotation.take() {
+                    self.annotation_drag = None;
+                    self.hovered_annotation_hit = None;
+                    if let Some(removed) = self.annotations.remove(idx) {
+                        self.ocr_layer = None;
+                        self.refresh_vector_shapes_cache();
+                        if Self::is_mosaic_or_blur(&removed) {
+                            self.rebuild_blur_preview(true, cx);
+                        }
+                        cx.notify();
+                    }
                 }
             }
             "z" if cmd && shift => self.redo(cx),
@@ -1862,6 +2075,10 @@ impl Render for CaptureOverlayView {
         };
 
         let all_shapes = Arc::clone(&self.cached_vector_shapes);
+        let selected_shape_for_canvas = self
+            .selected_annotation
+            .and_then(|idx| self.annotations.get(idx))
+            .cloned();
         let ocr_for_canvas = if self.ocr_active {
             self.ocr_layer.clone()
         } else {
@@ -1875,6 +2092,9 @@ impl Render for CaptureOverlayView {
                     paint_annotations(bounds, &all_shapes, window);
                 }
                 paint_dimmed_mask_and_guides(bounds, highlight, is_selected, show_handles, window);
+                if let Some(selected_shape) = &selected_shape_for_canvas {
+                    paint_selected_annotation_overlay(bounds, selected_shape, window);
+                }
                 if let Some(ocr) = &ocr_for_canvas {
                     paint_ocr_layer(bounds, ocr, window);
                 }
@@ -1889,6 +2109,8 @@ impl Render for CaptureOverlayView {
             self.session.phase(),
             self.active_tool,
             self.hovered_selection_hit,
+            self.annotation_drag.map(|d| d.handle),
+            self.hovered_annotation_hit.map(|(_, h)| h),
         );
         let mut root = div()
             .id("captr-overlay-root")
@@ -2164,11 +2386,21 @@ impl Render for CaptureOverlayView {
                 .hover_tip_visible
                 .then_some(self.hovered_toolbar_btn)
                 .flatten();
+            let selected_shape = self
+                .selected_annotation
+                .and_then(|idx| self.annotations.get(idx));
+            let selected_shape_tool = selected_shape.map(AnnotationShape::tool_kind);
+            let toolbar_style = if self.active_tool == AnnotationTool::Select {
+                selected_shape.map_or(self.style, |s| s.overlay_style(self.style))
+            } else {
+                self.style
+            };
             root = root.child(render_inline_toolbar(
                 sel.rect(),
                 display_size,
                 self.active_tool,
-                self.style,
+                selected_shape_tool,
+                toolbar_style,
                 self.annotations.can_undo(),
                 self.annotations.can_redo(),
                 self.ocr_active,
@@ -2213,9 +2445,17 @@ fn resolve_overlay_cursor(
     phase: CapturePhase,
     active_tool: AnnotationTool,
     hovered_hit: SelectionHit,
+    dragging_annotation_handle: Option<AnnotationHandle>,
+    hovered_annotation_handle: Option<AnnotationHandle>,
 ) -> CursorStyle {
     if ocr_active {
         return CursorStyle::IBeam;
+    }
+    if let Some(handle) = dragging_annotation_handle {
+        return match handle {
+            AnnotationHandle::Body => CursorStyle::ClosedHand,
+            AnnotationHandle::Start | AnnotationHandle::End => CursorStyle::Crosshair,
+        };
     }
     match phase {
         CapturePhase::HoverSnap | CapturePhase::DraggingNew { .. } => CursorStyle::Crosshair,
@@ -2226,6 +2466,11 @@ fn resolve_overlay_cursor(
                 CursorStyle::IBeam
             } else if active_tool != AnnotationTool::Select {
                 CursorStyle::Crosshair
+            } else if let Some(handle) = hovered_annotation_handle {
+                match handle {
+                    AnnotationHandle::Body => CursorStyle::OpenHand,
+                    AnnotationHandle::Start | AnnotationHandle::End => CursorStyle::PointingHand,
+                }
             } else {
                 match hovered_hit {
                     SelectionHit::Handle(handle) => resize_handle_cursor(handle),

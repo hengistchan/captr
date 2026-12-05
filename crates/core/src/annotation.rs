@@ -310,11 +310,594 @@ pub enum AnnotationShape {
     },
 }
 
-/// Command-pattern undo/redo stack for vector annotations.
+/// Interactive hit target on an existing committed [`AnnotationShape`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnnotationHandle {
+    /// Whole-shape body (dragging translates the entire annotation).
+    Body,
+    /// Start / tail endpoint (`Arrow`, `Line`) or badge center (`Numbered`).
+    Start,
+    /// End / tip endpoint (`Arrow`, `Line`, or `Numbered` leader tip).
+    End,
+}
+
+impl AnnotationShape {
+    /// Returns the corresponding [`AnnotationTool`] for this shape.
+    #[must_use]
+    pub const fn tool_kind(&self) -> AnnotationTool {
+        match self {
+            Self::Rectangle { .. } => AnnotationTool::Rectangle,
+            Self::Ellipse { .. } => AnnotationTool::Ellipse,
+            Self::Line { .. } => AnnotationTool::Line,
+            Self::Arrow { .. } => AnnotationTool::Arrow,
+            Self::Freehand { .. } => AnnotationTool::Pen,
+            Self::Highlighter { .. } => AnnotationTool::Highlighter,
+            Self::Numbered { .. } => AnnotationTool::Numbered,
+            Self::Text { .. } => AnnotationTool::Text,
+            Self::Mosaic { .. }
+            | Self::MosaicBrush { .. }
+            | Self::BlurRect { .. }
+            | Self::BlurBrush { .. } => AnnotationTool::Mosaic,
+        }
+    }
+
+    /// Returns an axis-aligned display-local bounding box for selection chrome
+    /// and coarse hit-testing.
+    #[must_use]
+    pub fn bounding_box(&self) -> Option<LogicalRect> {
+        match self {
+            Self::Arrow {
+                start,
+                end,
+                stroke_width,
+                ..
+            }
+            | Self::Line {
+                start,
+                end,
+                stroke_width,
+                ..
+            } => {
+                let pad = (*stroke_width * 0.5 + 4.0).max(5.0);
+                let min_x = start.x.min(end.x) - pad;
+                let min_y = start.y.min(end.y) - pad;
+                let max_x = start.x.max(end.x) + pad;
+                let max_y = start.y.max(end.y) + pad;
+                Some(LogicalRect::new(min_x, min_y, max_x - min_x, max_y - min_y))
+            }
+            Self::Rectangle { rect, .. }
+            | Self::Ellipse { rect, .. }
+            | Self::Mosaic { rect, .. }
+            | Self::BlurRect { rect, .. } => Some(*rect),
+            Self::Freehand {
+                points,
+                stroke_width,
+                ..
+            }
+            | Self::Highlighter {
+                points,
+                stroke_width,
+                ..
+            } => polyline_bounds(points, (*stroke_width * 0.5).max(3.0)),
+            Self::MosaicBrush { points, radius, .. } | Self::BlurBrush { points, radius } => {
+                polyline_bounds(points, (*radius).max(4.0))
+            }
+            Self::Numbered {
+                center,
+                target,
+                radius,
+                ..
+            } => {
+                let mut min_x = center.x - *radius;
+                let mut min_y = center.y - *radius;
+                let mut max_x = center.x + *radius;
+                let mut max_y = center.y + *radius;
+                if let Some(tip) = target {
+                    min_x = min_x.min(tip.x - 4.0);
+                    min_y = min_y.min(tip.y - 4.0);
+                    max_x = max_x.max(tip.x + 4.0);
+                    max_y = max_y.max(tip.y + 4.0);
+                }
+                Some(LogicalRect::new(min_x, min_y, max_x - min_x, max_y - min_y))
+            }
+            Self::Text {
+                position,
+                text,
+                font_size,
+                ..
+            } => {
+                let mut max_w = *font_size;
+                let mut line_count = 0usize;
+                for line in text.split('\n') {
+                    line_count += 1;
+                    let w: f64 = line
+                        .chars()
+                        .map(|ch| {
+                            if ch.is_ascii() {
+                                *font_size * 0.62
+                            } else {
+                                *font_size * 1.02
+                            }
+                        })
+                        .sum();
+                    max_w = max_w.max(w);
+                }
+                let lines = line_count.max(1) as f64;
+                Some(LogicalRect::new(
+                    position.x,
+                    position.y,
+                    max_w.max(20.0),
+                    (lines * (*font_size) * 1.35).max(*font_size + 4.0),
+                ))
+            }
+        }
+    }
+
+    /// Returns draggable endpoint handles (`Start` / `End`) for shapes that
+    /// support endpoint repositioning (`Arrow`, `Line`, `Numbered` with leader).
+    #[must_use]
+    pub fn endpoint_handles(&self) -> Vec<(AnnotationHandle, LogicalPoint)> {
+        match self {
+            Self::Arrow { start, end, .. } | Self::Line { start, end, .. } => {
+                vec![
+                    (AnnotationHandle::Start, *start),
+                    (AnnotationHandle::End, *end),
+                ]
+            }
+            Self::Numbered {
+                center,
+                target: Some(tip),
+                ..
+            } => vec![
+                (AnnotationHandle::Start, *center),
+                (AnnotationHandle::End, *tip),
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Hit-tests `pt` against this annotation within `tolerance` logical points.
+    ///
+    /// Endpoint handles take priority over whole-shape body hits.
+    #[must_use]
+    pub fn hit_test(&self, pt: LogicalPoint, tolerance: f64) -> Option<AnnotationHandle> {
+        let handle_tol = tolerance.max(8.0);
+        for (handle, anchor) in self.endpoint_handles() {
+            if point_distance(pt, anchor) <= handle_tol {
+                return Some(handle);
+            }
+        }
+
+        match self {
+            Self::Arrow {
+                start,
+                end,
+                stroke_width,
+                ..
+            }
+            | Self::Line {
+                start,
+                end,
+                stroke_width,
+                ..
+            } => {
+                let d = point_to_segment_distance(pt, *start, *end);
+                (d <= (*stroke_width * 0.5 + tolerance).max(6.0)).then_some(AnnotationHandle::Body)
+            }
+            Self::Rectangle {
+                rect,
+                stroke_width,
+                fill_mode,
+                ..
+            } => {
+                let edge_tol = (*stroke_width * 0.5 + tolerance).max(6.0);
+                let expanded = LogicalRect::new(
+                    rect.x - edge_tol,
+                    rect.y - edge_tol,
+                    rect.width + edge_tol * 2.0,
+                    rect.height + edge_tol * 2.0,
+                );
+                if !expanded.contains_point(pt) {
+                    return None;
+                }
+                if *fill_mode != ShapeFillMode::None {
+                    return Some(AnnotationHandle::Body);
+                }
+                let inner_w = rect.width - edge_tol * 2.0;
+                let inner_h = rect.height - edge_tol * 2.0;
+                if inner_w > 0.0 && inner_h > 0.0 {
+                    let inner = LogicalRect::new(
+                        rect.x + edge_tol,
+                        rect.y + edge_tol,
+                        inner_w,
+                        inner_h,
+                    );
+                    if inner.contains_point(pt) {
+                        return None;
+                    }
+                }
+                Some(AnnotationHandle::Body)
+            }
+            Self::Ellipse {
+                rect,
+                stroke_width,
+                fill_mode,
+                ..
+            } => {
+                let rx = rect.width * 0.5;
+                let ry = rect.height * 0.5;
+                if rx < 0.5 || ry < 0.5 {
+                    return None;
+                }
+                let cx = rect.x + rx;
+                let cy = rect.y + ry;
+                let dx = pt.x - cx;
+                let dy = pt.y - cy;
+                let edge_tol = (*stroke_width * 0.5 + tolerance).max(6.0);
+                let outer_norm = ((dx / (rx + edge_tol)).powi(2) + (dy / (ry + edge_tol)).powi(2))
+                    .sqrt();
+                if outer_norm > 1.0 {
+                    return None;
+                }
+                if *fill_mode != ShapeFillMode::None {
+                    return Some(AnnotationHandle::Body);
+                }
+                let inner_rx = rx - edge_tol;
+                let inner_ry = ry - edge_tol;
+                if inner_rx > 0.5 && inner_ry > 0.5 {
+                    let inner_norm =
+                        ((dx / inner_rx).powi(2) + (dy / inner_ry).powi(2)).sqrt();
+                    if inner_norm < 1.0 {
+                        return None;
+                    }
+                }
+                Some(AnnotationHandle::Body)
+            }
+            Self::Freehand {
+                points,
+                stroke_width,
+                ..
+            }
+            | Self::Highlighter {
+                points,
+                stroke_width,
+                ..
+            } => {
+                if points.is_empty() {
+                    return None;
+                }
+                let pts: Vec<(f64, f64)> = points.iter().map(|p| (p.x, p.y)).collect();
+                let d = min_distance_to_polyline(pt.x, pt.y, &pts);
+                (d <= (*stroke_width * 0.5 + tolerance).max(6.0)).then_some(AnnotationHandle::Body)
+            }
+            Self::MosaicBrush { points, radius, .. } | Self::BlurBrush { points, radius } => {
+                if points.is_empty() {
+                    return None;
+                }
+                let pts: Vec<(f64, f64)> = points.iter().map(|p| (p.x, p.y)).collect();
+                let d = min_distance_to_polyline(pt.x, pt.y, &pts);
+                (d <= (*radius + tolerance * 0.5).max(6.0)).then_some(AnnotationHandle::Body)
+            }
+            Self::Numbered {
+                center,
+                target,
+                radius,
+                ..
+            } => {
+                if point_distance(pt, *center) <= *radius + tolerance.max(4.0) {
+                    return Some(AnnotationHandle::Body);
+                }
+                if let Some(tip) = target
+                    && point_to_segment_distance(pt, *center, *tip) <= tolerance.max(6.0)
+                {
+                    return Some(AnnotationHandle::Body);
+                }
+                None
+            }
+            Self::Text { .. } => {
+                let b = self.bounding_box()?;
+                let pad = tolerance.max(4.0);
+                let hit = LogicalRect::new(
+                    b.x - pad,
+                    b.y - pad,
+                    b.width + pad * 2.0,
+                    b.height + pad * 2.0,
+                );
+                hit.contains_point(pt).then_some(AnnotationHandle::Body)
+            }
+            Self::Mosaic { rect, .. } | Self::BlurRect { rect, .. } => {
+                let pad = tolerance.min(4.0);
+                let hit = LogicalRect::new(
+                    rect.x - pad,
+                    rect.y - pad,
+                    rect.width + pad * 2.0,
+                    rect.height + pad * 2.0,
+                );
+                hit.contains_point(pt).then_some(AnnotationHandle::Body)
+            }
+        }
+    }
+
+    /// Translates this annotation by `(dx, dy)` in display-local logical points.
+    pub fn translate(&mut self, dx: f64, dy: f64) {
+        match self {
+            Self::Arrow { start, end, .. } | Self::Line { start, end, .. } => {
+                start.x += dx;
+                start.y += dy;
+                end.x += dx;
+                end.y += dy;
+            }
+            Self::Rectangle { rect, .. }
+            | Self::Ellipse { rect, .. }
+            | Self::Mosaic { rect, .. }
+            | Self::BlurRect { rect, .. } => {
+                rect.x += dx;
+                rect.y += dy;
+            }
+            Self::Freehand { points, .. }
+            | Self::Highlighter { points, .. }
+            | Self::MosaicBrush { points, .. }
+            | Self::BlurBrush { points, .. } => {
+                for p in points {
+                    p.x += dx;
+                    p.y += dy;
+                }
+            }
+            Self::Numbered { center, target, .. } => {
+                center.x += dx;
+                center.y += dy;
+                if let Some(tip) = target {
+                    tip.x += dx;
+                    tip.y += dy;
+                }
+            }
+            Self::Text { position, .. } => {
+                position.x += dx;
+                position.y += dy;
+            }
+        }
+    }
+
+    /// Repositions a single endpoint handle (`Start` or `End`) to `pt`.
+    pub fn set_endpoint(&mut self, handle: AnnotationHandle, pt: LogicalPoint) -> bool {
+        match (self, handle) {
+            (Self::Arrow { start, .. } | Self::Line { start, .. }, AnnotationHandle::Start) => {
+                *start = pt;
+                true
+            }
+            (Self::Arrow { end, .. } | Self::Line { end, .. }, AnnotationHandle::End) => {
+                *end = pt;
+                true
+            }
+            (Self::Numbered { center, .. }, AnnotationHandle::Start) => {
+                *center = pt;
+                true
+            }
+            (Self::Numbered { target, .. }, AnnotationHandle::End) => {
+                *target = Some(pt);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Updates this annotation's color, returning `true` if applicable.
+    pub fn set_color(&mut self, new_color: RgbaColor) -> bool {
+        match self {
+            Self::Arrow { color, .. }
+            | Self::Line { color, .. }
+            | Self::Rectangle { color, .. }
+            | Self::Ellipse { color, .. }
+            | Self::Freehand { color, .. }
+            | Self::Highlighter { color, .. }
+            | Self::Numbered { color, .. }
+            | Self::Text { color, .. } => {
+                *color = new_color;
+                true
+            }
+            Self::Mosaic { .. }
+            | Self::MosaicBrush { .. }
+            | Self::BlurRect { .. }
+            | Self::BlurBrush { .. } => false,
+        }
+    }
+
+    /// Updates this annotation's stroke width (or numbered badge radius), returning `true` if applicable.
+    pub fn set_stroke_width(&mut self, width: f64) -> bool {
+        match self {
+            Self::Arrow { stroke_width, .. }
+            | Self::Line { stroke_width, .. }
+            | Self::Rectangle { stroke_width, .. }
+            | Self::Ellipse { stroke_width, .. }
+            | Self::Freehand { stroke_width, .. } => {
+                *stroke_width = width;
+                true
+            }
+            Self::Numbered { radius, .. } => {
+                *radius = if width < 2.5 {
+                    11.0
+                } else if width < 4.5 {
+                    13.0
+                } else {
+                    16.0
+                };
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Updates a highlighter's stroke width, returning `true` if applicable.
+    pub fn set_highlighter_width(&mut self, width: f64) -> bool {
+        if let Self::Highlighter { stroke_width, .. } = self {
+            *stroke_width = width;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Updates a text annotation's font size, returning `true` if applicable.
+    pub fn set_font_size(&mut self, size: f64) -> bool {
+        if let Self::Text { font_size, .. } = self {
+            *font_size = size;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Updates a closed shape's fill mode, returning `true` if applicable.
+    pub fn set_fill_mode(&mut self, mode: ShapeFillMode) -> bool {
+        match self {
+            Self::Rectangle { fill_mode, .. } | Self::Ellipse { fill_mode, .. } => {
+                *fill_mode = mode;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Produces an [`AnnotationStyle`] overlaid with this shape's own visual
+    /// attributes so the secondary toolbar reflects the selected shape.
+    #[must_use]
+    pub fn overlay_style(&self, base: AnnotationStyle) -> AnnotationStyle {
+        let mut style = base;
+        match self {
+            Self::Arrow {
+                color,
+                stroke_width,
+                ..
+            }
+            | Self::Line {
+                color,
+                stroke_width,
+                ..
+            }
+            | Self::Freehand {
+                color,
+                stroke_width,
+                ..
+            } => {
+                style.color = *color;
+                style.stroke_width = *stroke_width;
+            }
+            Self::Rectangle {
+                color,
+                stroke_width,
+                fill_mode,
+                ..
+            }
+            | Self::Ellipse {
+                color,
+                stroke_width,
+                fill_mode,
+                ..
+            } => {
+                style.color = *color;
+                style.stroke_width = *stroke_width;
+                style.fill_mode = *fill_mode;
+            }
+            Self::Highlighter {
+                color,
+                stroke_width,
+                ..
+            } => {
+                style.color = *color;
+                style.highlighter_width = *stroke_width;
+            }
+            Self::Numbered { color, radius, .. } => {
+                style.color = *color;
+                style.stroke_width = if *radius < 12.0 {
+                    2.0
+                } else if *radius < 15.0 {
+                    3.0
+                } else {
+                    5.0
+                };
+            }
+            Self::Text {
+                color, font_size, ..
+            } => {
+                style.color = *color;
+                style.font_size = *font_size;
+            }
+            Self::Mosaic { block_size, .. } => {
+                style.mosaic_style = MosaicStyle::Pixelate;
+                style.mosaic_draw_mode = MosaicDrawMode::Area;
+                style.mosaic_block_size = *block_size;
+            }
+            Self::MosaicBrush {
+                block_size, radius, ..
+            } => {
+                style.mosaic_style = MosaicStyle::Pixelate;
+                style.mosaic_draw_mode = MosaicDrawMode::Brush;
+                style.mosaic_block_size = *block_size;
+                style.brush_radius = *radius;
+            }
+            Self::BlurRect { blur_radius, .. } => {
+                style.mosaic_style = MosaicStyle::GaussianBlur;
+                style.mosaic_draw_mode = MosaicDrawMode::Area;
+                style.mosaic_block_size = *blur_radius;
+            }
+            Self::BlurBrush { radius, .. } => {
+                style.mosaic_style = MosaicStyle::GaussianBlur;
+                style.mosaic_draw_mode = MosaicDrawMode::Brush;
+                style.brush_radius = *radius;
+            }
+        }
+        style
+    }
+}
+
+fn polyline_bounds(points: &[LogicalPoint], pad: f64) -> Option<LogicalRect> {
+    if points.is_empty() {
+        return None;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for p in points {
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+    }
+    Some(LogicalRect::new(
+        min_x - pad,
+        min_y - pad,
+        (max_x - min_x) + pad * 2.0,
+        (max_y - min_y) + pad * 2.0,
+    ))
+}
+
+fn point_distance(a: LogicalPoint, b: LogicalPoint) -> f64 {
+    ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt()
+}
+
+fn point_to_segment_distance(p: LogicalPoint, a: LogicalPoint, b: LogicalPoint) -> f64 {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let len_sq = dx * dx + dy * dy;
+    let t = if len_sq > 1e-6 {
+        (((p.x - a.x) * dx + (p.y - a.y) * dy) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let proj = LogicalPoint::new(a.x + t * dx, a.y + t * dy);
+    point_distance(p, proj)
+}
+
+/// Snapshot-backed undo/redo stack for committed vector & blur annotations.
+///
+/// Supports full undo/redo across creation, translation, endpoint dragging,
+/// live property edits, text re-edits, and deletion.
 #[derive(Debug, Clone, Default)]
 pub struct AnnotationStack {
     committed: Vec<AnnotationShape>,
-    redo_stack: Vec<AnnotationShape>,
+    undo_stack: Vec<Vec<AnnotationShape>>,
+    redo_stack: Vec<Vec<AnnotationShape>>,
 }
 
 impl AnnotationStack {
@@ -324,39 +907,83 @@ impl AnnotationStack {
         Self::default()
     }
 
-    /// Commits a new annotation and clears any redo history.
-    pub fn push(&mut self, shape: AnnotationShape) {
-        self.committed.push(shape);
+    /// Saves a snapshot of the current annotations prior to an in-place edit.
+    pub fn snapshot_for_edit(&mut self) {
+        self.undo_stack.push(self.committed.clone());
         self.redo_stack.clear();
     }
 
-    /// Undoes the most recent annotation, returning `true` if state changed.
+    /// Commits a new annotation and clears any redo history.
+    pub fn push(&mut self, shape: AnnotationShape) {
+        self.snapshot_for_edit();
+        self.committed.push(shape);
+    }
+
+    /// Returns a reference to the annotation at `index`, if present.
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<&AnnotationShape> {
+        self.committed.get(index)
+    }
+
+    /// Returns a mutable reference to the annotation at `index`, if present.
+    #[must_use]
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut AnnotationShape> {
+        self.committed.get_mut(index)
+    }
+
+    /// Removes the annotation at `index`, recording an undo snapshot.
+    pub fn remove(&mut self, index: usize) -> Option<AnnotationShape> {
+        if index >= self.committed.len() {
+            return None;
+        }
+        self.snapshot_for_edit();
+        Some(self.committed.remove(index))
+    }
+
+    /// Hit-tests committed annotations from top-most (last drawn) to bottom-most.
+    #[must_use]
+    pub fn hit_test(
+        &self,
+        pt: LogicalPoint,
+        tolerance: f64,
+    ) -> Option<(usize, AnnotationHandle)> {
+        for (idx, shape) in self.committed.iter().enumerate().rev() {
+            if let Some(handle) = shape.hit_test(pt, tolerance) {
+                return Some((idx, handle));
+            }
+        }
+        None
+    }
+
+    /// Undoes the most recent annotation or edit, returning `true` if state changed.
     pub fn undo(&mut self) -> bool {
-        if let Some(shape) = self.committed.pop() {
-            self.redo_stack.push(shape);
+        if let Some(prev) = self.undo_stack.pop() {
+            let current = std::mem::replace(&mut self.committed, prev);
+            self.redo_stack.push(current);
             true
         } else {
             false
         }
     }
 
-    /// Redoes the most recently undone annotation, returning `true` if state changed.
+    /// Redoes the most recently undone annotation or edit, returning `true` if state changed.
     pub fn redo(&mut self) -> bool {
-        if let Some(shape) = self.redo_stack.pop() {
-            self.committed.push(shape);
+        if let Some(next) = self.redo_stack.pop() {
+            let current = std::mem::replace(&mut self.committed, next);
+            self.undo_stack.push(current);
             true
         } else {
             false
         }
     }
 
-    /// Returns `true` if at least one annotation can be undone.
+    /// Returns `true` if at least one annotation or edit can be undone.
     #[must_use]
     pub fn can_undo(&self) -> bool {
-        !self.committed.is_empty()
+        !self.undo_stack.is_empty()
     }
 
-    /// Returns `true` if at least one undone annotation can be redone.
+    /// Returns `true` if at least one undone annotation or edit can be redone.
     #[must_use]
     pub fn can_redo(&self) -> bool {
         !self.redo_stack.is_empty()
@@ -368,9 +995,10 @@ impl AnnotationStack {
         &self.committed
     }
 
-    /// Clears all annotations and redo history.
+    /// Clears all annotations and undo/redo history.
     pub fn clear(&mut self) {
         self.committed.clear();
+        self.undo_stack.clear();
         self.redo_stack.clear();
     }
 
@@ -1819,5 +2447,74 @@ mod tests {
             sample_pixel(&img.rgba, img.size, PhysicalPoint::new(60, 60)),
             Some(RgbaColor::new(235, 235, 235, 255))
         );
+    }
+
+    #[test]
+    fn annotation_secondary_editing_hit_test_translate_endpoint_and_undo() {
+        let mut stack = AnnotationStack::new();
+        let red = RgbaColor::new(239, 68, 68, 255);
+        let blue = RgbaColor::new(59, 130, 246, 255);
+
+        stack.push(AnnotationShape::Rectangle {
+            rect: LogicalRect::new(20.0, 20.0, 80.0, 60.0),
+            color: red,
+            stroke_width: 3.0,
+            fill_mode: ShapeFillMode::None,
+        });
+        stack.push(AnnotationShape::Arrow {
+            start: LogicalPoint::new(10.0, 120.0),
+            end: LogicalPoint::new(90.0, 120.0),
+            color: red,
+            stroke_width: 3.0,
+        });
+
+        // Endpoint hit takes priority over body hit on Arrow.
+        assert_eq!(
+            stack.hit_test(LogicalPoint::new(90.0, 120.0), 7.0),
+            Some((1, AnnotationHandle::End))
+        );
+        assert_eq!(
+            stack.hit_test(LogicalPoint::new(50.0, 120.0), 7.0),
+            Some((1, AnnotationHandle::Body))
+        );
+        // Outlined rectangle hits on border, misses hollow center.
+        assert_eq!(
+            stack.hit_test(LogicalPoint::new(20.0, 50.0), 7.0),
+            Some((0, AnnotationHandle::Body))
+        );
+        assert_eq!(stack.hit_test(LogicalPoint::new(60.0, 50.0), 7.0), None);
+
+        // Snapshot, edit endpoint + color, then undo/redo cleanly.
+        stack.snapshot_for_edit();
+        if let Some(shape) = stack.get_mut(1) {
+            assert!(shape.set_endpoint(AnnotationHandle::End, LogicalPoint::new(130.0, 140.0)));
+            assert!(shape.set_color(blue));
+        }
+        assert_eq!(
+            stack.get(1),
+            Some(&AnnotationShape::Arrow {
+                start: LogicalPoint::new(10.0, 120.0),
+                end: LogicalPoint::new(130.0, 140.0),
+                color: blue,
+                stroke_width: 3.0,
+            })
+        );
+        assert!(stack.undo());
+        assert_eq!(
+            stack.get(1),
+            Some(&AnnotationShape::Arrow {
+                start: LogicalPoint::new(10.0, 120.0),
+                end: LogicalPoint::new(90.0, 120.0),
+                color: red,
+                stroke_width: 3.0,
+            })
+        );
+        assert!(stack.redo());
+
+        // Delete and undo restores removed shape.
+        assert!(stack.remove(0).is_some());
+        assert_eq!(stack.items().len(), 1);
+        assert!(stack.undo());
+        assert_eq!(stack.items().len(), 2);
     }
 }

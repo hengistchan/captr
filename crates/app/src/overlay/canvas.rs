@@ -539,3 +539,67 @@ pub fn paint_ocr_layer(bounds: Bounds<Pixels>, ocr: &OcrLayerState, window: &mut
         ));
     }
 }
+
+/// Paints a crisp selection bounding outline and draggable endpoint handles
+/// around the currently selected committed annotation in `Select` mode.
+pub fn paint_selected_annotation_overlay(
+    bounds: Bounds<Pixels>,
+    shape: &AnnotationShape,
+    window: &mut Window,
+) {
+    if let Some(bbox) = shape.bounding_box() {
+        const PAD: f32 = 4.0;
+        let outline = Bounds::new(
+            point(
+                bounds.origin.x + px(bbox.x as f32 - PAD),
+                bounds.origin.y + px(bbox.y as f32 - PAD),
+            ),
+            size(
+                px((bbox.width as f32).max(4.0) + PAD * 2.0),
+                px((bbox.height as f32).max(4.0) + PAD * 2.0),
+            ),
+        );
+        window.paint_quad(quad(
+            outline,
+            3.0,
+            rgba(0x38BDF814),
+            1.0,
+            rgba(0x38BDF8D9),
+            BorderStyle::Solid,
+        ));
+    }
+
+    const HANDLE_R: f32 = 4.5;
+    for (_, anchor) in shape.endpoint_handles() {
+        let shadow = Bounds::new(
+            point(
+                bounds.origin.x + px(anchor.x as f32 - HANDLE_R - 0.5),
+                bounds.origin.y + px(anchor.y as f32 - HANDLE_R + 0.75),
+            ),
+            size(px((HANDLE_R + 0.5) * 2.0), px((HANDLE_R + 0.5) * 2.0)),
+        );
+        window.paint_quad(quad(
+            shadow,
+            HANDLE_R + 0.5,
+            rgba(0x00000059),
+            0.0,
+            rgba(0x00000000),
+            BorderStyle::Solid,
+        ));
+        let dot = Bounds::new(
+            point(
+                bounds.origin.x + px(anchor.x as f32 - HANDLE_R),
+                bounds.origin.y + px(anchor.y as f32 - HANDLE_R),
+            ),
+            size(px(HANDLE_R * 2.0), px(HANDLE_R * 2.0)),
+        );
+        window.paint_quad(quad(
+            dot,
+            HANDLE_R,
+            rgba(0xFFFFFFFF),
+            1.5,
+            rgba(0x0284C7FF),
+            BorderStyle::Solid,
+        ));
+    }
+}
