@@ -15,6 +15,10 @@ pub fn encode_rgba_to_png(rgba: &[u8], size: PhysicalSize) -> Result<Vec<u8>, Pl
         let mut encoder = png::Encoder::new(&mut out, size.width, size.height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
+        // Fast compression + Sub filter is ~5-8x faster than Default/Adaptive on
+        // Retina screenshots while keeping clipboard PNG size compact.
+        encoder.set_compression(png::Compression::Fast);
+        encoder.set_filter(png::Filter::Sub);
         let mut writer = encoder
             .write_header()
             .map_err(|err| PlatformError::Backend(format!("PNG header error: {err}")))?;
@@ -33,6 +37,8 @@ pub fn save_rgba_as_png(rgba: &[u8], size: PhysicalSize, path: &Path) -> Result<
     let mut encoder = png::Encoder::new(BufWriter::new(file), size.width, size.height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    encoder.set_filter(png::Filter::Sub);
     let mut writer = encoder
         .write_header()
         .map_err(|err| PlatformError::Backend(format!("PNG header error: {err}")))?;

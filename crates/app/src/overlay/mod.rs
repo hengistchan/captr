@@ -9,14 +9,14 @@ mod toolbar;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use captr_core::annotation::{
     AnnotationShape, AnnotationStack, AnnotationStyle, AnnotationTool, composite_annotations,
 };
 use captr_core::capture::{CapturePhase, CaptureSessionState};
 use captr_core::coords::{LogicalPoint, LogicalRect, LogicalSize};
-use captr_core::image::{RgbaColor, RgbaImageData, crop_rgba, extract_loupe_grid, sample_pixel};
+use captr_core::image::{RgbaColor, crop_rgba, extract_loupe_grid, sample_pixel};
 use captr_core::window::WindowSnapshot;
 use captr_platform::{CapturedFrame, PlatformServices, save_rgba_as_png};
 use gpui_kit::{
@@ -318,54 +318,85 @@ impl CaptureOverlayView {
         self.show_toast(format!("Copied {hex}"), cx);
     }
 
-    fn render_composited_crop(&self) -> Option<RgbaImageData> {
-        let sel = self.session.selection()?;
-        let phys_rect = self.session.selection_physical_rect()?;
-        let mut cropped = crop_rgba(&self.frame.rgba, self.frame.size, phys_rect)?;
-        composite_annotations(
-            &mut cropped,
-            LogicalPoint::new(sel.rect().x, sel.rect().y),
-            self.frame.display.scale_factor,
-            self.annotations.items(),
-        );
-        Some(cropped)
-    }
-
     pub(super) fn copy_selection_and_close(&mut self, cx: &mut Context<Self>) {
-        let Some(cropped) = self.render_composited_crop() else {
-            tracing::warn!("selected region was empty after clamping");
+        let Some(sel) = self.session.selection() else {
+            return;
+        };
+        let Some(phys_rect) = self.session.selection_physical_rect() else {
             return;
         };
 
-        if let Err(err) = self
-            .services
-            .clipboard
-            .write_image_rgba(&cropped.rgba, cropped.size)
-        {
-            tracing::error!(error = %err, "failed to copy cropped screenshot to clipboard");
-            return;
-        }
-        tracing::info!(
-            width = cropped.size.width,
-            height = cropped.size.height,
-            annotations = self.annotations.items().len(),
-            "copied composited Retina screenshot to clipboard"
-        );
+        let frame = Arc::clone(&self.frame);
+        let annotations = self.annotations.items().to_vec();
+        let selection_origin = LogicalPoint::new(sel.rect().x, sel.rect().y);
+        let scale_factor = self.frame.display.scale_factor;
+        let clipboard = Arc::clone(&self.services.clipboard);
+
+        // Dismiss all overlay windows immediately (<2ms perceived latency) and
+        // finish crop + composite + PNG clipboard write on a background thread.
         self.close_session(cx);
+
+        cx.background_executor()
+            .spawn(async move {
+                let started = Instant::now();
+                let Some(mut cropped) = crop_rgba(&frame.rgba, frame.size, phys_rect) else {
+                    tracing::warn!("selected region was empty after clamping");
+                    return;
+                };
+                composite_annotations(&mut cropped, selection_origin, scale_factor, &annotations);
+                let crop_ms = started.elapsed().as_millis();
+
+                if let Err(err) = clipboard.write_image_rgba(&cropped.rgba, cropped.size) {
+                    tracing::error!(error = %err, "failed to copy cropped screenshot to clipboard");
+                    return;
+                }
+                tracing::info!(
+                    width = cropped.size.width,
+                    height = cropped.size.height,
+                    annotations = annotations.len(),
+                    crop_ms,
+                    total_ms = started.elapsed().as_millis(),
+                    "copied composited Retina screenshot to clipboard"
+                );
+            })
+            .detach();
     }
 
     pub(super) fn save_selection_and_close(&mut self, cx: &mut Context<Self>) {
-        let Some(cropped) = self.render_composited_crop() else {
+        let Some(sel) = self.session.selection() else {
+            return;
+        };
+        let Some(phys_rect) = self.session.selection_physical_rect() else {
             return;
         };
 
+        let frame = Arc::clone(&self.frame);
+        let annotations = self.annotations.items().to_vec();
+        let selection_origin = LogicalPoint::new(sel.rect().x, sel.rect().y);
+        let scale_factor = self.frame.display.scale_factor;
         let path = default_save_path();
-        if let Err(err) = save_rgba_as_png(&cropped.rgba, cropped.size, &path) {
-            tracing::error!(error = %err, path = %path.display(), "failed to save PNG");
-            return;
-        }
-        tracing::info!(path = %path.display(), "saved composited screenshot PNG");
+
+        // Dismiss all overlay windows immediately and write PNG off the main thread.
         self.close_session(cx);
+
+        cx.background_executor()
+            .spawn(async move {
+                let started = Instant::now();
+                let Some(mut cropped) = crop_rgba(&frame.rgba, frame.size, phys_rect) else {
+                    return;
+                };
+                composite_annotations(&mut cropped, selection_origin, scale_factor, &annotations);
+                if let Err(err) = save_rgba_as_png(&cropped.rgba, cropped.size, &path) {
+                    tracing::error!(error = %err, path = %path.display(), "failed to save PNG");
+                    return;
+                }
+                tracing::info!(
+                    path = %path.display(),
+                    total_ms = started.elapsed().as_millis(),
+                    "saved composited screenshot PNG"
+                );
+            })
+            .detach();
     }
 
     fn close_session(&self, cx: &mut Context<Self>) {

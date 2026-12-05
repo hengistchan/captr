@@ -9,6 +9,7 @@
 //! - Spawns one borderless per-display overlay window per active monitor.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use captr_platform::{
     OverlayWindowMode, PermissionStatus, PlatformServices, ShellEvent, default_services,
@@ -117,15 +118,43 @@ fn start_capture_session(
         let snapshot_result = cx
             .background_executor()
             .spawn(async move {
-                let frames = bg_services.capturer.capture_all_displays()?;
-                let windows = bg_services.windows.snapshot_windows()?;
-                let prepared: Vec<_> = frames
-                    .into_iter()
-                    .map(|frame| {
-                        let render_image = build_render_image(&frame.rgba, frame.size);
-                        (frame, render_image)
-                    })
-                    .collect();
+                let started = Instant::now();
+                // Snapshot desktop windows concurrently with ScreenCaptureKit display
+                // capture, then build per-display BGRA RenderImages in parallel.
+                let (frames, windows) = std::thread::scope(|scope| {
+                    let win_handle = scope.spawn(|| bg_services.windows.snapshot_windows());
+                    let frames_res = bg_services.capturer.capture_all_displays();
+                    let win_res = win_handle.join().map_err(|_| {
+                        captr_platform::PlatformError::Backend(
+                            "window snapshot thread panicked".to_string(),
+                        )
+                    })?;
+                    Ok::<_, captr_platform::PlatformError>((frames_res?, win_res?))
+                })?;
+                let capture_ms = started.elapsed().as_millis();
+
+                let bgra_started = Instant::now();
+                let prepared: Vec<_> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = frames
+                        .into_iter()
+                        .map(|frame| {
+                            scope.spawn(move || {
+                                let render_image = build_render_image(&frame.rgba, frame.size);
+                                (frame, render_image)
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().filter_map(|h| h.join().ok()).collect()
+                });
+                let bgra_ms = bgra_started.elapsed().as_millis();
+
+                tracing::info!(
+                    displays = prepared.len(),
+                    capture_ms,
+                    bgra_ms,
+                    total_ms = started.elapsed().as_millis(),
+                    "prepared multi-display snapshot"
+                );
                 Ok::<_, captr_platform::PlatformError>((prepared, windows))
             })
             .await;
