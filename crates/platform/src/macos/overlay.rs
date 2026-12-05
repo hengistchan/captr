@@ -41,6 +41,9 @@ impl WindowOverlayExt for MacWindowOverlayExt {
         match mode {
             OverlayWindowMode::CaptureOverlay { display_bounds } => {
                 window.setHasShadow(false);
+                window.setHidesOnDeactivate(false);
+                // Set level BEFORE `setFrame_display` so AppKit does not constrain
+                // the top edge below the system menu bar (preventing double menu bars).
                 window.setLevel(NSScreenSaverWindowLevel);
                 window.setCollectionBehavior(
                     NSWindowCollectionBehavior::CanJoinAllSpaces
@@ -50,10 +53,8 @@ impl WindowOverlayExt for MacWindowOverlayExt {
                 );
                 window.setIgnoresMouseEvents(false);
 
-                // Explicitly snap the NSWindow frame to the full physical display
-                // bounds in AppKit coordinates AFTER applying Borderless +
-                // NSScreenSaverWindowLevel so macOS never pushes the overlay down
-                // below the menu bar or notch.
+                // Snap the NSWindow frame to 100% of the physical display bounds
+                // (covering menu bar & notch) in AppKit bottom-left coordinates.
                 let screens = NSScreen::screens(mtm);
                 if let Some(primary) = screens.firstObject() {
                     let primary_height = primary.frame().size.height;
@@ -65,6 +66,10 @@ impl WindowOverlayExt for MacWindowOverlayExt {
                     window.setFrame_display(ns_frame, true);
                 }
 
+                // Changing styleMask to Borderless resigns first responder on macOS;
+                // restore GPUI's NSView as first responder so Esc / Cmd+C / Cmd+Z work.
+                window.makeFirstResponder(Some(ns_view));
+                window.orderFrontRegardless();
                 window.makeKeyAndOrderFront(None);
             }
             OverlayWindowMode::SmartPin { click_through } => {
