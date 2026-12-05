@@ -28,6 +28,7 @@ use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager as NativeHotKeyManager, HotKeyState};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSMenu};
+use objc2_foundation::NSString;
 use tray_icon::menu::{ContextMenu, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
@@ -184,6 +185,22 @@ impl MacTrayManager {
             .map_err(|err| PlatformError::Tray(err.to_string()))?;
 
         if let Some(status_item) = tray_icon.ns_status_item() {
+            let autosave = NSString::from_str("com.captr.status_item");
+            status_item.setAutosaveName(Some(&autosave));
+
+            // Detach `tray-icon`'s custom button target/action so clicks go
+            // strictly through AppKit's native `NSStatusItem::menu` handling.
+            if let Some(mtm) = MainThreadMarker::new()
+                && let Some(button) = status_item.button(mtm)
+            {
+                // SAFETY: Clearing target/action on the status item button is
+                // standard AppKit usage on the main thread when using `setMenu`.
+                unsafe {
+                    button.setTarget(None);
+                    button.setAction(None);
+                }
+            }
+
             let raw_menu = menu.ns_menu();
             if !raw_menu.is_null() {
                 // SAFETY: `menu` is owned by `MacTrayManager` for the lifetime of

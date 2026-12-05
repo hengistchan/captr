@@ -9,7 +9,7 @@
 //! - Spawns one borderless per-display overlay window per active monitor.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use captr_platform::{
     OverlayWindowMode, PermissionStatus, PlatformServices, ShellEvent, default_services,
@@ -50,23 +50,30 @@ fn bootstrap_app(cx: &mut App) {
     };
 
     let (tx, rx) = async_channel::unbounded::<ShellEvent>();
-    let shell_handle = match init_platform_shell(move |event| {
-        let _ = tx.try_send(event);
-    }) {
-        Ok(handle) => handle,
-        Err(err) => {
-            tracing::error!(error = %err, "failed to initialize native menu-bar shell");
-            return;
-        }
-    };
-
-    tracing::info!("Captr menu-bar shell ready (event-driven, Cmd+Shift+X to capture)");
-
     let active_overlays = OverlayWindowRegistry::default();
 
     cx.spawn(async move |cx| {
-        // Hold the native tray & hotkey guard alive for the lifetime of the app.
-        let _keep_shell = shell_handle;
+        // Wait one brief tick after `applicationDidFinishLaunching` so macOS
+        // finishes status-bar layout before inserting `NSStatusItem`, preventing
+        // first-click menu anchor drift next to dynamic status-bar widgets.
+        cx.background_executor()
+            .timer(Duration::from_millis(120))
+            .await;
+
+        let shell_handle = cx.update(|_| {
+            init_platform_shell(move |event| {
+                let _ = tx.try_send(event);
+            })
+        });
+        let _keep_shell = match shell_handle {
+            Ok(handle) => handle,
+            Err(err) => {
+                tracing::error!(error = %err, "failed to initialize native menu-bar shell");
+                return;
+            }
+        };
+
+        tracing::info!("Captr menu-bar shell ready (event-driven, Cmd+Shift+X to capture)");
 
         while let Ok(event) = rx.recv().await {
             match event {
