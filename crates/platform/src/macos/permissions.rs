@@ -1,6 +1,7 @@
 //! Progressive macOS privacy permission checks (Screen Recording & Accessibility).
 
 use std::ffi::c_void;
+use std::process::Command;
 use std::ptr;
 
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFRetained, CFString};
@@ -38,6 +39,9 @@ impl PermissionChecker for MacPermissionChecker {
         if granted {
             Ok(())
         } else {
+            open_system_settings_pane(
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+            );
             Err(PlatformError::PermissionDenied("Screen Recording"))
         }
     }
@@ -54,6 +58,13 @@ impl PermissionChecker for MacPermissionChecker {
         if check_accessibility(true) {
             Ok(())
         } else {
+            // `AXIsProcessTrustedWithOptions(prompt = true)` only shows the
+            // system alert once per binary/CDHash. Always open the exact
+            // System Settings Accessibility pane so clicking "Grant" always
+            // responds cleanly.
+            open_system_settings_pane(
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+            );
             Err(PlatformError::PermissionDenied("Accessibility"))
         }
     }
@@ -100,4 +111,8 @@ fn check_accessibility(prompt: bool) -> bool {
             unsafe { AXIsProcessTrustedWithOptions(ptr::null()) }
         }
     }
+}
+
+fn open_system_settings_pane(url: &str) {
+    let _ = Command::new("/usr/bin/open").arg(url).spawn();
 }
