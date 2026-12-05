@@ -2,6 +2,16 @@
 //!
 //! This module is 100% platform-agnostic: all OS interactions flow through the
 //! injected [`PlatformServices`] bundle.
+//!
+//! Performance & memory invariants:
+//! - Holds a **single** full-display BGRA8 `Arc<RenderImage>` buffer per
+//!   monitor (zero duplicate 4K/5K RGBA copies); selection export converts
+//!   BGRA8 → RGBA8 losslessly on a background thread for the cropped area only.
+//! - Paints the 11×11 circular pixel loupe directly on the GPU via `paint_quad`
+//!   (zero per-frame CPU rasterization, zero Metal Texture Atlas growth).
+//! - Explicitly drops replaced/dismissed `RenderImage`s via `window.drop_image`
+//!   and supports zero-cost window pooling via `reset_for_capture` /
+//!   `clear_session_resources`.
 
 pub mod canvas;
 pub mod registry;
@@ -16,11 +26,16 @@ use captr_core::annotation::{
     composite_annotations, compute_loupe_layout,
 };
 use captr_core::capture::{CapturePhase, CaptureSessionState};
-use captr_core::coords::{LogicalPoint, LogicalRect, LogicalSize};
-use captr_core::image::{RgbaColor, crop_rgba, extract_loupe_grid, sample_pixel};
+use captr_core::coords::{
+    DisplayInfo, LogicalPoint, LogicalRect, LogicalSize, PhysicalPoint, PhysicalSize,
+};
+use captr_core::image::{
+    PixelFormat, RgbaColor, crop_to_rgba, extract_loupe_grid_with_format, sample_pixel_with_format,
+};
 use captr_core::ocr::{NormalizedTextBlock, OcrLayerState};
+use captr_core::settings::ResolvedLanguage;
 use captr_core::window::WindowSnapshot;
-use captr_platform::{CapturedFrame, PlatformServices, save_rgba_as_png};
+use captr_platform::{PlatformServices, save_rgba_as_png};
 use gpui_kit::{
     App, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, RenderImage,
@@ -41,11 +56,16 @@ use crate::tokens::{floating_capsule_shadow, surface};
 
 const TOAST_AUTO_DISMISS_MS: u64 = 1_800;
 const UI_ELEMENT_PROBE_INTERVAL: Duration = Duration::from_millis(32);
+const BLUR_PREVIEW_THROTTLE: Duration = Duration::from_millis(16);
 
 /// Interactive capture overlay view mounted inside a single display's borderless window.
 pub struct CaptureOverlayView {
-    frame: Arc<CapturedFrame>,
-    render_image: Arc<RenderImage>,
+    display: DisplayInfo,
+    frame_size: PhysicalSize,
+    /// Single full-display lossless BGRA8 pixel buffer shared between Metal
+    /// rendering, pixel sampling, loupe extraction, and selection export.
+    /// Set to `None` while the window is hidden in the reusable overlay pool.
+    render_image: Option<Arc<RenderImage>>,
     window_snapshot: Arc<WindowSnapshot>,
     services: PlatformServices,
     own_pid: i32,
@@ -53,18 +73,33 @@ pub struct CaptureOverlayView {
     active_tool: AnnotationTool,
     style: AnnotationStyle,
     annotations: AnnotationStack,
+    /// Immutable snapshot of committed + draft vector shapes (`Arrow` /
+    /// `Rectangle`) rebuilt only when annotations change (zero per-frame clones).
+    cached_vector_shapes: Arc<[AnnotationShape]>,
     draft_origin: Option<LogicalPoint>,
     draft_brush_points: Vec<LogicalPoint>,
     draft_shape: Option<AnnotationShape>,
     blur_preview: Option<(LogicalRect, Arc<RenderImage>)>,
+    blur_preview_seq: u64,
     last_blur_preview_at: Option<Instant>,
+    /// Cached circular loupe texture keyed by `cursor_physical` so identical
+    /// pixel positions reuse the texture, and replaced textures are explicitly
+    /// evicted via `window.drop_image` (zero Metal Texture Atlas growth).
+    cached_loupe: Option<(PhysicalPoint, Arc<RenderImage>)>,
+    /// Replaced textures queued for explicit `window.drop_image` eviction on
+    /// the next paint/clear pass so Metal Texture Atlas memory stays bounded.
+    retired_images: Vec<Arc<RenderImage>>,
     ocr_active: bool,
     ocr_loading: bool,
-    ocr_layer: Option<OcrLayerState>,
+    ocr_layer: Option<Arc<OcrLayerState>>,
     focus_handle: FocusHandle,
     registry: OverlayWindowRegistry,
     pin_registry: PinWindowRegistry,
     settings: SharedSettings,
+    /// Per-session cached language & UI-element snap flag (avoids `RwLock`
+    /// acquisition and `AppSettings` cloning on 120Hz mouse moves / renders).
+    session_lang: ResolvedLanguage,
+    ui_element_snap_enabled: bool,
     last_ui_probe: Option<Instant>,
     cached_ui_rect: Option<LogicalRect>,
     pointer_seen: bool,
@@ -73,11 +108,12 @@ pub struct CaptureOverlayView {
 }
 
 impl CaptureOverlayView {
-    /// Constructs a new per-display overlay view from a frozen frame and its
-    /// pre-built BGRA [`RenderImage`] (converted off the main thread).
+    /// Constructs a new per-display overlay view from a pre-built lossless
+    /// BGRA8 [`RenderImage`] (prepared off the main thread).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        frame: CapturedFrame,
+        display: DisplayInfo,
+        frame_size: PhysicalSize,
         render_image: Arc<RenderImage>,
         window_snapshot: Arc<WindowSnapshot>,
         services: PlatformServices,
@@ -87,14 +123,15 @@ impl CaptureOverlayView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let frame = Arc::new(frame);
-        let session = CaptureSessionState::new(frame.display);
+        let session = CaptureSessionState::new(display);
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+        let cfg = settings.get();
 
         Self {
-            frame,
-            render_image,
+            display,
+            frame_size,
+            render_image: Some(render_image),
             window_snapshot,
             services,
             own_pid: std::process::id() as i32,
@@ -102,11 +139,15 @@ impl CaptureOverlayView {
             active_tool: AnnotationTool::Select,
             style: AnnotationStyle::default(),
             annotations: AnnotationStack::new(),
+            cached_vector_shapes: Arc::from([]),
             draft_origin: None,
             draft_brush_points: Vec::new(),
             draft_shape: None,
             blur_preview: None,
+            blur_preview_seq: 0,
             last_blur_preview_at: None,
+            cached_loupe: None,
+            retired_images: Vec::new(),
             ocr_active: false,
             ocr_loading: false,
             ocr_layer: None,
@@ -114,12 +155,105 @@ impl CaptureOverlayView {
             registry,
             pin_registry,
             settings,
+            session_lang: resolve_language(cfg.language),
+            ui_element_snap_enabled: cfg.ui_element_snap,
             last_ui_probe: None,
             cached_ui_rect: None,
             pointer_seen: false,
             status_toast: None,
             toast_seq: 0,
         }
+    }
+
+    /// Re-initializes a pooled overlay view for a fresh capture session without
+    /// recreating the native `NSWindow` or Metal swapchain.
+    pub fn reset_for_capture(
+        &mut self,
+        display: DisplayInfo,
+        frame_size: PhysicalSize,
+        render_image: Arc<RenderImage>,
+        window_snapshot: Arc<WindowSnapshot>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_session_resources(window, cx);
+
+        let cfg = self.settings.get();
+        self.display = display;
+        self.frame_size = frame_size;
+        self.render_image = Some(render_image);
+        self.window_snapshot = window_snapshot;
+        self.session = CaptureSessionState::new(display);
+        self.session_lang = resolve_language(cfg.language);
+        self.ui_element_snap_enabled = cfg.ui_element_snap;
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Releases all per-session GPU textures and memory buffers when the
+    /// overlay is hidden into the reusable window pool (0% idle GPU/RAM).
+    pub fn clear_session_resources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(old) = self.render_image.take() {
+            let _ = window.drop_image(old);
+        }
+        if let Some((_, old_blur)) = self.blur_preview.take() {
+            let _ = window.drop_image(old_blur);
+        }
+        if let Some((_, old_loupe)) = self.cached_loupe.take() {
+            let _ = window.drop_image(old_loupe);
+        }
+        self.flush_retired_images(window);
+
+        self.window_snapshot = Arc::default();
+        self.active_tool = AnnotationTool::Select;
+        self.annotations = AnnotationStack::new();
+        self.cached_vector_shapes = Arc::from([]);
+        self.draft_origin = None;
+        self.draft_brush_points.clear();
+        self.draft_shape = None;
+        self.blur_preview_seq = self.blur_preview_seq.wrapping_add(1);
+        self.last_blur_preview_at = None;
+        self.ocr_active = false;
+        self.ocr_loading = false;
+        self.ocr_layer = None;
+        self.last_ui_probe = None;
+        self.cached_ui_rect = None;
+        self.pointer_seen = false;
+        self.clear_toast();
+        cx.notify();
+    }
+
+    fn flush_retired_images(&mut self, window: &mut Window) {
+        for image in self.retired_images.drain(..) {
+            let _ = window.drop_image(image);
+        }
+    }
+
+    fn retire_blur_preview(&mut self) {
+        self.blur_preview_seq = self.blur_preview_seq.wrapping_add(1);
+        if let Some((_, old_img)) = self.blur_preview.take() {
+            self.retired_images.push(old_img);
+        }
+    }
+
+    fn frame_bgra_bytes(&self) -> Option<&[u8]> {
+        self.render_image.as_ref().and_then(|img| img.as_bytes(0))
+    }
+
+    fn refresh_vector_shapes_cache(&mut self) {
+        let mut shapes: Vec<AnnotationShape> = self
+            .annotations
+            .items()
+            .iter()
+            .filter(|s| !Self::is_mosaic_or_blur(s))
+            .cloned()
+            .collect();
+        if let Some(draft) = &self.draft_shape
+            && !Self::is_mosaic_or_blur(draft)
+        {
+            shapes.push(draft.clone());
+        }
+        self.cached_vector_shapes = Arc::from(shapes);
     }
 
     /// Toggles an inline annotation tool on or off (returns to `Select` when clicked again).
@@ -133,6 +267,7 @@ impl CaptureOverlayView {
         self.draft_origin = None;
         self.draft_brush_points.clear();
         self.draft_shape = None;
+        self.refresh_vector_shapes_cache();
         cx.notify();
     }
 
@@ -190,16 +325,20 @@ impl CaptureOverlayView {
         )
     }
 
-    /// Rebuilds the real RGBA-composited selection preview for Pixelate /
-    /// Gaussian Blur annotations so live editing matches WeChat/Feishu quality
-    /// and exported PNGs pixel-for-pixel.
-    fn rebuild_blur_preview(&mut self, force: bool) {
+    /// Rebuilds the lossless RGBA-composited selection preview for Pixelate /
+    /// Gaussian Blur annotations off the main thread so live editing stays
+    /// 120fps and matches exported PNGs pixel-for-pixel.
+    fn rebuild_blur_preview(&mut self, force: bool, cx: &mut Context<Self>) {
         let Some(sel) = self.session.selection() else {
-            self.blur_preview = None;
+            self.retire_blur_preview();
             return;
         };
         let Some(phys_rect) = self.session.selection_physical_rect() else {
-            self.blur_preview = None;
+            self.retire_blur_preview();
+            return;
+        };
+        let Some(source_image) = self.render_image.clone() else {
+            self.retire_blur_preview();
             return;
         };
 
@@ -217,7 +356,7 @@ impl CaptureOverlayView {
         }
 
         if shapes.is_empty() {
-            self.blur_preview = None;
+            self.retire_blur_preview();
             return;
         }
 
@@ -225,25 +364,52 @@ impl CaptureOverlayView {
         if !force
             && self
                 .last_blur_preview_at
-                .is_some_and(|prev| now.duration_since(prev) < Duration::from_millis(18))
+                .is_some_and(|prev| now.duration_since(prev) < BLUR_PREVIEW_THROTTLE)
         {
             return;
         }
         self.last_blur_preview_at = Some(now);
+        self.blur_preview_seq = self.blur_preview_seq.wrapping_add(1);
+        let seq = self.blur_preview_seq;
 
-        let Some(mut cropped) = crop_rgba(&self.frame.rgba, self.frame.size, phys_rect) else {
-            self.blur_preview = None;
-            return;
-        };
+        let frame_size = self.frame_size;
         let sel_rect = sel.rect();
-        composite_annotations(
-            &mut cropped,
-            LogicalPoint::new(sel_rect.x, sel_rect.y),
-            self.frame.display.scale_factor,
-            &shapes,
-        );
-        let img = build_render_image(&cropped.rgba, cropped.size);
-        self.blur_preview = Some((sel_rect, img));
+        let scale_factor = self.display.scale_factor;
+
+        cx.spawn(async move |this, cx| {
+            let built = cx
+                .background_executor()
+                .spawn(async move {
+                    let bgra = source_image.as_bytes(0)?;
+                    let mut cropped =
+                        crop_to_rgba(bgra, frame_size, PixelFormat::Bgra8, phys_rect)?;
+                    composite_annotations(
+                        &mut cropped,
+                        LogicalPoint::new(sel_rect.x, sel_rect.y),
+                        scale_factor,
+                        &shapes,
+                    );
+                    Some(build_render_image(&cropped.rgba, cropped.size))
+                })
+                .await;
+
+            let _ = this.update(cx, |overlay, cx| {
+                if overlay.blur_preview_seq != seq {
+                    if let Some(stale) = built {
+                        overlay.retired_images.push(stale);
+                    }
+                    return;
+                }
+                if let Some((_, old_img)) = overlay.blur_preview.take() {
+                    overlay.retired_images.push(old_img);
+                }
+                if let Some(next_img) = built {
+                    overlay.blur_preview = Some((sel_rect, next_img));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn set_color(&mut self, color: RgbaColor, cx: &mut Context<Self>) {
@@ -265,7 +431,8 @@ impl CaptureOverlayView {
     pub(super) fn undo(&mut self, cx: &mut Context<Self>) {
         if self.annotations.undo() {
             self.ocr_layer = None;
-            self.rebuild_blur_preview(true);
+            self.refresh_vector_shapes_cache();
+            self.rebuild_blur_preview(true, cx);
             cx.notify();
         }
     }
@@ -273,7 +440,8 @@ impl CaptureOverlayView {
     pub(super) fn redo(&mut self, cx: &mut Context<Self>) {
         if self.annotations.redo() {
             self.ocr_layer = None;
-            self.rebuild_blur_preview(true);
+            self.refresh_vector_shapes_cache();
+            self.rebuild_blur_preview(true, cx);
             cx.notify();
         }
     }
@@ -283,7 +451,7 @@ impl CaptureOverlayView {
         if self.ocr_active {
             self.ocr_active = false;
             if let Some(layer) = &mut self.ocr_layer {
-                layer.clear_selection();
+                Arc::make_mut(layer).clear_selection();
             }
             self.clear_toast();
             cx.notify();
@@ -296,17 +464,21 @@ impl CaptureOverlayView {
         let Some(phys_rect) = self.session.selection_physical_rect() else {
             return;
         };
+        let Some(source_image) = self.render_image.clone() else {
+            return;
+        };
 
         self.active_tool = AnnotationTool::Select;
         self.draft_origin = None;
         self.draft_shape = None;
+        self.refresh_vector_shapes_cache();
 
         if let Some(layer) = &mut self.ocr_layer {
-            layer.reproject(sel.rect());
-            let count = layer.len();
-            let lang = resolve_language(self.settings.get().language);
+            let layer_mut = Arc::make_mut(layer);
+            layer_mut.reproject(sel.rect());
+            let count = layer_mut.len();
             self.ocr_active = true;
-            self.show_toast(fmt_ocr_ready(lang, count), cx);
+            self.show_toast(fmt_ocr_ready(self.session_lang, count), cx);
             return;
         }
 
@@ -314,16 +486,15 @@ impl CaptureOverlayView {
             return;
         }
 
-        let lang = resolve_language(self.settings.get().language);
         self.ocr_active = true;
         self.ocr_loading = true;
-        self.show_persistent_toast(strings(lang).toast_recognizing, cx);
+        self.show_persistent_toast(strings(self.session_lang).toast_recognizing, cx);
 
-        let frame = Arc::clone(&self.frame);
+        let frame_size = self.frame_size;
         let annotations = self.annotations.items().to_vec();
         let selection_rect = sel.rect();
         let selection_origin = LogicalPoint::new(selection_rect.x, selection_rect.y);
-        let scale_factor = self.frame.display.scale_factor;
+        let scale_factor = self.display.scale_factor;
         let ocr_engine = Arc::clone(&self.services.ocr);
 
         cx.spawn(async move |this, cx| {
@@ -331,7 +502,12 @@ impl CaptureOverlayView {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let Some(mut cropped) = crop_rgba(&frame.rgba, frame.size, phys_rect) else {
+                    let Some(bgra) = source_image.as_bytes(0) else {
+                        return Ok(Vec::new());
+                    };
+                    let Some(mut cropped) =
+                        crop_to_rgba(bgra, frame_size, PixelFormat::Bgra8, phys_rect)
+                    else {
                         return Ok(Vec::new());
                     };
                     composite_annotations(
@@ -346,7 +522,7 @@ impl CaptureOverlayView {
 
             let _ = this.update(cx, |overlay, cx| {
                 overlay.ocr_loading = false;
-                let lang = resolve_language(overlay.settings.get().language);
+                let lang = overlay.session_lang;
                 let t = strings(lang);
                 match result {
                     Ok(blocks) if blocks.is_empty() => {
@@ -368,7 +544,7 @@ impl CaptureOverlayView {
                             .map_or(selection_rect, |s| s.rect());
                         let layer = OcrLayerState::from_blocks(&normalized, container);
                         let count = layer.len();
-                        overlay.ocr_layer = Some(layer);
+                        overlay.ocr_layer = Some(Arc::new(layer));
                         tracing::info!(
                             blocks = count,
                             elapsed_ms = started.elapsed().as_millis(),
@@ -412,8 +588,7 @@ impl CaptureOverlayView {
         if close_after {
             self.close_session(cx);
         } else {
-            let lang = resolve_language(self.settings.get().language);
-            self.show_toast(fmt_copied_text(lang, count), cx);
+            self.show_toast(fmt_copied_text(self.session_lang, count), cx);
         }
     }
 
@@ -426,22 +601,25 @@ impl CaptureOverlayView {
         let Some(phys_rect) = self.session.selection_physical_rect() else {
             return;
         };
+        let Some(source_image) = self.render_image.clone() else {
+            return;
+        };
 
-        let frame = Arc::clone(&self.frame);
+        let frame_size = self.frame_size;
         let annotations = self.annotations.items().to_vec();
         let sel_rect = sel.rect();
         let selection_origin = LogicalPoint::new(sel_rect.x, sel_rect.y);
-        let scale_factor = self.frame.display.scale_factor;
-        let display_id = self.frame.display.id;
+        let scale_factor = self.display.scale_factor;
+        let display_id = self.display.id;
         let global_bounds = LogicalRect::new(
-            self.frame.display.bounds.x + sel_rect.x,
-            self.frame.display.bounds.y + sel_rect.y,
+            self.display.bounds.x + sel_rect.x,
+            self.display.bounds.y + sel_rect.y,
             sel_rect.width,
             sel_rect.height,
         );
         let services = self.services.clone();
         let pin_registry = self.pin_registry.clone();
-        let lang = resolve_language(self.settings.get().language);
+        let lang = self.session_lang;
 
         self.close_session(cx);
 
@@ -449,7 +627,9 @@ impl CaptureOverlayView {
             let prepared = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut cropped = crop_rgba(&frame.rgba, frame.size, phys_rect)?;
+                    let bgra = source_image.as_bytes(0)?;
+                    let mut cropped =
+                        crop_to_rgba(bgra, frame_size, PixelFormat::Bgra8, phys_rect)?;
                     composite_annotations(
                         &mut cropped,
                         selection_origin,
@@ -557,7 +737,7 @@ impl CaptureOverlayView {
             f64::from(f32::from(event.position.y)),
         );
 
-        let display_id = self.frame.display.id;
+        let display_id = self.display.id;
         let newly_active = !self.pointer_seen || !self.registry.is_active_display(display_id);
         self.pointer_seen = true;
         if newly_active {
@@ -570,7 +750,7 @@ impl CaptureOverlayView {
         if self.ocr_active
             && let Some(layer) = &mut self.ocr_layer
         {
-            if layer.on_pointer_move(pos) {
+            if Arc::make_mut(layer).on_pointer_move(pos) {
                 cx.notify();
             }
             return;
@@ -592,7 +772,7 @@ impl CaptureOverlayView {
                             radius: self.style.brush_radius,
                         },
                     });
-                    self.rebuild_blur_preview(false);
+                    self.rebuild_blur_preview(false, cx);
                     cx.notify();
                 }
             }
@@ -602,7 +782,9 @@ impl CaptureOverlayView {
         if let Some(origin) = self.draft_origin {
             self.draft_shape = self.build_draft(origin, pos);
             if self.active_tool == AnnotationTool::Mosaic {
-                self.rebuild_blur_preview(false);
+                self.rebuild_blur_preview(false, cx);
+            } else {
+                self.refresh_vector_shapes_cache();
             }
             cx.notify();
             return;
@@ -628,7 +810,7 @@ impl CaptureOverlayView {
         let prev_sel = self.session.selection();
 
         let ui_element_rect = if self.session.phase() == CapturePhase::HoverSnap
-            && self.settings.get().ui_element_snap
+            && self.ui_element_snap_enabled
         {
             let now = Instant::now();
             let should_probe = self
@@ -636,10 +818,8 @@ impl CaptureOverlayView {
                 .is_none_or(|prev| now.duration_since(prev) >= UI_ELEMENT_PROBE_INTERVAL);
             if should_probe {
                 self.last_ui_probe = Some(now);
-                let global_pt = LogicalPoint::new(
-                    self.frame.display.bounds.x + pos.x,
-                    self.frame.display.bounds.y + pos.y,
-                );
+                let global_pt =
+                    LogicalPoint::new(self.display.bounds.x + pos.x, self.display.bounds.y + pos.y);
                 self.cached_ui_rect = self
                     .services
                     .ui_elements
@@ -648,8 +828,8 @@ impl CaptureOverlayView {
                     .flatten()
                     .map(|rect| {
                         LogicalRect::new(
-                            rect.x - self.frame.display.bounds.x,
-                            rect.y - self.frame.display.bounds.y,
+                            rect.x - self.display.bounds.x,
+                            rect.y - self.display.bounds.y,
                             rect.width,
                             rect.height,
                         )
@@ -700,7 +880,7 @@ impl CaptureOverlayView {
                 .is_some_and(|sel| sel.rect().contains_point(pos))
             && let Some(layer) = &mut self.ocr_layer
         {
-            layer.on_pointer_down(pos);
+            Arc::make_mut(layer).on_pointer_down(pos);
             cx.notify();
             return;
         }
@@ -724,7 +904,7 @@ impl CaptureOverlayView {
                         radius: self.style.brush_radius,
                     },
                 });
-                self.rebuild_blur_preview(true);
+                self.rebuild_blur_preview(true, cx);
             } else {
                 self.draft_origin = Some(pos);
                 self.draft_shape = None;
@@ -735,7 +915,7 @@ impl CaptureOverlayView {
 
         self.ocr_layer = None;
         self.ocr_active = false;
-        self.blur_preview = None;
+        self.retire_blur_preview();
         self.session.on_pointer_down(pos);
         cx.notify();
     }
@@ -751,7 +931,7 @@ impl CaptureOverlayView {
 
         if self.ocr_active
             && let Some(layer) = &mut self.ocr_layer
-            && layer.on_pointer_up(pos)
+            && Arc::make_mut(layer).on_pointer_up(pos)
         {
             cx.notify();
             return;
@@ -773,7 +953,7 @@ impl CaptureOverlayView {
             self.annotations.push(shape);
             self.ocr_layer = None;
             self.draft_shape = None;
-            self.rebuild_blur_preview(true);
+            self.rebuild_blur_preview(true, cx);
             cx.notify();
             return;
         }
@@ -784,14 +964,15 @@ impl CaptureOverlayView {
                 self.ocr_layer = None;
             }
             self.draft_shape = None;
-            self.rebuild_blur_preview(true);
+            self.refresh_vector_shapes_cache();
+            self.rebuild_blur_preview(true, cx);
             cx.notify();
             return;
         }
 
         self.session.on_pointer_up(pos);
         if self.session.phase() == CapturePhase::Selected {
-            let display_id = self.frame.display.id;
+            let display_id = self.display.id;
             let registry = self.registry.clone();
             cx.defer(move |cx| {
                 registry.set_locked_display(display_id, cx);
@@ -813,6 +994,7 @@ impl CaptureOverlayView {
             self.active_tool = AnnotationTool::Select;
             self.draft_origin = None;
             self.draft_shape = None;
+            self.refresh_vector_shapes_cache();
             cx.notify();
             return true;
         }
@@ -834,7 +1016,7 @@ impl CaptureOverlayView {
             "z" if cmd => self.undo(cx),
             "a" if cmd && self.ocr_active => {
                 if let Some(layer) = &mut self.ocr_layer {
-                    layer.select_all();
+                    Arc::make_mut(layer).select_all();
                     cx.notify();
                 }
             }
@@ -864,7 +1046,11 @@ impl CaptureOverlayView {
 
     fn copy_hovered_color(&mut self, cx: &mut Context<Self>) {
         let phys = self.session.cursor_physical();
-        let Some(color) = sample_pixel(&self.frame.rgba, self.frame.size, phys) else {
+        let Some(bgra) = self.frame_bgra_bytes() else {
+            return;
+        };
+        let Some(color) = sample_pixel_with_format(bgra, self.frame_size, PixelFormat::Bgra8, phys)
+        else {
             return;
         };
         let hex = color.to_hex();
@@ -873,8 +1059,7 @@ impl CaptureOverlayView {
             return;
         }
         tracing::info!(hex = %hex, "copied pixel hex color to clipboard");
-        let lang = resolve_language(self.settings.get().language);
-        self.show_toast(fmt_copied_hex(lang, &hex), cx);
+        self.show_toast(fmt_copied_hex(self.session_lang, &hex), cx);
     }
 
     pub(super) fn copy_selection_and_close(&mut self, cx: &mut Context<Self>) {
@@ -884,11 +1069,14 @@ impl CaptureOverlayView {
         let Some(phys_rect) = self.session.selection_physical_rect() else {
             return;
         };
+        let Some(source_image) = self.render_image.clone() else {
+            return;
+        };
 
-        let frame = Arc::clone(&self.frame);
+        let frame_size = self.frame_size;
         let annotations = self.annotations.items().to_vec();
         let selection_origin = LogicalPoint::new(sel.rect().x, sel.rect().y);
-        let scale_factor = self.frame.display.scale_factor;
+        let scale_factor = self.display.scale_factor;
         let clipboard = Arc::clone(&self.services.clipboard);
 
         // Dismiss all overlay windows immediately (<2ms perceived latency) and
@@ -898,7 +1086,12 @@ impl CaptureOverlayView {
         cx.background_executor()
             .spawn(async move {
                 let started = Instant::now();
-                let Some(mut cropped) = crop_rgba(&frame.rgba, frame.size, phys_rect) else {
+                let Some(bgra) = source_image.as_bytes(0) else {
+                    return;
+                };
+                let Some(mut cropped) =
+                    crop_to_rgba(bgra, frame_size, PixelFormat::Bgra8, phys_rect)
+                else {
                     tracing::warn!("selected region was empty after clamping");
                     return;
                 };
@@ -928,11 +1121,14 @@ impl CaptureOverlayView {
         let Some(phys_rect) = self.session.selection_physical_rect() else {
             return;
         };
+        let Some(source_image) = self.render_image.clone() else {
+            return;
+        };
 
-        let frame = Arc::clone(&self.frame);
+        let frame_size = self.frame_size;
         let annotations = self.annotations.items().to_vec();
         let selection_origin = LogicalPoint::new(sel.rect().x, sel.rect().y);
-        let scale_factor = self.frame.display.scale_factor;
+        let scale_factor = self.display.scale_factor;
         let path = default_save_path(&self.settings);
 
         // Dismiss all overlay windows immediately and write PNG off the main thread.
@@ -941,7 +1137,12 @@ impl CaptureOverlayView {
         cx.background_executor()
             .spawn(async move {
                 let started = Instant::now();
-                let Some(mut cropped) = crop_rgba(&frame.rgba, frame.size, phys_rect) else {
+                let Some(bgra) = source_image.as_bytes(0) else {
+                    return;
+                };
+                let Some(mut cropped) =
+                    crop_to_rgba(bgra, frame_size, PixelFormat::Bgra8, phys_rect)
+                else {
                     return;
                 };
                 composite_annotations(&mut cropped, selection_origin, scale_factor, &annotations);
@@ -975,22 +1176,30 @@ impl Focusable for CaptureOverlayView {
 
 impl Render for CaptureOverlayView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Evict any replaced blur-preview textures from Metal's sprite atlas.
+        self.flush_retired_images(window);
+
+        let Some(backdrop_image) = self.render_image.clone() else {
+            // Window is currently parked off-screen in the reusable overlay pool.
+            return div().id("captr-overlay-root").size_full();
+        };
+
         let viewport = window.viewport_size();
         let viewport_w = f64::from(f32::from(viewport.width));
         let viewport_h = f64::from(f32::from(viewport.height));
         let display_w = if viewport_w > 1.0 {
-            viewport_w.min(self.frame.display.bounds.width) as f32
+            viewport_w.min(self.display.bounds.width) as f32
         } else {
-            self.frame.display.bounds.width as f32
+            self.display.bounds.width as f32
         };
         let display_h = if viewport_h > 1.0 {
-            viewport_h.min(self.frame.display.bounds.height) as f32
+            viewport_h.min(self.display.bounds.height) as f32
         } else {
-            self.frame.display.bounds.height as f32
+            self.display.bounds.height as f32
         };
         let display_size = LogicalSize::new(f64::from(display_w), f64::from(display_h));
 
-        let display_id = self.frame.display.id;
+        let display_id = self.display.id;
         let another_display_locked = self
             .registry
             .locked_display()
@@ -1022,23 +1231,46 @@ impl Render for CaptureOverlayView {
                 || matches!(self.session.phase(), CapturePhase::DraggingNew { .. }));
         let cursor = self.session.cursor();
         let cursor_phys = self.session.cursor_physical();
+        let bgra = backdrop_image.as_bytes(0).unwrap_or(&[]);
         let hovered_color =
-            sample_pixel(&self.frame.rgba, self.frame.size, cursor_phys).unwrap_or_default();
-        let loupe_grid = if show_loupe {
-            extract_loupe_grid(&self.frame.rgba, self.frame.size, cursor_phys, 5)
+            sample_pixel_with_format(bgra, self.frame_size, PixelFormat::Bgra8, cursor_phys)
+                .unwrap_or_default();
+        let loupe_img = if show_loupe {
+            let cached_hit = self
+                .cached_loupe
+                .as_ref()
+                .filter(|(pt, _)| *pt == cursor_phys)
+                .map(|(_, img)| Arc::clone(img));
+            if let Some(hit) = cached_hit {
+                Some(hit)
+            } else {
+                let grid = extract_loupe_grid_with_format(
+                    bgra,
+                    self.frame_size,
+                    PixelFormat::Bgra8,
+                    cursor_phys,
+                    5,
+                );
+                if grid.is_empty() {
+                    None
+                } else {
+                    let next = build_loupe_render_image(&grid);
+                    if let Some((_, old)) =
+                        self.cached_loupe.replace((cursor_phys, Arc::clone(&next)))
+                    {
+                        let _ = window.drop_image(old);
+                    }
+                    Some(next)
+                }
+            }
         } else {
-            Vec::new()
+            if let Some((_, old)) = self.cached_loupe.take() {
+                let _ = window.drop_image(old);
+            }
+            None
         };
 
-        let committed_empty = self.annotations.items().is_empty();
-        let mut all_shapes: Vec<AnnotationShape> = if committed_empty {
-            Vec::new()
-        } else {
-            self.annotations.items().to_vec()
-        };
-        if let Some(draft) = self.draft_shape.clone() {
-            all_shapes.push(draft);
-        }
+        let all_shapes = Arc::clone(&self.cached_vector_shapes);
         let ocr_for_canvas = if self.ocr_active {
             self.ocr_layer.clone()
         } else {
@@ -1077,7 +1309,7 @@ impl Render for CaptureOverlayView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_key_down(cx.listener(Self::on_key_down))
             .child(
-                img(self.render_image.clone())
+                img(backdrop_image)
                     .absolute()
                     .inset_0()
                     .w(px(display_w))
@@ -1101,8 +1333,8 @@ impl Render for CaptureOverlayView {
         if let Some(rect) = highlight
             && !rect.is_empty()
         {
-            let phys_w = (rect.width * self.frame.display.scale_factor).round() as u32;
-            let phys_h = (rect.height * self.frame.display.scale_factor).round() as u32;
+            let phys_w = (rect.width * self.display.scale_factor).round() as u32;
+            let phys_h = (rect.height * self.display.scale_factor).round() as u32;
             let badge_y = if rect.y >= 36.0 {
                 rect.y as f32 - 32.0
             } else {
@@ -1127,8 +1359,9 @@ impl Render for CaptureOverlayView {
             );
         }
 
-        // Circular pixel loupe + monospace HEX/coordinate pill while hovering or dragging.
-        if show_loupe && !loupe_grid.is_empty() {
+        // Circular Retina-sharp pixel loupe (LUT-rasterized + texture-evicted)
+        // + monospace HEX/coordinate pill while hovering or dragging.
+        if let Some(loupe_img) = loupe_img {
             const LOUPE_SIZE: f32 = 110.0;
             const PILL_GAP: f32 = 5.0;
             const WIDGET_W: f64 = 148.0;
@@ -1136,7 +1369,6 @@ impl Render for CaptureOverlayView {
 
             let loupe_layout =
                 compute_loupe_layout(cursor, display_size, LogicalSize::new(WIDGET_W, WIDGET_H));
-            let loupe_img = build_loupe_render_image(&loupe_grid, 11, 220);
 
             root = root.child(
                 div()
@@ -1203,11 +1435,7 @@ impl Render for CaptureOverlayView {
             && let Some(sel) = self.session.selection()
         {
             let ocr_has_results = self.ocr_layer.as_ref().is_some_and(|l| !l.is_empty());
-            let ocr_selected_count = self
-                .ocr_layer
-                .as_ref()
-                .map_or(0, OcrLayerState::selected_count);
-            let lang = resolve_language(self.settings.get().language);
+            let ocr_selected_count = self.ocr_layer.as_ref().map_or(0, |l| l.selected_count());
             root = root.child(render_inline_toolbar(
                 sel.rect(),
                 display_size,
@@ -1218,7 +1446,7 @@ impl Render for CaptureOverlayView {
                 self.ocr_active,
                 ocr_has_results,
                 ocr_selected_count,
-                lang,
+                self.session_lang,
                 cx,
             ));
         }

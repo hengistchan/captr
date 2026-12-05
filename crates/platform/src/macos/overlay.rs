@@ -72,6 +72,9 @@ impl WindowOverlayExt for MacWindowOverlayExt {
                 // Disable AppKit UtilityWindow fade/pop animations so opening
                 // and closing multi-monitor overlays never flashes other screens.
                 window.setAnimationBehavior(NSWindowAnimationBehavior::None);
+                // Restore full opacity in case this window was previously hidden
+                // in the reusable overlay window pool.
+                window.setAlphaValue(1.0);
                 // Set level BEFORE `setFrame_display` so AppKit does not constrain
                 // the top edge below the system menu bar (preventing double menu bars).
                 window.setLevel(NSScreenSaverWindowLevel);
@@ -85,6 +88,8 @@ impl WindowOverlayExt for MacWindowOverlayExt {
 
                 // Snap the NSWindow frame to 100% of the physical display bounds
                 // (covering menu bar & notch) in AppKit bottom-left coordinates.
+                // Pass `display = false` so AppKit does not force an extra
+                // synchronous redraw before `orderFront`.
                 let screens = NSScreen::screens(mtm);
                 if let Some(primary) = screens.firstObject() {
                     let primary_height = primary.frame().size.height;
@@ -93,7 +98,7 @@ impl WindowOverlayExt for MacWindowOverlayExt {
                         NSPoint::new(appkit_rect.x, appkit_rect.y),
                         NSSize::new(appkit_rect.width, appkit_rect.height),
                     );
-                    window.setFrame_display(ns_frame, true);
+                    window.setFrame_display(ns_frame, false);
                 }
 
                 // Changing styleMask to Borderless resigns first responder on macOS;
@@ -199,6 +204,23 @@ impl WindowOverlayExt for MacWindowOverlayExt {
             window.setAnimationBehavior(NSWindowAnimationBehavior::None);
             window.setIgnoresMouseEvents(true);
             window.setAlphaValue(0.0);
+        }
+        Ok(())
+    }
+
+    fn hide_window(&self, handle: RawWindowHandle) -> Result<(), PlatformError> {
+        let _mtm = MainThreadMarker::new().ok_or(PlatformError::NotMainThread)?;
+        let RawWindowHandle::AppKit(appkit) = handle else {
+            return Err(PlatformError::InvalidWindowHandle);
+        };
+        // SAFETY: `ns_view` is a valid live `NSView` on the main thread; this
+        // pooled window stays alive in GPUI so `orderOut:` is completely safe
+        // and removes the window from WindowServer compositing (0% idle cost).
+        let ns_view = unsafe { &*appkit.ns_view.as_ptr().cast::<NSView>() };
+        if let Some(window) = ns_view.window() {
+            window.setAnimationBehavior(NSWindowAnimationBehavior::None);
+            window.setIgnoresMouseEvents(true);
+            window.orderOut(None);
         }
         Ok(())
     }

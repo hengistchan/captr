@@ -193,11 +193,7 @@ fn synthetic_desktop_frame() -> (CapturedFrame, WindowSnapshot) {
         is_primary: true,
     };
 
-    let frame = CapturedFrame {
-        display,
-        size: PhysicalSize::new(width, height),
-        rgba,
-    };
+    let frame = CapturedFrame::from_rgba(display, PhysicalSize::new(width, height), rgba);
 
     let snapshot = WindowSnapshot::new(vec![
         WindowInfo {
@@ -304,7 +300,7 @@ fn e2e_overlay_visual_and_interaction_flows() {
     cx.update(gpui_kit::init);
 
     let (frame, snapshot) = synthetic_desktop_frame();
-    let render_image = build_render_image(&frame.rgba, frame.size);
+    let render_image = build_render_image(&frame.pixels, frame.size);
     let (services, clipboard) = mock_services();
     let registry = OverlayWindowRegistry::default();
     let pin_registry = PinWindowRegistry::default();
@@ -314,7 +310,8 @@ fn e2e_overlay_visual_and_interaction_flows() {
         .open_offscreen_window(size(px(1280.0), px(800.0)), |window, cx| {
             cx.new(|cx| {
                 CaptureOverlayView::new(
-                    frame,
+                    frame.display,
+                    frame.size,
                     render_image,
                     Arc::new(snapshot),
                     services,
@@ -432,8 +429,8 @@ fn e2e_multimonitor_loupe_exclusivity_and_fullscreen_toolbar() {
         is_on_screen: true,
     }]));
 
-    let render1 = build_render_image(&frame1.rgba, frame1.size);
-    let render2 = build_render_image(&frame2.rgba, frame2.size);
+    let render1 = build_render_image(&frame1.pixels, frame1.size);
+    let render2 = build_render_image(&frame2.pixels, frame2.size);
     let (services, _) = mock_services();
     let registry = OverlayWindowRegistry::default();
     let pin_registry = PinWindowRegistry::default();
@@ -443,7 +440,8 @@ fn e2e_multimonitor_loupe_exclusivity_and_fullscreen_toolbar() {
         .open_offscreen_window(size(px(1280.0), px(800.0)), |window, cx| {
             cx.new(|cx| {
                 CaptureOverlayView::new(
-                    frame1,
+                    frame1.display,
+                    frame1.size,
                     render1,
                     Arc::clone(&fullscreen_snapshot),
                     services.clone(),
@@ -463,7 +461,8 @@ fn e2e_multimonitor_loupe_exclusivity_and_fullscreen_toolbar() {
         .open_offscreen_window(size(px(1280.0), px(800.0)), |window, cx| {
             cx.new(|cx| {
                 CaptureOverlayView::new(
-                    frame2,
+                    frame2.display,
+                    frame2.size,
                     render2,
                     Arc::clone(&fullscreen_snapshot),
                     services,
@@ -513,7 +512,7 @@ fn e2e_stage4_ocr_and_smart_pin_flows() {
     cx.update(gpui_kit::init);
 
     let (frame, snapshot) = synthetic_desktop_frame();
-    let render_image = build_render_image(&frame.rgba, frame.size);
+    let render_image = build_render_image(&frame.pixels, frame.size);
     let (services, clipboard) = mock_services();
     let registry = OverlayWindowRegistry::default();
     let pin_registry = PinWindowRegistry::default();
@@ -523,7 +522,8 @@ fn e2e_stage4_ocr_and_smart_pin_flows() {
         .open_offscreen_window(size(px(1280.0), px(800.0)), |window, cx| {
             cx.new(|cx| {
                 CaptureOverlayView::new(
-                    frame.clone(),
+                    frame.display,
+                    frame.size,
                     render_image.clone(),
                     Arc::new(snapshot),
                     services.clone(),

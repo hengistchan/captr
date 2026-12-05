@@ -1,7 +1,19 @@
 //! Pure Rust RGBA8 pixel buffer operations: cropping, sampling, loupe grid, and
 //! color formatting.
 
+use std::sync::OnceLock;
+
 use crate::coords::{PhysicalPoint, PhysicalRect, PhysicalSize};
+
+/// Byte order of tightly packed 32-bit pixels (`4` bytes per pixel).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PixelFormat {
+    /// `[R, G, B, A]` — used for PNG export, clipboard encoding, and Vision OCR.
+    #[default]
+    Rgba8,
+    /// `[B, G, R, A]` — native macOS `CGImage` / Metal `RenderImage` layout.
+    Bgra8,
+}
 
 /// An 8-bit RGBA color sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -45,9 +57,15 @@ pub struct RgbaImageData {
     pub rgba: Vec<u8>,
 }
 
-/// Samples a single pixel from an RGBA8 buffer, returning `None` if out of bounds.
+/// Samples a single pixel from a tightly packed buffer with the given
+/// [`PixelFormat`], returning `None` if out of bounds.
 #[must_use]
-pub fn sample_pixel(rgba: &[u8], size: PhysicalSize, point: PhysicalPoint) -> Option<RgbaColor> {
+pub fn sample_pixel_with_format(
+    pixels: &[u8],
+    size: PhysicalSize,
+    format: PixelFormat,
+    point: PhysicalPoint,
+) -> Option<RgbaColor> {
     if point.x < 0 || point.y < 0 {
         return None;
     }
@@ -57,20 +75,35 @@ pub fn sample_pixel(rgba: &[u8], size: PhysicalSize, point: PhysicalPoint) -> Op
         return None;
     }
     let idx = ((y as usize) * (size.width as usize) + (x as usize)) * 4;
-    let slice = rgba.get(idx..idx + 4)?;
-    Some(RgbaColor::new(slice[0], slice[1], slice[2], slice[3]))
+    let slice = pixels.get(idx..idx + 4)?;
+    Some(match format {
+        PixelFormat::Rgba8 => RgbaColor::new(slice[0], slice[1], slice[2], slice[3]),
+        PixelFormat::Bgra8 => RgbaColor::new(slice[2], slice[1], slice[0], slice[3]),
+    })
 }
 
-/// Crops `rect` out of an RGBA8 frame buffer, clamping cleanly to `[0, size]`.
-///
-/// Returns `None` if the clamped region has zero width or height, or if `rgba`
-/// is smaller than `size.width * size.height * 4`.
+/// Samples a single pixel from an RGBA8 buffer, returning `None` if out of bounds.
 #[must_use]
-pub fn crop_rgba(rgba: &[u8], size: PhysicalSize, rect: PhysicalRect) -> Option<RgbaImageData> {
+pub fn sample_pixel(rgba: &[u8], size: PhysicalSize, point: PhysicalPoint) -> Option<RgbaColor> {
+    sample_pixel_with_format(rgba, size, PixelFormat::Rgba8, point)
+}
+
+/// Crops `rect` out of a tightly packed buffer of any [`PixelFormat`] and
+/// returns tightly packed lossless **RGBA8** pixels (`size.width * size.height * 4`).
+///
+/// When `format == PixelFormat::Bgra8`, channel swapping happens only for the
+/// cropped selection region rather than the entire Retina display frame.
+#[must_use]
+pub fn crop_to_rgba(
+    pixels: &[u8],
+    size: PhysicalSize,
+    format: PixelFormat,
+    rect: PhysicalRect,
+) -> Option<RgbaImageData> {
     let expected_len = (size.width as usize)
         .checked_mul(size.height as usize)?
         .checked_mul(4)?;
-    if rgba.len() < expected_len {
+    if pixels.len() < expected_len {
         return None;
     }
 
@@ -97,13 +130,56 @@ pub fn crop_rgba(rgba: &[u8], size: PhysicalSize, rect: PhysicalRect) -> Option<
 
     for row in y1..y2 {
         let start = (row as usize) * src_stride + (x1 as usize) * 4;
-        out.extend_from_slice(&rgba[start..start + row_bytes]);
+        out.extend_from_slice(&pixels[start..start + row_bytes]);
+    }
+
+    if format == PixelFormat::Bgra8 {
+        swap_red_blue_in_place(&mut out);
     }
 
     Some(RgbaImageData {
         size: PhysicalSize::new(out_w, out_h),
         rgba: out,
     })
+}
+
+/// Crops `rect` out of an RGBA8 frame buffer, clamping cleanly to `[0, size]`.
+///
+/// Returns `None` if the clamped region has zero width or height, or if `rgba`
+/// is smaller than `size.width * size.height * 4`.
+#[must_use]
+pub fn crop_rgba(rgba: &[u8], size: PhysicalSize, rect: PhysicalRect) -> Option<RgbaImageData> {
+    crop_to_rgba(rgba, size, PixelFormat::Rgba8, rect)
+}
+
+/// Extracts a `(2 * radius + 1) x (2 * radius + 1)` grid of pixel colors centered
+/// on `center` from a buffer with the given [`PixelFormat`].
+///
+/// Pixels outside the image bounds are filled with opaque black.
+#[must_use]
+pub fn extract_loupe_grid_with_format(
+    pixels: &[u8],
+    size: PhysicalSize,
+    format: PixelFormat,
+    center: PhysicalPoint,
+    radius: i32,
+) -> Vec<RgbaColor> {
+    let radius = radius.max(0);
+    let side = (radius * 2 + 1) as usize;
+    let mut grid = Vec::with_capacity(side * side);
+    for dy in -radius..=radius {
+        for dx in -radius..=radius {
+            let color = sample_pixel_with_format(
+                pixels,
+                size,
+                format,
+                PhysicalPoint::new(center.x + dx, center.y + dy),
+            )
+            .unwrap_or(RgbaColor::new(0, 0, 0, 255));
+            grid.push(color);
+        }
+    }
+    grid
 }
 
 /// Extracts a `(2 * radius + 1) x (2 * radius + 1)` grid of pixel colors centered
@@ -117,17 +193,15 @@ pub fn extract_loupe_grid(
     center: PhysicalPoint,
     radius: i32,
 ) -> Vec<RgbaColor> {
-    let radius = radius.max(0);
-    let side = (radius * 2 + 1) as usize;
-    let mut grid = Vec::with_capacity(side * side);
-    for dy in -radius..=radius {
-        for dx in -radius..=radius {
-            let color = sample_pixel(rgba, size, PhysicalPoint::new(center.x + dx, center.y + dy))
-                .unwrap_or(RgbaColor::new(0, 0, 0, 255));
-            grid.push(color);
-        }
+    extract_loupe_grid_with_format(rgba, size, PixelFormat::Rgba8, center, radius)
+}
+
+/// Swaps red and blue channels in place for a tightly packed 32-bit buffer
+/// (`RGBA8 <-> BGRA8`, lossless).
+pub fn swap_red_blue_in_place(pixels: &mut [u8]) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
     }
-    grid
 }
 
 /// Converts a tightly packed RGBA8 buffer into BGRA8 (as required by GPUI's
@@ -135,9 +209,134 @@ pub fn extract_loupe_grid(
 #[must_use]
 pub fn rgba_to_bgra(rgba: &[u8]) -> Vec<u8> {
     let mut bgra = rgba.to_vec();
-    for pixel in bgra.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
+    swap_red_blue_in_place(&mut bgra);
+    bgra
+}
+
+/// Converts a tightly packed BGRA8 buffer into RGBA8 (lossless).
+#[must_use]
+pub fn bgra_to_rgba(bgra: &[u8]) -> Vec<u8> {
+    rgba_to_bgra(bgra)
+}
+
+/// Precomputed per-pixel lookup entry for fast, zero-float circular loupe
+/// rasterization at a fixed `220 × 220` Retina diameter (`11 × 11` grid).
+#[derive(Clone, Copy)]
+struct LoupeLutEntry {
+    /// Grid cell index (`0..121`).
+    cell_idx: u8,
+    /// Analytical anti-aliased circular alpha (`0` outside circle).
+    alpha: u8,
+    /// `0` = pixel color, `1` = subtle gridline, `2` = outer black reticle, `3` = inner white reticle.
+    kind: u8,
+}
+
+const LOUPE_DIM: usize = 220;
+const LOUPE_SIDE: usize = 11;
+
+fn loupe_lut_220x11() -> &'static [LoupeLutEntry] {
+    static LUT: OnceLock<Vec<LoupeLutEntry>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let dim_f = LOUPE_DIM as f32;
+        let center_f = dim_f * 0.5;
+        let radius = center_f - 0.5;
+        let cell_px = dim_f / (LOUPE_SIDE as f32);
+        let center_cell = LOUPE_SIDE / 2;
+        let ring_w = (cell_px / 10.0).round().max(1.0);
+
+        let mut lut = Vec::with_capacity(LOUPE_DIM * LOUPE_DIM);
+        for py in 0..LOUPE_DIM {
+            let dy = (py as f32 + 0.5) - center_f;
+            let row = (((py as f32) / cell_px).floor() as usize).min(LOUPE_SIDE - 1);
+            let local_y = (py as f32) - (row as f32) * cell_px;
+
+            for px_x in 0..LOUPE_DIM {
+                let dx = (px_x as f32 + 0.5) - center_f;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist >= radius + 0.75 {
+                    lut.push(LoupeLutEntry {
+                        cell_idx: 0,
+                        alpha: 0,
+                        kind: 0,
+                    });
+                    continue;
+                }
+                let alpha = if dist <= radius - 0.75 {
+                    255u8
+                } else {
+                    let t = (radius + 0.75 - dist) / 1.5;
+                    (t.clamp(0.0, 1.0) * 255.0).round() as u8
+                };
+
+                let col = (((px_x as f32) / cell_px).floor() as usize).min(LOUPE_SIDE - 1);
+                let local_x = (px_x as f32) - (col as f32) * cell_px;
+
+                let kind = if row == center_cell && col == center_cell {
+                    let edge_dist = local_x
+                        .min(cell_px - 1.0 - local_x)
+                        .min(local_y)
+                        .min(cell_px - 1.0 - local_y);
+                    if edge_dist < ring_w {
+                        2
+                    } else if edge_dist < ring_w * 2.0 {
+                        3
+                    } else {
+                        0
+                    }
+                } else if local_x < 1.0 || local_y < 1.0 {
+                    1
+                } else {
+                    0
+                };
+
+                lut.push(LoupeLutEntry {
+                    cell_idx: (row * LOUPE_SIDE + col) as u8,
+                    alpha,
+                    kind,
+                });
+            }
+        }
+        lut
+    })
+}
+
+/// Rasterizes an `11 × 11` pixel grid into a Retina-sharp `220 × 220`
+/// analytically circular-clipped **BGRA8** buffer using a one-time precomputed
+/// lookup table (zero per-frame `sqrt` or floating-point math).
+#[must_use]
+pub fn rasterize_loupe_bgra_220(grid: &[RgbaColor]) -> Vec<u8> {
+    let mut bgra = vec![0u8; LOUPE_DIM * LOUPE_DIM * 4];
+    if grid.len() < LOUPE_SIDE * LOUPE_SIDE {
+        return bgra;
     }
+
+    let lut = loupe_lut_220x11();
+    for (dst, entry) in bgra.as_chunks_mut::<4>().0.iter_mut().zip(lut.iter()) {
+        if entry.alpha == 0 {
+            continue;
+        }
+        let (b, g, r) = match entry.kind {
+            2 => (0, 0, 0),
+            3 => (255, 255, 255),
+            1 => {
+                let c = grid[entry.cell_idx as usize];
+                (
+                    ((u16::from(c.b) * 212) >> 8) as u8,
+                    ((u16::from(c.g) * 212) >> 8) as u8,
+                    ((u16::from(c.r) * 212) >> 8) as u8,
+                )
+            }
+            _ => {
+                let c = grid[entry.cell_idx as usize];
+                (c.b, c.g, c.r)
+            }
+        };
+        dst[0] = b;
+        dst[1] = g;
+        dst[2] = r;
+        dst[3] = entry.alpha;
+    }
+
     bgra
 }
 
@@ -201,5 +400,25 @@ mod tests {
     fn rgba_to_bgra_swaps_red_and_blue() {
         let bgra = rgba_to_bgra(&[10, 20, 30, 255, 1, 2, 3, 128]);
         assert_eq!(bgra, vec![30, 20, 10, 255, 3, 2, 1, 128]);
+        assert_eq!(bgra_to_rgba(&bgra), vec![10, 20, 30, 255, 1, 2, 3, 128]);
+    }
+
+    #[test]
+    fn bgra_sampling_and_crop_to_rgba_are_lossless() {
+        let (size, rgba) = test_buffer_4x4();
+        let bgra = rgba_to_bgra(&rgba);
+        assert_eq!(
+            sample_pixel_with_format(&bgra, size, PixelFormat::Bgra8, PhysicalPoint::new(2, 3)),
+            Some(RgbaColor::new(100, 150, 128, 255))
+        );
+        let cropped = crop_to_rgba(
+            &bgra,
+            size,
+            PixelFormat::Bgra8,
+            PhysicalRect::new(1, 1, 10, 2),
+        )
+        .unwrap();
+        let expected = crop_rgba(&rgba, size, PhysicalRect::new(1, 1, 10, 2)).unwrap();
+        assert_eq!(cropped, expected);
     }
 }

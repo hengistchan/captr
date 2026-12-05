@@ -60,7 +60,7 @@ pub fn default_services() -> Result<PlatformServices, PlatformError> {
     #[cfg(target_os = "macos")]
     {
         Ok(PlatformServices {
-            capturer: Arc::new(crate::macos::MacScreenCapturer),
+            capturer: Arc::new(crate::macos::MacScreenCapturer::new()),
             windows: Arc::new(crate::macos::MacWindowDetector),
             ui_elements: Arc::new(crate::macos::MacUiElementDetector),
             ocr: Arc::new(crate::macos::MacVisionOcrEngine),

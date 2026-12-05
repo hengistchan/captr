@@ -3,10 +3,13 @@
 //! 100% platform-agnostic GPUI orchestration:
 //! - Boots the native menu-bar shell via [`captr_platform::init_platform_shell`]
 //!   using an event-driven channel (0% idle CPU, sub-millisecond trigger latency).
+//! - Prewarms `ScreenCaptureKit` display metadata on a background thread after
+//!   startup when Screen Recording permission is already granted.
 //! - Acquires an atomic re-entrancy guard before snapshotting displays & windows
-//!   in parallel on a background thread (including off-main-thread RGBA→BGRA
-//!   conversion for GPUI `RenderImage`).
-//! - Spawns one borderless per-display overlay window per active monitor.
+//!   in parallel on a background thread (zero-copy native BGRA8 → GPUI
+//!   `RenderImage`, zero duplicate 4K/5K buffers).
+//! - Reuses per-display borderless overlay windows from [`OverlayWindowRegistry`]
+//!   so subsequent captures avoid cold `NSWindow`/Metal initialization.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,7 +27,7 @@ use tracing_subscriber::EnvFilter;
 
 use captr_app::i18n::resolve_language;
 use captr_app::overlay::CaptureOverlayView;
-use captr_app::overlay::canvas::build_render_image;
+use captr_app::overlay::canvas::build_render_image_owned_bgra;
 use captr_app::overlay::registry::OverlayWindowRegistry;
 use captr_app::pin::registry::PinWindowRegistry;
 use captr_app::settings::{PreferencesWindowRegistry, SharedSettings, apply_theme_preference};
@@ -63,6 +66,17 @@ fn bootstrap_app(cx: &mut App) {
     let prefs_window = PreferencesWindowRegistry::default();
     let initial_hotkey = settings.get().capture_hotkey;
     let initial_lang = resolve_language(settings.get().language);
+
+    // Prewarm ScreenCaptureKit display metadata off the main thread once
+    // Screen Recording is already granted so the very first capture hits cache.
+    if services.permissions.screen_recording_status() == PermissionStatus::Granted {
+        let capturer = Arc::clone(&services.capturer);
+        cx.background_executor()
+            .spawn(async move {
+                capturer.prewarm();
+            })
+            .detach();
+    }
 
     cx.spawn(async move |cx| {
         // Wait one brief tick after `applicationDidFinishLaunching` so macOS
@@ -133,13 +147,15 @@ fn start_capture_session(
     settings: SharedSettings,
     cx: &mut App,
 ) {
+    let session_started = Instant::now();
+
     // Prevent overlapping ScreenCaptureKit snapshots on rapid double-presses.
     let Some(in_flight_guard) = registry.try_begin_snapshot() else {
         tracing::debug!("capture snapshot already in flight; ignoring duplicate trigger");
         return;
     };
 
-    // Dismiss any existing capture overlay before taking a fresh snapshot.
+    // Hide any existing capture overlay before taking a fresh snapshot.
     registry.close_all(services.overlay.as_ref(), cx);
 
     if services.permissions.screen_recording_status() != PermissionStatus::Granted {
@@ -149,8 +165,8 @@ fn start_capture_session(
         return;
     }
 
-    // Snapshot frames, convert RGBA->BGRA RenderImages, and snapshot desktop
-    // windows on a background thread BEFORE opening any overlay window.
+    // Snapshot display frames (native lossless BGRA8) and desktop windows in
+    // parallel on a background thread BEFORE showing any overlay window.
     cx.spawn(async move |cx| {
         let _guard = in_flight_guard;
         let bg_services = services.clone();
@@ -159,8 +175,6 @@ fn start_capture_session(
             .background_executor()
             .spawn(async move {
                 let started = Instant::now();
-                // Snapshot desktop windows concurrently with ScreenCaptureKit display
-                // capture, then build per-display BGRA RenderImages in parallel.
                 let (frames, windows) = std::thread::scope(|scope| {
                     let win_handle = scope.spawn(|| bg_services.windows.snapshot_windows());
                     let frames_res = bg_services.capturer.capture_all_displays();
@@ -173,33 +187,30 @@ fn start_capture_session(
                 })?;
                 let capture_ms = started.elapsed().as_millis();
 
-                let bgra_started = Instant::now();
-                let prepared: Vec<_> = std::thread::scope(|scope| {
-                    let handles: Vec<_> = frames
-                        .into_iter()
-                        .map(|frame| {
-                            scope.spawn(move || {
-                                let render_image = build_render_image(&frame.rgba, frame.size);
-                                (frame, render_image)
-                            })
-                        })
-                        .collect();
-                    handles.into_iter().filter_map(|h| h.join().ok()).collect()
-                });
-                let bgra_ms = bgra_started.elapsed().as_millis();
+                // Zero-copy move of native BGRA8 pixels directly into GPUI RenderImage.
+                let wrap_started = Instant::now();
+                let prepared: Vec<_> = frames
+                    .into_iter()
+                    .map(|frame| {
+                        let display = frame.display;
+                        let phys_size = frame.size;
+                        let render_image =
+                            build_render_image_owned_bgra(frame.into_bgra(), phys_size);
+                        (display, phys_size, render_image)
+                    })
+                    .collect();
+                let prepare_img_ms = wrap_started.elapsed().as_millis();
 
-                tracing::info!(
-                    displays = prepared.len(),
+                Ok::<_, captr_platform::PlatformError>((
+                    prepared,
+                    windows,
                     capture_ms,
-                    bgra_ms,
-                    total_ms = started.elapsed().as_millis(),
-                    "prepared multi-display snapshot"
-                );
-                Ok::<_, captr_platform::PlatformError>((prepared, windows))
+                    prepare_img_ms,
+                ))
             })
             .await;
 
-        let (prepared_frames, windows) = match snapshot_result {
+        let (prepared_frames, windows, capture_ms, prepare_img_ms) = match snapshot_result {
             Ok(data) => data,
             Err(err) => {
                 tracing::error!(error = %err, "failed to snapshot displays before overlay");
@@ -208,23 +219,36 @@ fn start_capture_session(
         };
 
         let window_snapshot = Arc::new(windows);
+        let display_count = prepared_frames.len();
+        let mut reused_count = 0usize;
+        let mut opened_count = 0usize;
 
-        // Open all per-display GPUI windows first while `App` is borrowed, then
-        // apply native `NSWindow` frame/level configuration OUTSIDE `cx.update`
-        // so synchronous AppKit `windowDidResize:` / `windowDidMove:` callbacks
-        // never collide with GPUI's `App` RefCell borrow.
-        let mut pending_native_configs = Vec::with_capacity(prepared_frames.len());
+        // Reuse pooled per-display windows or open new ones while `App` is
+        // borrowed, then apply native `NSWindow` frame/level/orderFront OUTSIDE
+        // `cx.update` so synchronous AppKit delegate callbacks never collide
+        // with GPUI's `App` RefCell borrow.
+        let ui_started = Instant::now();
+        let mut pending_native_configs = Vec::with_capacity(display_count);
         cx.update(|cx| {
-            for (frame, render_image) in prepared_frames {
-                let display_id = frame.display.id;
-                let display_bounds = frame.display.bounds;
-                let make_key = frame.display.is_primary;
+            for (display, phys_size, render_image) in prepared_frames {
+                let display_id = display.id;
+                let display_bounds = display.bounds;
+                let make_key = display.is_primary;
 
-                // Configure GPUI cleanly up front for macOS per-display overlays:
-                // - `display_id` + display-local origin `(0, 0)` (gpui-pre-macos adds screen_frame.origin)
-                // - `show: false, focus: false` so the window never flashes with initial Titled/PopUp defaults
-                // - `inactive_frame_interval: None` so secondary/tertiary monitors stay 120fps (not 30fps)
-                // - `Transparent` background so no opaque white/black frame flashes on open or teardown
+                if let Some(raw) = registry.try_reuse_window(
+                    display,
+                    phys_size,
+                    &render_image,
+                    &window_snapshot,
+                    cx,
+                ) {
+                    reused_count += 1;
+                    pending_native_configs.push((raw, display_bounds, make_key));
+                    continue;
+                }
+
+                // Cold path (first capture or after display hot-plug/resize):
+                // configure GPUI cleanly up front for macOS per-display overlays.
                 let bounds = Bounds::new(
                     point(px(0.0), px(0.0)),
                     size(
@@ -264,7 +288,8 @@ fn start_capture_session(
                     }
                     let view = cx.new(|cx| {
                         CaptureOverlayView::new(
-                            frame,
+                            display,
+                            phys_size,
                             render_image,
                             snap,
                             svc,
@@ -279,8 +304,10 @@ fn start_capture_session(
                     view
                 }) {
                     Ok(handle) => {
+                        opened_count += 1;
                         registry.register_with_view(
                             display_id,
+                            display_bounds,
                             handle.into(),
                             weak_view,
                             raw_handle,
@@ -294,8 +321,14 @@ fn start_capture_session(
                     }
                 }
             }
-        });
 
+            // Tear down any stale pooled windows left over from disconnected
+            // or resized monitors.
+            registry.prune_inactive(services.overlay.as_ref(), cx);
+        });
+        let open_or_reuse_ms = ui_started.elapsed().as_millis();
+
+        let native_started = Instant::now();
         for (raw_handle, display_bounds, make_key) in pending_native_configs {
             if let Err(err) = services.overlay.configure_window(
                 raw_handle,
@@ -307,12 +340,25 @@ fn start_capture_session(
                 tracing::error!(error = %err, "failed to configure native overlay window");
             }
         }
+        let native_config_ms = native_started.elapsed().as_millis();
 
         if registry.is_open()
             && let Err(err) = services.overlay.set_capture_escape_enabled(true)
         {
             tracing::warn!(error = %err, "failed to enable system-wide Esc capture cancel");
         }
+
+        tracing::info!(
+            displays = display_count,
+            reused = reused_count,
+            opened = opened_count,
+            capture_ms,
+            prepare_img_ms,
+            open_or_reuse_ms,
+            native_config_ms,
+            total_ms = session_started.elapsed().as_millis(),
+            "capture overlay ready"
+        );
     })
     .detach();
 }

@@ -1,11 +1,12 @@
 //! Low-level GPUI `canvas` painters for the capture overlay: dimmed mask
-//! cutout, Smart Snap / selection guides, vector annotations, and pixel loupe.
+//! cutout, Smart Snap / selection guides, vector annotations, GPU pixel loupe,
+//! and OCR text-box overlay.
 
 use std::sync::Arc;
 
 use captr_core::annotation::{AnnotationShape, arrow_head_wings};
 use captr_core::coords::{LogicalRect, PhysicalSize};
-use captr_core::image::{RgbaColor, rgba_to_bgra};
+use captr_core::image::{RgbaColor, rasterize_loupe_bgra_220, rgba_to_bgra};
 use captr_core::ocr::OcrLayerState;
 use gpui_kit::{
     BorderStyle, Bounds, PathBuilder, Pixels, RenderImage, Window, point, px, quad, rgba, size,
@@ -19,16 +20,22 @@ pub const fn pack_rgba(c: RgbaColor) -> u32 {
     ((c.r as u32) << 24) | ((c.g as u32) << 16) | ((c.b as u32) << 8) | (c.a as u32)
 }
 
-/// Converts a captured RGBA8 frame into a BGRA [`RenderImage`] ready for Metal
-/// upload. Designed to be called on a **background thread** so the main UI
-/// thread performs zero heavy byte-swapping when opening overlay windows.
+/// Wraps an already tightly packed **BGRA8** pixel buffer into a GPUI
+/// [`RenderImage`] with **zero extra allocation and zero byte-swapping**.
 #[must_use]
-pub fn build_render_image(rgba: &[u8], phys_size: PhysicalSize) -> Arc<RenderImage> {
-    let bgra = rgba_to_bgra(rgba);
+pub fn build_render_image_owned_bgra(bgra: Vec<u8>, phys_size: PhysicalSize) -> Arc<RenderImage> {
     let buffer = RgbaImage::from_raw(phys_size.width, phys_size.height, bgra)
         .unwrap_or_else(|| RgbaImage::new(1, 1));
     let frames = SmallVec::from_elem(Frame::new(buffer), 1);
     Arc::new(RenderImage::new(frames))
+}
+
+/// Converts a tightly packed **RGBA8** buffer into a BGRA [`RenderImage`] ready
+/// for Metal upload. Designed for background-thread use (Smart Pins, blur
+/// previews, and offscreen tests).
+#[must_use]
+pub fn build_render_image(rgba: &[u8], phys_size: PhysicalSize) -> Arc<RenderImage> {
+    build_render_image_owned_bgra(rgba_to_bgra(rgba), phys_size)
 }
 
 /// Paints committed and in-progress vector annotations (`Rectangle`, `Arrow`).
@@ -259,91 +266,13 @@ pub fn paint_dimmed_mask_and_guides(
     }
 }
 
-/// Builds a Retina-sharp, analytically circular-clipped BGRA [`RenderImage`]
-/// for the pixel magnifier (loupe), completely eliminating staircase octagon
-/// gaps and baking in subtle pixel gridlines plus a dual-ring (`1pt` outer
-/// black + `1pt` inner white) center reticle visible on any background.
+/// Builds a Retina-sharp, analytically circular-clipped `220 × 220` BGRA
+/// [`RenderImage`] for the `11 × 11` pixel loupe using the precomputed LUT in
+/// `captr-core` (zero per-frame `sqrt`/float math).
 #[must_use]
-pub fn build_loupe_render_image(
-    grid: &[RgbaColor],
-    side: usize,
-    diameter_px: u32,
-) -> Arc<RenderImage> {
-    let dim = diameter_px.max(side as u32);
-    let mut bgra = vec![0u8; (dim * dim * 4) as usize];
-    if side == 0 || grid.len() < side * side {
-        let buffer = RgbaImage::from_raw(dim, dim, bgra).unwrap_or_else(|| RgbaImage::new(1, 1));
-        return Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(buffer), 1)));
-    }
-
-    let dim_f = dim as f32;
-    let center_f = dim_f * 0.5;
-    let radius = center_f - 0.5;
-    let cell_px = dim_f / (side as f32);
-    let center_cell = side / 2;
-    // 2px at 220px diameter == 1pt on 2x Retina displays.
-    let ring_w = (cell_px / 10.0).round().max(1.0);
-
-    for py in 0..dim {
-        let dy = (py as f32 + 0.5) - center_f;
-        let row = (((py as f32) / cell_px).floor() as usize).min(side - 1);
-        let local_y = (py as f32) - (row as f32) * cell_px;
-
-        for px_x in 0..dim {
-            let dx = (px_x as f32 + 0.5) - center_f;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist >= radius + 0.75 {
-                continue;
-            }
-            let circle_alpha = if dist <= radius - 0.75 {
-                255u8
-            } else {
-                let t = (radius + 0.75 - dist) / 1.5;
-                (t.clamp(0.0, 1.0) * 255.0).round() as u8
-            };
-
-            let col = (((px_x as f32) / cell_px).floor() as usize).min(side - 1);
-            let local_x = (px_x as f32) - (col as f32) * cell_px;
-
-            let c = grid[row * side + col];
-            let mut r = c.r;
-            let mut g = c.g;
-            let mut b = c.b;
-
-            if row == center_cell && col == center_cell {
-                let edge_dist = local_x
-                    .min(cell_px - 1.0 - local_x)
-                    .min(local_y)
-                    .min(cell_px - 1.0 - local_y);
-                if edge_dist < ring_w {
-                    // 1pt outer black frame
-                    r = 0;
-                    g = 0;
-                    b = 0;
-                } else if edge_dist < ring_w * 2.0 {
-                    // 1pt inner white frame
-                    r = 255;
-                    g = 255;
-                    b = 255;
-                }
-            } else if local_x < 1.0 || local_y < 1.0 {
-                // Subtle 1px pixel gridline blended softly over cell color
-                r = ((u16::from(r) * 212) / 255) as u8;
-                g = ((u16::from(g) * 212) / 255) as u8;
-                b = ((u16::from(b) * 212) / 255) as u8;
-            }
-
-            let idx = ((py * dim + px_x) * 4) as usize;
-            // GPUI RenderImage expects BGRA byte order.
-            bgra[idx] = b;
-            bgra[idx + 1] = g;
-            bgra[idx + 2] = r;
-            bgra[idx + 3] = circle_alpha;
-        }
-    }
-
-    let buffer = RgbaImage::from_raw(dim, dim, bgra).unwrap_or_else(|| RgbaImage::new(1, 1));
-    Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(buffer), 1)))
+pub fn build_loupe_render_image(grid: &[RgbaColor]) -> Arc<RenderImage> {
+    let bgra = rasterize_loupe_bgra_220(grid);
+    build_render_image_owned_bgra(bgra, PhysicalSize::new(220, 220))
 }
 
 /// Paints recognized OCR text boxes and any active drag-selection marquee.

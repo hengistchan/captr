@@ -1,27 +1,69 @@
 //! Cross-platform OS capability traits and DTOs.
 
 use captr_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalSize};
+use captr_core::image::{PixelFormat, swap_red_blue_in_place};
 use captr_core::settings::{CaptureHotkeyPreset, ResolvedLanguage};
 use captr_core::window::WindowSnapshot;
 use raw_window_handle::RawWindowHandle;
 
 use crate::error::PlatformError;
 
-/// A frozen RGBA8 frame captured from a single physical display.
+/// A frozen lossless 32-bit frame captured from a single physical display.
 #[derive(Debug, Clone)]
 pub struct CapturedFrame {
     /// Display that produced this frame.
     pub display: DisplayInfo,
     /// Native physical dimensions of the pixel buffer.
     pub size: PhysicalSize,
-    /// Tightly packed RGBA8 pixel data (`size.width * size.height * 4` bytes).
-    pub rgba: Vec<u8>,
+    /// Native pixel byte order (`Bgra8` on macOS for zero-copy Metal upload).
+    pub format: PixelFormat,
+    /// Tightly packed 32-bit pixel data (`size.width * size.height * 4` bytes).
+    pub pixels: Vec<u8>,
+}
+
+impl CapturedFrame {
+    /// Creates a [`CapturedFrame`] from tightly packed RGBA8 pixels.
+    #[must_use]
+    pub fn from_rgba(display: DisplayInfo, size: PhysicalSize, rgba: Vec<u8>) -> Self {
+        Self {
+            display,
+            size,
+            format: PixelFormat::Rgba8,
+            pixels: rgba,
+        }
+    }
+
+    /// Creates a [`CapturedFrame`] from tightly packed BGRA8 pixels.
+    #[must_use]
+    pub fn from_bgra(display: DisplayInfo, size: PhysicalSize, bgra: Vec<u8>) -> Self {
+        Self {
+            display,
+            size,
+            format: PixelFormat::Bgra8,
+            pixels: bgra,
+        }
+    }
+
+    /// Consumes this frame and returns tightly packed BGRA8 pixels without
+    /// allocating a second buffer (zero-copy when already `Bgra8`, in-place
+    /// lossless channel swap when `Rgba8`).
+    #[must_use]
+    pub fn into_bgra(mut self) -> Vec<u8> {
+        if self.format == PixelFormat::Rgba8 {
+            swap_red_blue_in_place(&mut self.pixels);
+        }
+        self.pixels
+    }
 }
 
 /// Captures frozen display frames at each display's native physical resolution.
 pub trait ScreenCapturer: Send + Sync {
     /// Enumerates all currently active displays in top-left logical coordinates.
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, PlatformError>;
+
+    /// Optionally warms up OS capture metadata (e.g. `SCShareableContent` on
+    /// macOS) on a background thread after startup so the first capture is fast.
+    fn prewarm(&self) {}
 
     /// Captures all active displays synchronously or via blocking bridge before
     /// overlay windows are displayed.
@@ -158,9 +200,16 @@ pub trait WindowOverlayExt: Send + Sync {
     }
 
     /// Immediately hides a native overlay window with zero OS animation
-    /// (`orderOut` on macOS) prior to tearing down the UI window, preventing
-    /// cross-monitor flashes during multi-display dismissal.
+    /// prior to tearing down the UI window, preventing cross-monitor flashes
+    /// during multi-display dismissal.
     fn dismiss_window(&self, _handle: RawWindowHandle) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    /// Hides a pooled native overlay window off-screen (`orderOut:` on macOS)
+    /// with zero animation while keeping the underlying UI window alive for
+    /// instant reuse on the next capture.
+    fn hide_window(&self, _handle: RawWindowHandle) -> Result<(), PlatformError> {
         Ok(())
     }
 
