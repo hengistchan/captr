@@ -8,7 +8,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Captr"
 BUNDLE_ID="com.captr.app"
-VERSION="$(awk -F'"' '/^version = / { print $2; exit }' "$ROOT_DIR/Cargo.toml")"
+VERSION="${CAPTR_VERSION:-$(awk -F'"' '/^version = / { print $2; exit }' "$ROOT_DIR/Cargo.toml")}"
+TARGET_TRIPLE="${CARGO_BUILD_TARGET:-}"
 OUT_DIR="$ROOT_DIR/target/bundle"
 APP_DIR="$OUT_DIR/${APP_NAME}.app"
 CONTENTS_DIR="$APP_DIR/Contents"
@@ -16,13 +17,19 @@ MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
 echo "==> Building ${APP_NAME} v${VERSION} (release)..."
-cargo build --release -p captr-app --manifest-path "$ROOT_DIR/Cargo.toml"
+if [ -n "$TARGET_TRIPLE" ]; then
+    cargo build --release -p captr-app --target "$TARGET_TRIPLE" --manifest-path "$ROOT_DIR/Cargo.toml"
+    BIN_PATH="$ROOT_DIR/target/${TARGET_TRIPLE}/release/captr-app"
+else
+    cargo build --release -p captr-app --manifest-path "$ROOT_DIR/Cargo.toml"
+    BIN_PATH="$ROOT_DIR/target/release/captr-app"
+fi
 
 echo "==> Assembling ${APP_DIR}..."
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
-cp "$ROOT_DIR/target/release/captr-app" "$MACOS_DIR/$APP_NAME"
+cp "$BIN_PATH" "$MACOS_DIR/$APP_NAME"
 chmod +x "$MACOS_DIR/$APP_NAME"
 
 cat > "$CONTENTS_DIR/Info.plist" <<EOF

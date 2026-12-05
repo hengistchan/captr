@@ -1,0 +1,154 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.0.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-macos:
+    name: Build macOS Release (${{ matrix.arch }})
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x64
+            target: x86_64-apple-darwin
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Build Captr.app bundle
+        env:
+          CAPTR_VERSION: ${{ steps.meta.outputs.version }}
+          CARGO_BUILD_TARGET: ${{ matrix.target }}
+        run: ./scripts/bundle-macos.sh
+
+      - name: Package DMG and ZIP archives
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          ARCH="${{ matrix.arch }}"
+          DIST_DIR="dist"
+          DMG_STAGE="target/dmg-stage"
+          ZIP_NAME="Captr-${TAG}-macos-${ARCH}.zip"
+          DMG_NAME="Captr-${TAG}-macos-${ARCH}.dmg"
+
+          mkdir -p "$DIST_DIR"
+          rm -rf "$DMG_STAGE"
+          mkdir -p "$DMG_STAGE"
+
+          # 1. ZIP archive (preserves macOS bundle metadata & ad-hoc signature)
+          ditto -c -k --sequesterRsrc --keepParent "target/bundle/Captr.app" "${DIST_DIR}/${ZIP_NAME}"
+
+          # 2. Drag-to-Applications DMG installer
+          cp -R "target/bundle/Captr.app" "${DMG_STAGE}/Captr.app"
+          ln -s /Applications "${DMG_STAGE}/Applications"
+          hdiutil create \
+            -volname "Captr ${TAG}" \
+            -srcfolder "$DMG_STAGE" \
+            -ov \
+            -format UDZO \
+            "${DIST_DIR}/${DMG_NAME}"
+
+          # 3. Generate per-arch SHA256 checksums
+          (cd "$DIST_DIR" && shasum -a 256 "${DMG_NAME}" "${ZIP_NAME}" > "SHA256SUMS-${ARCH}.txt")
+          ls -lh "$DIST_DIR"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: captr-macos-${{ matrix.arch }}
+          path: dist/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-macos
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Merge SHA256SUMS
+        run: |
+          cd release-assets
+          cat SHA256SUMS-*.txt > SHA256SUMS.txt
+          rm -f SHA256SUMS-*.txt
+          cat SHA256SUMS.txt
+
+      - name: Resolve tag & prerelease flag
+        id: release
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          PRERELEASE="false"
+          if echo "$TAG" | grep -qE "-(alpha|beta|rc)"; then
+            PRERELEASE="true"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release.outputs.tag }}
+          name: Captr ${{ steps.release.outputs.tag }}
+          prerelease: ${{ steps.release.outputs.prerelease }}
+          generate_release_notes: true
+          body: |
+            ### Downloads (macOS 15+)
+            - **Apple Silicon (M1/M2/M3/M4)**: `Captr-${{ steps.release.outputs.tag }}-macos-arm64.dmg` (or `.zip`)
+            - **Intel Mac**: `Captr-${{ steps.release.outputs.tag }}-macos-x64.dmg` (or `.zip`)
+
+            > **Note on Gatekeeper (Unsigned / Ad-hoc Build)**
+            > Until Apple Developer notarization is enabled, macOS may show a warning on first launch. After dragging `Captr.app` into `/Applications`, run:
+            > ```bash
+            > xattr -cr /Applications/Captr.app
+            > ```
+          files: |
+            release-assets/*.dmg
+            release-assets/*.zip
+            release-assets/SHA256SUMS.txt
