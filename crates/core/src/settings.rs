@@ -245,12 +245,14 @@ impl LanguagePreference {
 }
 
 /// Persisted Captr user preferences.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AppSettings {
     /// Global shortcut used to trigger capture.
     pub capture_hotkey: CaptureHotkeyPreset,
-    /// Default directory when saving PNG screenshots.
+    /// Default preset directory when saving PNG screenshots.
     pub save_location: SaveLocation,
+    /// Optional user-chosen custom directory path overriding [`Self::save_location`].
+    pub custom_save_dir: Option<String>,
     /// Appearance theme for Preferences chrome.
     pub theme: ThemePreference,
     /// UI display language.
@@ -263,14 +265,22 @@ impl AppSettings {
     /// Serializes settings into a human-readable `key=value` config string.
     #[must_use]
     pub fn to_config_string(&self) -> String {
-        format!(
+        let mut out = format!(
             "# Captr user settings\ncapture_hotkey={}\nsave_location={}\ntheme={}\nlanguage={}\nui_element_snap={}\n",
             self.capture_hotkey.id(),
             self.save_location.id(),
             self.theme.id(),
             self.language.id(),
             self.ui_element_snap,
-        )
+        );
+        if let Some(dir) = &self.custom_save_dir
+            && !dir.trim().is_empty()
+        {
+            out.push_str("custom_save_dir=");
+            out.push_str(dir.trim());
+            out.push('\n');
+        }
+        out
     }
 
     /// Parses settings from a `key=value` config string, falling back to
@@ -297,6 +307,11 @@ impl AppSettings {
                 "save_location" => {
                     if let Some(loc) = SaveLocation::from_id(value) {
                         settings.save_location = loc;
+                    }
+                }
+                "custom_save_dir" => {
+                    if !value.is_empty() {
+                        settings.custom_save_dir = Some(value.to_string());
                     }
                 }
                 "theme" => {
@@ -330,6 +345,7 @@ mod tests {
         let original = AppSettings {
             capture_hotkey: CaptureHotkeyPreset::CmdShiftA,
             save_location: SaveLocation::Pictures,
+            custom_save_dir: Some("/Users/test/Screenshots".to_string()),
             theme: ThemePreference::Light,
             language: LanguagePreference::SimplifiedChinese,
             ui_element_snap: true,

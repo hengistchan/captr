@@ -19,6 +19,26 @@ pub enum AnnotationTool {
     Mosaic,
 }
 
+/// Visual effect applied when [`AnnotationTool::Mosaic`] is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MosaicStyle {
+    /// Classic pixelated mosaic blocks.
+    #[default]
+    Pixelate,
+    /// Smooth Gaussian-style blur (WeChat / Feishu blur).
+    GaussianBlur,
+}
+
+/// Drawing interaction mode when [`AnnotationTool::Mosaic`] is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MosaicDrawMode {
+    /// Drag a rectangular region (box select).
+    #[default]
+    Area,
+    /// Freehand brush stroke.
+    Brush,
+}
+
 /// Visual style applied to newly created vector annotations.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AnnotationStyle {
@@ -26,8 +46,14 @@ pub struct AnnotationStyle {
     pub color: RgbaColor,
     /// Stroke thickness in logical points.
     pub stroke_width: f64,
-    /// Mosaic cell size in logical points.
+    /// Active mosaic effect (pixelate blocks vs smooth Gaussian blur).
+    pub mosaic_style: MosaicStyle,
+    /// Active mosaic drawing mode (rectangular area vs freehand brush).
+    pub mosaic_draw_mode: MosaicDrawMode,
+    /// Mosaic cell size / blur strength in logical points.
     pub mosaic_block_size: u32,
+    /// Freehand brush radius in logical points.
+    pub brush_radius: f64,
 }
 
 impl Default for AnnotationStyle {
@@ -35,7 +61,10 @@ impl Default for AnnotationStyle {
         Self {
             color: RgbaColor::new(239, 68, 68, 255), // Crisp red (#EF4444)
             stroke_width: 3.0,
+            mosaic_style: MosaicStyle::Pixelate,
+            mosaic_draw_mode: MosaicDrawMode::Area,
             mosaic_block_size: 10,
+            brush_radius: 16.0,
         }
     }
 }
@@ -69,6 +98,29 @@ pub enum AnnotationShape {
         rect: LogicalRect,
         /// Mosaic cell size in logical points.
         block_size: u32,
+    },
+    /// Freehand pixelated mosaic brush snapped to a uniform pixel grid.
+    MosaicBrush {
+        /// Polyline points in display-local logical coordinates.
+        points: Vec<LogicalPoint>,
+        /// Mosaic cell size in logical points.
+        block_size: u32,
+        /// Brush radius in logical points.
+        radius: f64,
+    },
+    /// Smooth Gaussian blur over a rectangular region.
+    BlurRect {
+        /// Display-local logical rectangle.
+        rect: LogicalRect,
+        /// Blur kernel radius in logical points.
+        blur_radius: u32,
+    },
+    /// Freehand smooth Gaussian blur brush stroke.
+    BlurBrush {
+        /// Polyline points in display-local logical coordinates.
+        points: Vec<LogicalPoint>,
+        /// Brush radius in logical points.
+        radius: f64,
     },
 }
 
@@ -212,14 +264,60 @@ pub fn composite_annotations(
     }
 
     for shape in annotations {
-        match *shape {
+        match shape {
             AnnotationShape::Mosaic { rect, block_size } => {
                 let x1 = ((rect.x - selection_origin.x) * scale_factor).round() as i32;
                 let y1 = ((rect.y - selection_origin.y) * scale_factor).round() as i32;
                 let x2 = ((rect.max_x() - selection_origin.x) * scale_factor).round() as i32;
                 let y2 = ((rect.max_y() - selection_origin.y) * scale_factor).round() as i32;
-                let phys_block = ((f64::from(block_size) * scale_factor).round() as i32).max(2);
+                let phys_block = ((f64::from(*block_size) * scale_factor).round() as i32).max(2);
                 apply_mosaic(image, x1, y1, x2, y2, phys_block);
+            }
+            AnnotationShape::MosaicBrush {
+                points,
+                block_size,
+                radius,
+            } => {
+                if points.is_empty() {
+                    continue;
+                }
+                let phys_pts: Vec<(f64, f64)> = points
+                    .iter()
+                    .map(|p| {
+                        (
+                            (p.x - selection_origin.x) * scale_factor,
+                            (p.y - selection_origin.y) * scale_factor,
+                        )
+                    })
+                    .collect();
+                let phys_block = ((f64::from(*block_size) * scale_factor).round() as i32).max(2);
+                let phys_radius = (*radius * scale_factor).max(4.0);
+                apply_mosaic_brush(image, &phys_pts, phys_block, phys_radius);
+            }
+            AnnotationShape::BlurRect { rect, blur_radius } => {
+                let x1 = ((rect.x - selection_origin.x) * scale_factor).round() as i32;
+                let y1 = ((rect.y - selection_origin.y) * scale_factor).round() as i32;
+                let x2 = ((rect.max_x() - selection_origin.x) * scale_factor).round() as i32;
+                let y2 = ((rect.max_y() - selection_origin.y) * scale_factor).round() as i32;
+                let phys_blur =
+                    ((f64::from(*blur_radius) * scale_factor).round() as i32).clamp(4, 28);
+                apply_blur_rect(image, x1, y1, x2, y2, phys_blur);
+            }
+            AnnotationShape::BlurBrush { points, radius } => {
+                if points.is_empty() {
+                    continue;
+                }
+                let phys_pts: Vec<(f64, f64)> = points
+                    .iter()
+                    .map(|p| {
+                        (
+                            (p.x - selection_origin.x) * scale_factor,
+                            (p.y - selection_origin.y) * scale_factor,
+                        )
+                    })
+                    .collect();
+                let phys_radius = (*radius * scale_factor).max(4.0);
+                apply_blur_brush(image, &phys_pts, phys_radius);
             }
             AnnotationShape::Rectangle {
                 rect,
@@ -230,8 +328,8 @@ pub fn composite_annotations(
                 let y1 = ((rect.y - selection_origin.y) * scale_factor).round() as i32;
                 let x2 = ((rect.max_x() - selection_origin.x) * scale_factor).round() as i32;
                 let y2 = ((rect.max_y() - selection_origin.y) * scale_factor).round() as i32;
-                let thickness = ((stroke_width * scale_factor).round() as i32).max(1);
-                draw_rect_outline(image, x1, y1, x2, y2, thickness, color);
+                let thickness = ((*stroke_width * scale_factor).round() as i32).max(1);
+                draw_rect_outline(image, x1, y1, x2, y2, thickness, *color);
             }
             AnnotationShape::Arrow {
                 start,
@@ -239,7 +337,7 @@ pub fn composite_annotations(
                 color,
                 stroke_width,
             } => {
-                let (w1, w2) = arrow_head_wings(start, end, stroke_width);
+                let (w1, w2) = arrow_head_wings(*start, *end, *stroke_width);
                 let sx = (start.x - selection_origin.x) * scale_factor;
                 let sy = (start.y - selection_origin.y) * scale_factor;
                 let ex = (end.x - selection_origin.x) * scale_factor;
@@ -249,12 +347,294 @@ pub fn composite_annotations(
                 let w2x = (w2.x - selection_origin.x) * scale_factor;
                 let w2y = (w2.y - selection_origin.y) * scale_factor;
 
-                let radius = (stroke_width * scale_factor * 0.5).max(1.0);
+                let radius = (*stroke_width * scale_factor * 0.5).max(1.0);
                 // Shorten shaft slightly so it stops cleanly inside the arrowhead base.
                 let base_x = (w1x + w2x) * 0.5;
                 let base_y = (w1y + w2y) * 0.5;
-                draw_thick_segment(image, sx, sy, base_x, base_y, radius, color);
-                fill_triangle(image, (ex, ey), (w1x, w1y), (w2x, w2y), color);
+                draw_thick_segment(image, sx, sy, base_x, base_y, radius, *color);
+                fill_triangle(image, (ex, ey), (w1x, w1y), (w2x, w2y), *color);
+            }
+        }
+    }
+}
+
+fn apply_blur_rect(image: &mut RgbaImageData, x1: i32, y1: i32, x2: i32, y2: i32, blur_k: i32) {
+    let img_w = image.size.width as i32;
+    let img_h = image.size.height as i32;
+    let cx1 = x1.clamp(0, img_w);
+    let cy1 = y1.clamp(0, img_h);
+    let cx2 = x2.clamp(0, img_w);
+    let cy2 = y2.clamp(0, img_h);
+    if cx2 <= cx1 || cy2 <= cy1 {
+        return;
+    }
+
+    let pad = blur_k + 2;
+    let rx1 = (cx1 - pad).clamp(0, img_w);
+    let ry1 = (cy1 - pad).clamp(0, img_h);
+    let rx2 = (cx2 + pad).clamp(0, img_w);
+    let ry2 = (cy2 + pad).clamp(0, img_h);
+    let roi_w = (rx2 - rx1) as usize;
+    let roi_h = (ry2 - ry1) as usize;
+    let stride = image.size.width as usize * 4;
+
+    let mut blurred = vec![0u8; roi_w * roi_h * 4];
+    for y in 0..roi_h {
+        let src_start = ((ry1 as usize) + y) * stride + (rx1 as usize) * 4;
+        let dst_start = y * roi_w * 4;
+        if let (Some(src), Some(dst)) = (
+            image.rgba.get(src_start..src_start + roi_w * 4),
+            blurred.get_mut(dst_start..dst_start + roi_w * 4),
+        ) {
+            dst.copy_from_slice(src);
+        }
+    }
+
+    let mut temp = vec![0u8; blurred.len()];
+    // 3-pass separable box blur closely approximates a true Gaussian kernel.
+    for _ in 0..3 {
+        box_blur_horizontal(&blurred, &mut temp, roi_w, roi_h, blur_k as usize);
+        box_blur_vertical(&temp, &mut blurred, roi_w, roi_h, blur_k as usize);
+    }
+
+    for y in cy1..cy2 {
+        let ry = (y - ry1) as usize;
+        let dst_row = (y as usize) * stride;
+        let src_row = ry * roi_w * 4;
+        for x in cx1..cx2 {
+            let rx = (x - rx1) as usize;
+            let src_idx = src_row + rx * 4;
+            let dst_idx = dst_row + (x as usize) * 4;
+            if let (Some(src), Some(dst)) = (
+                blurred.get(src_idx..src_idx + 4),
+                image.rgba.get_mut(dst_idx..dst_idx + 4),
+            ) {
+                dst.copy_from_slice(src);
+            }
+        }
+    }
+}
+
+fn apply_mosaic_brush(
+    image: &mut RgbaImageData,
+    points: &[(f64, f64)],
+    block_size: i32,
+    radius: f64,
+) {
+    let img_w = image.size.width as i32;
+    let img_h = image.size.height as i32;
+    if img_w <= 0 || img_h <= 0 || points.is_empty() || block_size <= 0 {
+        return;
+    }
+
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &(px, py) in points {
+        min_x = min_x.min(px);
+        min_y = min_y.min(py);
+        max_x = max_x.max(px);
+        max_y = max_y.max(py);
+    }
+
+    let cell_x1 = (((min_x - radius).floor() as i32).max(0) / block_size) * block_size;
+    let cell_y1 = (((min_y - radius).floor() as i32).max(0) / block_size) * block_size;
+    let cell_x2 = ((max_x + radius).ceil() as i32).min(img_w);
+    let cell_y2 = ((max_y + radius).ceil() as i32).min(img_h);
+
+    let half_block = f64::from(block_size) * 0.5;
+    let mut by = cell_y1;
+    while by < cell_y2 {
+        let mut bx = cell_x1;
+        while bx < cell_x2 {
+            let cx = f64::from(bx) + half_block;
+            let cy = f64::from(by) + half_block;
+            if min_distance_to_polyline(cx, cy, points) <= radius + half_block * 0.5 {
+                apply_mosaic(image, bx, by, bx + block_size, by + block_size, block_size);
+            }
+            bx += block_size;
+        }
+        by += block_size;
+    }
+}
+
+fn apply_blur_brush(image: &mut RgbaImageData, points: &[(f64, f64)], radius: f64) {
+    let img_w = image.size.width as i32;
+    let img_h = image.size.height as i32;
+    if img_w <= 0 || img_h <= 0 || points.is_empty() {
+        return;
+    }
+
+    let blur_k = ((radius * 0.55).round() as i32).clamp(6, 26);
+    let pad = (radius.ceil() as i32) + blur_k + 2;
+
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &(px, py) in points {
+        min_x = min_x.min(px);
+        min_y = min_y.min(py);
+        max_x = max_x.max(px);
+        max_y = max_y.max(py);
+    }
+
+    let rx1 = ((min_x.floor() as i32) - pad).clamp(0, img_w);
+    let ry1 = ((min_y.floor() as i32) - pad).clamp(0, img_h);
+    let rx2 = ((max_x.ceil() as i32) + pad).clamp(0, img_w);
+    let ry2 = ((max_y.ceil() as i32) + pad).clamp(0, img_h);
+    if rx2 <= rx1 || ry2 <= ry1 {
+        return;
+    }
+
+    let roi_w = (rx2 - rx1) as usize;
+    let roi_h = (ry2 - ry1) as usize;
+    let stride = image.size.width as usize * 4;
+
+    // Extract ROI into a tight RGBA buffer and run 3-pass separable box blur
+    // (true Gaussian approximation) for clean WeChat/Feishu-style blur.
+    let mut roi = vec![0u8; roi_w * roi_h * 4];
+    for y in 0..roi_h {
+        let src_start = ((ry1 as usize) + y) * stride + (rx1 as usize) * 4;
+        let dst_start = y * roi_w * 4;
+        if let (Some(src), Some(dst)) = (
+            image.rgba.get(src_start..src_start + roi_w * 4),
+            roi.get_mut(dst_start..dst_start + roi_w * 4),
+        ) {
+            dst.copy_from_slice(src);
+        }
+    }
+
+    let mut blurred = roi.clone();
+    let mut temp = vec![0u8; roi.len()];
+    for _ in 0..3 {
+        box_blur_horizontal(&blurred, &mut temp, roi_w, roi_h, blur_k as usize);
+        box_blur_vertical(&temp, &mut blurred, roi_w, roi_h, blur_k as usize);
+    }
+
+    // Tight, crisp feathered edge (inner 78% fully blurred, outer 22% smoothstep).
+    let inner_r = radius * 0.78;
+    let feather = (radius - inner_r).max(1.0);
+    for y in 0..roi_h {
+        let py = f64::from(ry1 + y as i32) + 0.5;
+        for x in 0..roi_w {
+            let px = f64::from(rx1 + x as i32) + 0.5;
+            let dist = min_distance_to_polyline(px, py, points);
+            if dist >= radius {
+                continue;
+            }
+            let alpha = if dist <= inner_r {
+                1.0
+            } else {
+                let u = ((radius - dist) / feather).clamp(0.0, 1.0);
+                // Smoothstep falloff for soft finger-smudge edges.
+                u * u * (3.0 - 2.0 * u)
+            };
+
+            let roi_idx = (y * roi_w + x) * 4;
+            let img_idx = ((ry1 as usize) + y) * stride + ((rx1 as usize) + x) * 4;
+            if let (Some(blur_px), Some(dst_px)) = (
+                blurred.get(roi_idx..roi_idx + 4),
+                image.rgba.get_mut(img_idx..img_idx + 4),
+            ) {
+                for c in 0..4 {
+                    let orig = f64::from(dst_px[c]);
+                    let blur = f64::from(blur_px[c]);
+                    dst_px[c] = (orig + (blur - orig) * alpha).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+}
+
+fn min_distance_to_polyline(px: f64, py: f64, points: &[(f64, f64)]) -> f64 {
+    if points.len() == 1 {
+        let (ax, ay) = points[0];
+        return ((px - ax).powi(2) + (py - ay).powi(2)).sqrt();
+    }
+    let mut best_sq = f64::INFINITY;
+    for seg in points.windows(2) {
+        let (ax, ay) = seg[0];
+        let (bx, by) = seg[1];
+        let dx = bx - ax;
+        let dy = by - ay;
+        let len_sq = dx * dx + dy * dy;
+        let t = if len_sq > 1e-6 {
+            (((px - ax) * dx + (py - ay) * dy) / len_sq).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let proj_x = ax + t * dx;
+        let proj_y = ay + t * dy;
+        let d_sq = (px - proj_x).powi(2) + (py - proj_y).powi(2);
+        if d_sq < best_sq {
+            best_sq = d_sq;
+        }
+    }
+    best_sq.sqrt()
+}
+
+fn box_blur_horizontal(src: &[u8], dst: &mut [u8], w: usize, h: usize, radius: usize) {
+    let k = radius.min(w.saturating_sub(1));
+    if k == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let win = (2 * k + 1) as u32;
+    for y in 0..h {
+        let row = y * w * 4;
+        let mut sums = [0u32; 4];
+        for i in -(k as isize)..=(k as isize) {
+            let sx = i.clamp(0, (w - 1) as isize) as usize;
+            let idx = row + sx * 4;
+            for c in 0..4 {
+                sums[c] += u32::from(src[idx + c]);
+            }
+        }
+        for x in 0..w {
+            let out_idx = row + x * 4;
+            for c in 0..4 {
+                dst[out_idx + c] = (sums[c] / win) as u8;
+            }
+            let remove_x = (x as isize - k as isize).clamp(0, (w - 1) as isize) as usize;
+            let add_x = (x as isize + k as isize + 1).clamp(0, (w - 1) as isize) as usize;
+            let r_idx = row + remove_x * 4;
+            let a_idx = row + add_x * 4;
+            for c in 0..4 {
+                sums[c] = sums[c] + u32::from(src[a_idx + c]) - u32::from(src[r_idx + c]);
+            }
+        }
+    }
+}
+
+fn box_blur_vertical(src: &[u8], dst: &mut [u8], w: usize, h: usize, radius: usize) {
+    let k = radius.min(h.saturating_sub(1));
+    if k == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let win = (2 * k + 1) as u32;
+    for x in 0..w {
+        let mut sums = [0u32; 4];
+        for i in -(k as isize)..=(k as isize) {
+            let sy = i.clamp(0, (h - 1) as isize) as usize;
+            let idx = (sy * w + x) * 4;
+            for c in 0..4 {
+                sums[c] += u32::from(src[idx + c]);
+            }
+        }
+        for y in 0..h {
+            let out_idx = (y * w + x) * 4;
+            for c in 0..4 {
+                dst[out_idx + c] = (sums[c] / win) as u8;
+            }
+            let remove_y = (y as isize - k as isize).clamp(0, (h - 1) as isize) as usize;
+            let add_y = (y as isize + k as isize + 1).clamp(0, (h - 1) as isize) as usize;
+            let r_idx = (remove_y * w + x) * 4;
+            let a_idx = (add_y * w + x) * 4;
+            for c in 0..4 {
+                sums[c] = sums[c] + u32::from(src[a_idx + c]) - u32::from(src[r_idx + c]);
             }
         }
     }
@@ -567,6 +947,48 @@ mod tests {
         assert_eq!(
             sample_pixel(&img.rgba, img.size, PhysicalPoint::new(15, 35)),
             Some(blue)
+        );
+    }
+
+    #[test]
+    fn blur_brush_blurs_stroke_and_leaves_distant_pixels_untouched() {
+        let mut rgba = vec![0u8; 64 * 64 * 4];
+        for y in 0..64 {
+            for x in 0..64 {
+                let idx = (y * 64 + x) * 4;
+                let v = if x < 32 { 20 } else { 235 };
+                rgba[idx] = v;
+                rgba[idx + 1] = v;
+                rgba[idx + 2] = v;
+                rgba[idx + 3] = 255;
+            }
+        }
+        let mut img = RgbaImageData {
+            size: PhysicalSize::new(64, 64),
+            rgba,
+        };
+
+        let shapes = vec![AnnotationShape::BlurBrush {
+            points: vec![LogicalPoint::new(32.0, 20.0), LogicalPoint::new(32.0, 44.0)],
+            radius: 10.0,
+        }];
+        composite_annotations(&mut img, LogicalPoint::new(0.0, 0.0), 1.0, &shapes);
+
+        // Along the sharp vertical edge at (32, 32), blur should soften 235 toward ~128.
+        let mid = sample_pixel(&img.rgba, img.size, PhysicalPoint::new(32, 32)).unwrap();
+        assert!(
+            mid.r > 60 && mid.r < 200,
+            "expected blurred edge pixel, got {mid:?}"
+        );
+
+        // Far outside the brush radius, pixels remain untouched.
+        assert_eq!(
+            sample_pixel(&img.rgba, img.size, PhysicalPoint::new(4, 4)),
+            Some(RgbaColor::new(20, 20, 20, 255))
+        );
+        assert_eq!(
+            sample_pixel(&img.rgba, img.size, PhysicalPoint::new(60, 60)),
+            Some(RgbaColor::new(235, 235, 235, 255))
         );
     }
 }
