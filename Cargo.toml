@@ -38,10 +38,12 @@ objc2-app-kit = { version = "0.3", features = [
     "NSApplication",
     "NSColor",
     "NSGraphics",
+    "NSMenu",
     "NSPasteboard",
     "NSResponder",
     "NSRunningApplication",
     "NSScreen",
+    "NSStatusItem",
     "NSView",
     "NSWindow",
 ] }

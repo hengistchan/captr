@@ -27,8 +27,8 @@ use std::sync::Arc;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager as NativeHotKeyManager, HotKeyState};
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSMenu};
+use tray_icon::menu::{ContextMenu, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 use crate::error::PlatformError;
@@ -147,6 +147,7 @@ impl GlobalHotkeyManager for MacGlobalHotkeyManager {
 /// macOS menu-bar tray icon and context menu manager.
 pub struct MacTrayManager {
     _tray_icon: TrayIcon,
+    _menu: Menu,
     capture_id: MenuId,
     preferences_id: MenuId,
     quit_id: MenuId,
@@ -171,15 +172,31 @@ impl MacTrayManager {
             .map_err(|err| PlatformError::Tray(err.to_string()))?;
 
         let icon = build_template_icon()?;
+        // Do NOT pass `.with_menu(...)` to `TrayIconBuilder`: `tray-icon` uses a
+        // temporary `setMenu -> performClick -> setMenu(None)` workaround that
+        // mispositions the dropdown menu horizontally on macOS 15+ / multi-monitor
+        // setups. Instead, attach the `NSMenu` natively to `NSStatusItem::setMenu`.
         let tray_icon = TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
             .with_tooltip("Captr — Fast Desktop Screenshot")
             .with_icon_templated(icon)
             .build()
             .map_err(|err| PlatformError::Tray(err.to_string()))?;
 
+        if let Some(status_item) = tray_icon.ns_status_item() {
+            let raw_menu = menu.ns_menu();
+            if !raw_menu.is_null() {
+                // SAFETY: `menu` is owned by `MacTrayManager` for the lifetime of
+                // `tray_icon`, and `ContextMenu::ns_menu()` returns a valid `NSMenu*`
+                // on the macOS main thread.
+                let ns_menu = unsafe { &*raw_menu.cast::<NSMenu>() };
+                status_item.setMenu(Some(ns_menu));
+            }
+        }
+
         Ok(Self {
             _tray_icon: tray_icon,
+            _menu: menu,
             capture_id,
             preferences_id,
             quit_id,
