@@ -41,6 +41,19 @@ impl RgbaColor {
         format!("#{:02X}{:02X}{:02X}", self.r, self.g, self.b)
     }
 
+    /// Parses a `#RRGGBB` (or `RRGGBB`) hex string into an opaque [`RgbaColor`].
+    #[must_use]
+    pub fn from_hex(hex: &str) -> Option<Self> {
+        let trimmed = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
+        if trimmed.len() != 6 || !trimmed.is_ascii() {
+            return None;
+        }
+        let r = u8::from_str_radix(&trimmed[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&trimmed[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&trimmed[4..6], 16).ok()?;
+        Some(Self::new(r, g, b, 255))
+    }
+
     /// Formats the color as `rgb(R, G, B)`.
     #[must_use]
     pub fn to_rgb_string(self) -> String {

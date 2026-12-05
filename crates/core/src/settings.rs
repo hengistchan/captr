@@ -1,6 +1,9 @@
 //! Pure-Rust application settings model, hotkey presets, and resilient
 //! config serialization.
 
+use crate::annotation::{AnnotationStyle, MosaicDrawMode, MosaicStyle};
+use crate::image::RgbaColor;
+
 /// Supported global capture shortcut presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CaptureHotkeyPreset {
@@ -245,7 +248,7 @@ impl LanguagePreference {
 }
 
 /// Persisted Captr user preferences.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct AppSettings {
     /// Global shortcut used to trigger capture.
     pub capture_hotkey: CaptureHotkeyPreset,
@@ -259,6 +262,8 @@ pub struct AppSettings {
     pub language: LanguagePreference,
     /// Progressive opt-in for `AXUIElement` UI-element Smart Snap.
     pub ui_element_snap: bool,
+    /// Persisted annotation style (color, stroke width, mosaic mode/size).
+    pub annotation_style: AnnotationStyle,
 }
 
 impl AppSettings {
@@ -266,12 +271,18 @@ impl AppSettings {
     #[must_use]
     pub fn to_config_string(&self) -> String {
         let mut out = format!(
-            "# Captr user settings\ncapture_hotkey={}\nsave_location={}\ntheme={}\nlanguage={}\nui_element_snap={}\n",
+            "# Captr user settings\ncapture_hotkey={}\nsave_location={}\ntheme={}\nlanguage={}\nui_element_snap={}\nannotation_color={}\nannotation_stroke_width={}\nmosaic_style={}\nmosaic_draw_mode={}\nmosaic_block_size={}\nmosaic_brush_radius={}\n",
             self.capture_hotkey.id(),
             self.save_location.id(),
             self.theme.id(),
             self.language.id(),
             self.ui_element_snap,
+            self.annotation_style.color.to_hex(),
+            self.annotation_style.stroke_width,
+            self.annotation_style.mosaic_style.id(),
+            self.annotation_style.mosaic_draw_mode.id(),
+            self.annotation_style.mosaic_block_size,
+            self.annotation_style.brush_radius,
         );
         if let Some(dir) = &self.custom_save_dir
             && !dir.trim().is_empty()
@@ -329,6 +340,44 @@ impl AppSettings {
                         settings.ui_element_snap = flag;
                     }
                 }
+                "annotation_color" => {
+                    if let Some(color) = RgbaColor::from_hex(value) {
+                        settings.annotation_style.color = color;
+                    }
+                }
+                "annotation_stroke_width" => {
+                    if let Ok(width) = value.parse::<f64>()
+                        && width.is_finite()
+                        && (1.0..=20.0).contains(&width)
+                    {
+                        settings.annotation_style.stroke_width = width;
+                    }
+                }
+                "mosaic_style" => {
+                    if let Some(style) = MosaicStyle::from_id(value) {
+                        settings.annotation_style.mosaic_style = style;
+                    }
+                }
+                "mosaic_draw_mode" => {
+                    if let Some(mode) = MosaicDrawMode::from_id(value) {
+                        settings.annotation_style.mosaic_draw_mode = mode;
+                    }
+                }
+                "mosaic_block_size" => {
+                    if let Ok(size) = value.parse::<u32>()
+                        && (4..=64).contains(&size)
+                    {
+                        settings.annotation_style.mosaic_block_size = size;
+                    }
+                }
+                "mosaic_brush_radius" => {
+                    if let Ok(radius) = value.parse::<f64>()
+                        && radius.is_finite()
+                        && (4.0..=64.0).contains(&radius)
+                    {
+                        settings.annotation_style.brush_radius = radius;
+                    }
+                }
                 _ => {}
             }
         }
@@ -349,6 +398,14 @@ mod tests {
             theme: ThemePreference::Light,
             language: LanguagePreference::SimplifiedChinese,
             ui_element_snap: true,
+            annotation_style: AnnotationStyle {
+                color: RgbaColor::new(56, 189, 248, 255),
+                stroke_width: 5.0,
+                mosaic_style: MosaicStyle::GaussianBlur,
+                mosaic_draw_mode: MosaicDrawMode::Brush,
+                mosaic_block_size: 20,
+                brush_radius: 24.0,
+            },
         };
         let encoded = original.to_config_string();
         let decoded = AppSettings::from_config_string(&encoded);
@@ -365,10 +422,11 @@ mod tests {
 
         // Corrupt / partial input gracefully falls back to defaults.
         let partial = AppSettings::from_config_string(
-            "# comment\ncapture_hotkey=invalid\nui_element_snap=true\nunknown=123\n",
+            "# comment\ncapture_hotkey=invalid\nui_element_snap=true\nannotation_color=not-a-color\nannotation_stroke_width=999\nunknown=123\n",
         );
         assert_eq!(partial.capture_hotkey, CaptureHotkeyPreset::CmdShiftX);
         assert_eq!(partial.save_location, SaveLocation::Desktop);
         assert!(partial.ui_element_snap);
+        assert_eq!(partial.annotation_style, AnnotationStyle::default());
     }
 }

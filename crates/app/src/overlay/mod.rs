@@ -25,7 +25,7 @@ use captr_core::annotation::{
     AnnotationShape, AnnotationStack, AnnotationStyle, AnnotationTool, MosaicDrawMode, MosaicStyle,
     composite_annotations, compute_loupe_layout,
 };
-use captr_core::capture::{CapturePhase, CaptureSessionState};
+use captr_core::capture::{CapturePhase, CaptureSessionState, HANDLE_HIT_RADIUS};
 use captr_core::coords::{
     DisplayInfo, LogicalPoint, LogicalRect, LogicalSize, PhysicalPoint, PhysicalSize,
 };
@@ -33,13 +33,14 @@ use captr_core::image::{
     PixelFormat, RgbaColor, crop_to_rgba, extract_loupe_grid_with_format, sample_pixel_with_format,
 };
 use captr_core::ocr::{NormalizedTextBlock, OcrLayerState};
+use captr_core::selection::{ResizeHandle, SelectionHit};
 use captr_core::settings::ResolvedLanguage;
 use captr_core::window::WindowSnapshot;
 use captr_platform::{PlatformServices, save_rgba_as_png};
 use gpui_kit::{
-    App, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, RenderImage,
-    Styled, Window, canvas as gpui_canvas, div, img, px, rgba,
+    App, Context, CursorStyle, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render,
+    RenderImage, Styled, Window, canvas as gpui_canvas, div, img, px, rgba,
 };
 
 use self::canvas::{
@@ -55,6 +56,7 @@ use crate::settings::SharedSettings;
 use crate::tokens::{floating_capsule_shadow, surface};
 
 const TOAST_AUTO_DISMISS_MS: u64 = 1_800;
+const TOOLTIP_HOVER_DELAY_MS: u64 = 320;
 const UI_ELEMENT_PROBE_INTERVAL: Duration = Duration::from_millis(32);
 const BLUR_PREVIEW_THROTTLE: Duration = Duration::from_millis(16);
 
@@ -103,6 +105,10 @@ pub struct CaptureOverlayView {
     last_ui_probe: Option<Instant>,
     cached_ui_rect: Option<LogicalRect>,
     pointer_seen: bool,
+    hovered_selection_hit: SelectionHit,
+    hovered_toolbar_btn: Option<&'static str>,
+    hover_tip_visible: bool,
+    hover_tip_seq: u64,
     status_toast: Option<String>,
     toast_seq: u64,
 }
@@ -137,7 +143,7 @@ impl CaptureOverlayView {
             own_pid: std::process::id() as i32,
             session,
             active_tool: AnnotationTool::Select,
-            style: AnnotationStyle::default(),
+            style: cfg.annotation_style,
             annotations: AnnotationStack::new(),
             cached_vector_shapes: Arc::from([]),
             draft_origin: None,
@@ -160,6 +166,10 @@ impl CaptureOverlayView {
             last_ui_probe: None,
             cached_ui_rect: None,
             pointer_seen: false,
+            hovered_selection_hit: SelectionHit::Outside,
+            hovered_toolbar_btn: None,
+            hover_tip_visible: false,
+            hover_tip_seq: 0,
             status_toast: None,
             toast_seq: 0,
         }
@@ -184,6 +194,7 @@ impl CaptureOverlayView {
         self.render_image = Some(render_image);
         self.window_snapshot = window_snapshot;
         self.session = CaptureSessionState::new(display);
+        self.style = cfg.annotation_style;
         self.session_lang = resolve_language(cfg.language);
         self.ui_element_snap_enabled = cfg.ui_element_snap;
         self.focus_handle.focus(window, cx);
@@ -219,6 +230,8 @@ impl CaptureOverlayView {
         self.last_ui_probe = None;
         self.cached_ui_rect = None;
         self.pointer_seen = false;
+        self.hovered_selection_hit = SelectionHit::Outside;
+        self.clear_toolbar_tooltip();
         self.clear_toast();
         cx.notify();
     }
@@ -271,11 +284,61 @@ impl CaptureOverlayView {
         cx.notify();
     }
 
+    fn persist_annotation_style(&self) {
+        let style = self.style;
+        let _ = self.settings.update(|cfg| {
+            cfg.annotation_style = style;
+        });
+    }
+
+    fn clear_toolbar_tooltip(&mut self) {
+        self.hovered_toolbar_btn = None;
+        self.hover_tip_visible = false;
+        self.hover_tip_seq = self.hover_tip_seq.wrapping_add(1);
+    }
+
+    pub(super) fn on_toolbar_btn_hover(
+        &mut self,
+        id: &'static str,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if hovered {
+            if self.hovered_toolbar_btn == Some(id) && self.hover_tip_visible {
+                return;
+            }
+            self.hovered_toolbar_btn = Some(id);
+            self.hover_tip_seq = self.hover_tip_seq.wrapping_add(1);
+            if self.hover_tip_visible {
+                // Already showing a tooltip on an adjacent button: switch immediately.
+                cx.notify();
+                return;
+            }
+            let seq = self.hover_tip_seq;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(TOOLTIP_HOVER_DELAY_MS))
+                    .await;
+                let _ = this.update(cx, |overlay, cx| {
+                    if overlay.hover_tip_seq == seq && overlay.hovered_toolbar_btn == Some(id) {
+                        overlay.hover_tip_visible = true;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        } else if self.hovered_toolbar_btn == Some(id) {
+            self.clear_toolbar_tooltip();
+            cx.notify();
+        }
+    }
+
     pub(super) fn set_mosaic_style(&mut self, mosaic_style: MosaicStyle, cx: &mut Context<Self>) {
         self.style.mosaic_style = mosaic_style;
         self.draft_origin = None;
         self.draft_brush_points.clear();
         self.draft_shape = None;
+        self.persist_annotation_style();
         cx.notify();
     }
 
@@ -288,30 +351,28 @@ impl CaptureOverlayView {
         self.draft_origin = None;
         self.draft_brush_points.clear();
         self.draft_shape = None;
+        self.persist_annotation_style();
         cx.notify();
     }
 
-    pub(super) fn cycle_mosaic_size(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn set_mosaic_size_tier(&mut self, tier: usize, cx: &mut Context<Self>) {
         match self.style.mosaic_draw_mode {
             MosaicDrawMode::Area => {
-                self.style.mosaic_block_size = if self.style.mosaic_block_size < 12 {
-                    14
-                } else if self.style.mosaic_block_size < 18 {
-                    20
-                } else {
-                    10
+                self.style.mosaic_block_size = match tier {
+                    0 => 10,
+                    1 => 14,
+                    _ => 20,
                 };
             }
             MosaicDrawMode::Brush => {
-                self.style.brush_radius = if self.style.brush_radius < 14.0 {
-                    16.0
-                } else if self.style.brush_radius < 22.0 {
-                    26.0
-                } else {
-                    11.0
+                self.style.brush_radius = match tier {
+                    0 => 11.0,
+                    1 => 16.0,
+                    _ => 24.0,
                 };
             }
         }
+        self.persist_annotation_style();
         cx.notify();
     }
 
@@ -414,17 +475,13 @@ impl CaptureOverlayView {
 
     pub(super) fn set_color(&mut self, color: RgbaColor, cx: &mut Context<Self>) {
         self.style.color = color;
+        self.persist_annotation_style();
         cx.notify();
     }
 
-    pub(super) fn cycle_stroke_width(&mut self, cx: &mut Context<Self>) {
-        self.style.stroke_width = if self.style.stroke_width < 2.5 {
-            3.0
-        } else if self.style.stroke_width < 4.5 {
-            5.0
-        } else {
-            2.0
-        };
+    pub(super) fn set_stroke_width(&mut self, width: f64, cx: &mut Context<Self>) {
+        self.style.stroke_width = width;
+        self.persist_annotation_style();
         cx.notify();
     }
 
@@ -800,8 +857,22 @@ impl CaptureOverlayView {
         }
 
         // Fast path: when selection is locked and user is merely moving the
-        // pointer without dragging, avoid triggering redundant full-screen repaints.
+        // pointer without dragging, only repaint when the hovered selection
+        // region (resize handle / interior / outside) changes to update the cursor.
         if self.session.phase() == CapturePhase::Selected {
+            let next_hit = if self.active_tool == AnnotationTool::Select && !self.ocr_active {
+                self.session
+                    .selection()
+                    .map_or(SelectionHit::Outside, |sel| {
+                        sel.hit_test(pos, HANDLE_HIT_RADIUS)
+                    })
+            } else {
+                SelectionHit::Outside
+            };
+            if next_hit != self.hovered_selection_hit {
+                self.hovered_selection_hit = next_hit;
+                cx.notify();
+            }
             return;
         }
 
@@ -866,6 +937,7 @@ impl CaptureOverlayView {
             return;
         }
         self.clear_toast();
+        self.clear_toolbar_tooltip();
         self.focus_handle.focus(window, cx);
         let pos = LogicalPoint::new(
             f64::from(f32::from(event.position.x)),
@@ -1020,8 +1092,28 @@ impl CaptureOverlayView {
                     cx.notify();
                 }
             }
-            "o" if self.session.phase() == CapturePhase::Selected => self.toggle_ocr(cx),
-            "p" if self.session.phase() == CapturePhase::Selected => {
+            "v" if !cmd && self.session.phase() == CapturePhase::Selected => {
+                if self.active_tool != AnnotationTool::Select || self.ocr_active {
+                    self.active_tool = AnnotationTool::Select;
+                    self.ocr_active = false;
+                    self.draft_origin = None;
+                    self.draft_brush_points.clear();
+                    self.draft_shape = None;
+                    self.refresh_vector_shapes_cache();
+                    cx.notify();
+                }
+            }
+            "a" if !cmd && self.session.phase() == CapturePhase::Selected => {
+                self.toggle_tool(AnnotationTool::Arrow, cx);
+            }
+            "r" if !cmd && self.session.phase() == CapturePhase::Selected => {
+                self.toggle_tool(AnnotationTool::Rectangle, cx);
+            }
+            "m" if !cmd && self.session.phase() == CapturePhase::Selected => {
+                self.toggle_tool(AnnotationTool::Mosaic, cx);
+            }
+            "o" if !cmd && self.session.phase() == CapturePhase::Selected => self.toggle_ocr(cx),
+            "p" if !cmd && self.session.phase() == CapturePhase::Selected => {
                 self.pin_selection_and_close(cx);
             }
             "enter" => {
@@ -1293,16 +1385,20 @@ impl Render for CaptureOverlayView {
         .inset_0()
         .size_full();
 
+        let cursor_style = resolve_overlay_cursor(
+            self.ocr_active,
+            self.session.phase(),
+            self.active_tool,
+            self.hovered_selection_hit,
+        );
         let mut root = div()
             .id("captr-overlay-root")
             .track_focus(&self.focus_handle)
             .relative()
             .w(px(display_w))
             .h(px(display_h))
-            .overflow_hidden();
-        if self.ocr_active {
-            root = root.cursor_text();
-        }
+            .overflow_hidden()
+            .cursor(cursor_style);
         root = root
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
@@ -1436,6 +1532,10 @@ impl Render for CaptureOverlayView {
         {
             let ocr_has_results = self.ocr_layer.as_ref().is_some_and(|l| !l.is_empty());
             let ocr_selected_count = self.ocr_layer.as_ref().map_or(0, |l| l.selected_count());
+            let active_tooltip_id = self
+                .hover_tip_visible
+                .then_some(self.hovered_toolbar_btn)
+                .flatten();
             root = root.child(render_inline_toolbar(
                 sel.rect(),
                 display_size,
@@ -1446,6 +1546,7 @@ impl Render for CaptureOverlayView {
                 self.ocr_active,
                 ocr_has_results,
                 ocr_selected_count,
+                active_tooltip_id,
                 self.session_lang,
                 cx,
             ));
@@ -1476,6 +1577,42 @@ impl Render for CaptureOverlayView {
         }
 
         root
+    }
+}
+
+fn resolve_overlay_cursor(
+    ocr_active: bool,
+    phase: CapturePhase,
+    active_tool: AnnotationTool,
+    hovered_hit: SelectionHit,
+) -> CursorStyle {
+    if ocr_active {
+        return CursorStyle::IBeam;
+    }
+    match phase {
+        CapturePhase::HoverSnap | CapturePhase::DraggingNew { .. } => CursorStyle::Crosshair,
+        CapturePhase::MovingSelection { .. } => CursorStyle::ClosedHand,
+        CapturePhase::ResizingSelection { handle } => resize_handle_cursor(handle),
+        CapturePhase::Selected => {
+            if active_tool != AnnotationTool::Select {
+                CursorStyle::Crosshair
+            } else {
+                match hovered_hit {
+                    SelectionHit::Handle(handle) => resize_handle_cursor(handle),
+                    SelectionHit::Interior => CursorStyle::OpenHand,
+                    SelectionHit::Outside => CursorStyle::Arrow,
+                }
+            }
+        }
+    }
+}
+
+fn resize_handle_cursor(handle: ResizeHandle) -> CursorStyle {
+    match handle {
+        ResizeHandle::Top | ResizeHandle::Bottom => CursorStyle::ResizeUpDown,
+        ResizeHandle::Left | ResizeHandle::Right => CursorStyle::ResizeLeftRight,
+        ResizeHandle::TopLeft | ResizeHandle::BottomRight => CursorStyle::ResizeUpLeftDownRight,
+        ResizeHandle::TopRight | ResizeHandle::BottomLeft => CursorStyle::ResizeUpRightDownLeft,
     }
 }
 

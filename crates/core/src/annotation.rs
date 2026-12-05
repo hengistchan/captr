@@ -29,6 +29,27 @@ pub enum MosaicStyle {
     GaussianBlur,
 }
 
+impl MosaicStyle {
+    /// Stable machine identifier persisted in config files.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Pixelate => "pixelate",
+            Self::GaussianBlur => "gaussian_blur",
+        }
+    }
+
+    /// Parses a mosaic style from its persisted identifier.
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "pixelate" => Some(Self::Pixelate),
+            "gaussian_blur" | "blur" => Some(Self::GaussianBlur),
+            _ => None,
+        }
+    }
+}
+
 /// Drawing interaction mode when [`AnnotationTool::Mosaic`] is active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MosaicDrawMode {
@@ -37,6 +58,27 @@ pub enum MosaicDrawMode {
     Area,
     /// Freehand brush stroke.
     Brush,
+}
+
+impl MosaicDrawMode {
+    /// Stable machine identifier persisted in config files.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Area => "area",
+            Self::Brush => "brush",
+        }
+    }
+
+    /// Parses a mosaic draw mode from its persisted identifier.
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "area" => Some(Self::Area),
+            "brush" => Some(Self::Brush),
+            _ => None,
+        }
+    }
 }
 
 /// Visual style applied to newly created vector annotations.

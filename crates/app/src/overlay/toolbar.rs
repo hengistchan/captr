@@ -4,10 +4,11 @@
 //!
 //! Design tokens & craft invariants:
 //! - Neutral dark graphite surface (`#18181B` @ 92%) + 1px translucent hairline
-//! - Zero saturated gradients or "AI purple/blue" chrome; inverted white primary CTA
-//! - Exact concentric nested radii: `outer (12px) = inner (8px) + padding (4px)`
+//! - Zero saturated gradients or "AI purple/blue" chrome
+//! - Exact concentric nested radii: `outer (10px) = inner (6px) + padding (4px)`
 //! - Compact desktop hit targets (`30×30px`) with explicit `:active` press feedback
-//! - 150ms fast-out entrance and 140ms fast-out secondary sub-pill reveal
+//! - Dynamic primary & secondary capsule width computation (no hardcoded widths)
+//! - 150ms fast-out entrance and 120ms fast-out secondary sub-pill / tooltip reveal
 
 use captr_core::annotation::{
     AnnotationStyle, AnnotationTool, MosaicDrawMode, MosaicStyle, ToolbarPlacement,
@@ -26,12 +27,21 @@ use super::canvas::pack_rgba;
 use crate::i18n::{fmt_copy_count, strings};
 use crate::tokens::{fast_out_animation, floating_capsule_shadow, metrics, motion, surface};
 
-const PRESET_COLORS: [RgbaColor; 5] = [
+const CAPSULE_ITEM_GAP: f64 = 2.0;
+const DIVIDER_OUTER_WIDTH: f64 = 7.0; // 1px line + 3px horizontal margin on each side
+const SWATCH_BTN_SIZE: f32 = 24.0;
+const STROKE_WIDTH_PRESETS: [f64; 3] = [2.0, 3.0, 5.0];
+const SIZE_DOT_DIAMETERS: [f32; 3] = [5.0, 8.0, 11.0];
+
+const PRESET_COLORS: [RgbaColor; 8] = [
     RgbaColor::new(239, 68, 68, 255),   // Red
     RgbaColor::new(245, 158, 11, 255),  // Amber
-    RgbaColor::new(56, 189, 248, 255),  // Sky
+    RgbaColor::new(234, 179, 8, 255),   // Yellow
     RgbaColor::new(34, 197, 94, 255),   // Emerald
+    RgbaColor::new(56, 189, 248, 255),  // Sky
+    RgbaColor::new(59, 130, 246, 255),  // Blue
     RgbaColor::new(248, 250, 252, 255), // White
+    RgbaColor::new(24, 24, 27, 255),    // Charcoal
 ];
 
 /// Renders the compact frosted-glass capsule toolbar docked flush-right beneath
@@ -48,6 +58,7 @@ pub fn render_inline_toolbar(
     ocr_active: bool,
     ocr_has_results: bool,
     ocr_selected_count: usize,
+    active_tooltip_id: Option<&'static str>,
     lang: ResolvedLanguage,
     cx: &mut Context<CaptureOverlayView>,
 ) -> impl IntoElement {
@@ -60,12 +71,6 @@ pub fn render_inline_toolbar(
     let show_mosaic_subbar = !ocr_active && active_tool == AnnotationTool::Mosaic;
     let has_subbar = show_style_subbar || show_mosaic_subbar;
 
-    let toolbar_h = f64::from(metrics::CAPSULE_BTN_SIZE + metrics::CAPSULE_PAD * 2.0 + 2.0);
-    let primary_size = LogicalSize::new(384.0, toolbar_h);
-    let secondary_size = LogicalSize::new(280.0, toolbar_h);
-    let layout = compute_toolbar_layout(selection, display_size, primary_size, secondary_size);
-    let subbar_below = layout.placement == ToolbarPlacement::BelowSelection;
-
     let copy_label = if ocr_active && ocr_has_results {
         if ocr_selected_count > 0 {
             fmt_copy_count(lang, ocr_selected_count)
@@ -76,11 +81,70 @@ pub fn render_inline_toolbar(
         t.tb_copy.to_string()
     };
 
+    let toolbar_h = f64::from(metrics::CAPSULE_BTN_SIZE + metrics::CAPSULE_PAD * 2.0 + 2.0);
+    let primary_w = estimate_primary_toolbar_width(t.tb_ocr, &copy_label);
+    let secondary_w = if show_mosaic_subbar {
+        estimate_mosaic_subbar_width(
+            t.tb_mosaic_pixel,
+            t.tb_mosaic_blur,
+            t.tb_mosaic_area,
+            t.tb_mosaic_brush,
+        )
+    } else {
+        estimate_style_subbar_width()
+    };
+    let primary_size = LogicalSize::new(primary_w, toolbar_h);
+    let secondary_size = LogicalSize::new(secondary_w, toolbar_h);
+    let layout = compute_toolbar_layout(selection, display_size, primary_size, secondary_size);
+    let subbar_below = layout.placement == ToolbarPlacement::BelowSelection;
+    let primary_tip_below = layout.primary.y < 36.0;
+    let secondary_tip_below = layout.secondary.y < 36.0 || !subbar_below;
+
+    let active_tip = |id: &'static str, text: &'static str| -> Option<&'static str> {
+        (active_tooltip_id == Some(id)).then_some(text)
+    };
+
+    let copy_btn = wrap_with_tooltip(
+        div()
+            .id("action-copy")
+            .h(px(metrics::CAPSULE_BTN_SIZE))
+            .px(px(9.0))
+            .rounded(px(metrics::CAPSULE_INNER_RADIUS))
+            .bg(rgba(surface::CTA_BG))
+            .hover(|s| s.bg(rgba(surface::CTA_HOVER_BG)))
+            .active(|s| s.bg(rgba(surface::CTA_PRESS_BG)))
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .text_color(rgba(surface::CTA_INK))
+            .text_xs()
+            .cursor_pointer()
+            .on_hover(cx.listener(|this, hovered, _, cx| {
+                this.on_toolbar_btn_hover("action-copy", *hovered, cx);
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if ocr_active && ocr_has_results {
+                    this.copy_ocr_text(false, cx);
+                } else {
+                    this.copy_selection_and_close(cx);
+                }
+            }))
+            .child(
+                svg()
+                    .path("icons/copy.svg")
+                    .size(px(13.0))
+                    .text_color(rgba(surface::CTA_INK)),
+            )
+            .child(copy_label),
+        active_tip("action-copy", t.tip_copy),
+        primary_tip_below,
+    );
+
     let main_capsule = div()
         .id("captr-inline-toolbar")
         .flex()
         .items_center()
-        .gap(px(2.0))
+        .gap(px(CAPSULE_ITEM_GAP as f32))
         .p(px(metrics::CAPSULE_PAD))
         .rounded(px(metrics::CAPSULE_OUTER_RADIUS))
         .bg(rgba(surface::BG))
@@ -95,6 +159,11 @@ pub fn render_inline_toolbar(
             "icons/arrow-up-right.svg",
             active_tool == AnnotationTool::Arrow,
             true,
+            active_tip("tool-arrow", t.tip_arrow),
+            primary_tip_below,
+            cx.listener(|this, hovered, _, cx| {
+                this.on_toolbar_btn_hover("tool-arrow", *hovered, cx);
+            }),
             cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Arrow, cx)),
         ))
         .child(toolbar_icon_btn(
@@ -102,10 +171,20 @@ pub fn render_inline_toolbar(
             "icons/square.svg",
             active_tool == AnnotationTool::Rectangle,
             true,
+            active_tip("tool-rect", t.tip_rect),
+            primary_tip_below,
+            cx.listener(|this, hovered, _, cx| {
+                this.on_toolbar_btn_hover("tool-rect", *hovered, cx);
+            }),
             cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Rectangle, cx)),
         ))
         .child(toolbar_mosaic_btn(
             active_tool == AnnotationTool::Mosaic,
+            active_tip("tool-mosaic", t.tip_mosaic),
+            primary_tip_below,
+            cx.listener(|this, hovered, _, cx| {
+                this.on_toolbar_btn_hover("tool-mosaic", *hovered, cx);
+            }),
             cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Mosaic, cx)),
         ))
         .child(toolbar_divider())
@@ -114,6 +193,11 @@ pub fn render_inline_toolbar(
             "icons/undo-2.svg",
             false,
             can_undo,
+            active_tip("action-undo", t.tip_undo),
+            primary_tip_below,
+            cx.listener(|this, hovered, _, cx| {
+                this.on_toolbar_btn_hover("action-undo", *hovered, cx);
+            }),
             cx.listener(|this, _, _, cx| this.undo(cx)),
         ))
         .child(toolbar_icon_btn(
@@ -121,6 +205,11 @@ pub fn render_inline_toolbar(
             "icons/redo-2.svg",
             false,
             can_redo,
+            active_tip("action-redo", t.tip_redo),
+            primary_tip_below,
+            cx.listener(|this, hovered, _, cx| {
+                this.on_toolbar_btn_hover("action-redo", *hovered, cx);
+            }),
             cx.listener(|this, _, _, cx| this.redo(cx)),
         ))
         .child(toolbar_divider())
@@ -129,6 +218,11 @@ pub fn render_inline_toolbar(
             "icons/scan-text.svg",
             t.tb_ocr,
             ocr_active,
+            active_tip("action-ocr", t.tip_ocr),
+            primary_tip_below,
+            cx.listener(|this, hovered, _, cx| {
+                this.on_toolbar_btn_hover("action-ocr", *hovered, cx);
+            }),
             cx.listener(|this, _, _, cx| this.toggle_ocr(cx)),
         ))
         .child(toolbar_icon_btn(
@@ -136,6 +230,11 @@ pub fn render_inline_toolbar(
             "icons/pin.svg",
             false,
             true,
+            active_tip("action-pin", t.tip_pin),
+            primary_tip_below,
+            cx.listener(|this, hovered, _, cx| {
+                this.on_toolbar_btn_hover("action-pin", *hovered, cx);
+            }),
             cx.listener(|this, _, _, cx| this.pin_selection_and_close(cx)),
         ))
         .child(toolbar_icon_btn(
@@ -143,38 +242,14 @@ pub fn render_inline_toolbar(
             "icons/download.svg",
             false,
             true,
+            active_tip("action-save", t.tip_save),
+            primary_tip_below,
+            cx.listener(|this, hovered, _, cx| {
+                this.on_toolbar_btn_hover("action-save", *hovered, cx);
+            }),
             cx.listener(|this, _, _, cx| this.save_selection_and_close(cx)),
         ))
-        .child(
-            div()
-                .id("action-copy")
-                .h(px(metrics::CAPSULE_BTN_SIZE))
-                .px(px(9.0))
-                .rounded(px(metrics::CAPSULE_INNER_RADIUS))
-                .bg(rgba(surface::CTA_BG))
-                .hover(|s| s.bg(rgba(surface::CTA_HOVER_BG)))
-                .active(|s| s.bg(rgba(surface::CTA_PRESS_BG)))
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .text_color(rgba(surface::CTA_INK))
-                .text_xs()
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if ocr_active && ocr_has_results {
-                        this.copy_ocr_text(false, cx);
-                    } else {
-                        this.copy_selection_and_close(cx);
-                    }
-                }))
-                .child(
-                    svg()
-                        .path("icons/copy.svg")
-                        .size(px(13.0))
-                        .text_color(rgba(surface::CTA_INK)),
-                )
-                .child(copy_label),
-        );
+        .child(copy_btn);
 
     let stack_top = if has_subbar && !subbar_below {
         layout.secondary.y
@@ -190,23 +265,25 @@ pub fn render_inline_toolbar(
         .items_start()
         .gap(px(6.0));
 
+    let size_tips = [t.tip_size_small, t.tip_size_medium, t.tip_size_large];
+    let size_ids = ["size-dot-s", "size-dot-m", "size-dot-l"];
+
     let subbar_el = if show_style_subbar {
-        let stroke_label = if style.stroke_width < 2.5 {
-            "S"
-        } else if style.stroke_width < 4.5 {
-            "M"
-        } else {
-            "L"
-        };
+        let active_tier = stroke_width_tier(style.stroke_width);
         let mut pill = subbar_shell("captr-style-subbar");
         for (idx, preset) in PRESET_COLORS.iter().copied().enumerate() {
             let active = style.color == preset;
+            let swatch_border = if preset.r < 48 && preset.g < 48 && preset.b < 48 {
+                rgba(0xFFFFFF4D)
+            } else {
+                rgba(0xFFFFFF29)
+            };
             pill = pill.child(
                 div()
                     .id(("color-swatch", idx))
-                    .w(px(24.0))
-                    .h(px(24.0))
-                    .rounded(px(12.0))
+                    .w(px(SWATCH_BTN_SIZE))
+                    .h(px(SWATCH_BTN_SIZE))
+                    .rounded(px(SWATCH_BTN_SIZE * 0.5))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -227,44 +304,33 @@ pub fn render_inline_toolbar(
                             .rounded(px(7.0))
                             .bg(rgba(pack_rgba(preset)))
                             .border_1()
-                            .border_color(rgba(0xFFFFFF29)),
+                            .border_color(swatch_border),
                     ),
             );
         }
-        pill = pill.child(toolbar_divider()).child(toolbar_text_btn(
-            "tool-stroke",
-            stroke_label,
-            false,
-            true,
-            cx.listener(|this, _, _, cx| this.cycle_stroke_width(cx)),
-        ));
+        pill = pill.child(toolbar_divider());
+        for (tier, &width) in STROKE_WIDTH_PRESETS.iter().enumerate() {
+            let btn_id = size_ids[tier];
+            pill = pill.child(size_dot_btn(
+                btn_id,
+                SIZE_DOT_DIAMETERS[tier],
+                active_tier == tier,
+                active_tip(btn_id, size_tips[tier]),
+                secondary_tip_below,
+                cx.listener(move |this, hovered, _, cx| {
+                    this.on_toolbar_btn_hover(btn_id, *hovered, cx);
+                }),
+                cx.listener(move |this, _, _, cx| this.set_stroke_width(width, cx)),
+            ));
+        }
         Some(pill.with_animation(
             "captr-style-subbar-anim",
             fast_out_animation(motion::SUBBAR_ENTER_MS),
             |el, delta| el.opacity(0.15 + 0.85 * delta),
         ))
     } else if show_mosaic_subbar {
-        let size_label = match style.mosaic_draw_mode {
-            MosaicDrawMode::Area => {
-                if style.mosaic_block_size < 12 {
-                    "S"
-                } else if style.mosaic_block_size < 18 {
-                    "M"
-                } else {
-                    "L"
-                }
-            }
-            MosaicDrawMode::Brush => {
-                if style.brush_radius < 14.0 {
-                    "S"
-                } else if style.brush_radius < 22.0 {
-                    "M"
-                } else {
-                    "L"
-                }
-            }
-        };
-        let pill = subbar_shell("captr-mosaic-subbar")
+        let active_tier = mosaic_size_tier(style);
+        let mut pill = subbar_shell("captr-mosaic-subbar")
             // Effect: Pixelate vs Gaussian Blur
             .child(toolbar_text_btn(
                 "mosaic-effect-pixel",
@@ -278,6 +344,9 @@ pub fn render_inline_toolbar(
                 "icons/droplet.svg",
                 t.tb_mosaic_blur,
                 style.mosaic_style == MosaicStyle::GaussianBlur,
+                None,
+                secondary_tip_below,
+                |_, _, _| {},
                 cx.listener(|this, _, _, cx| this.set_mosaic_style(MosaicStyle::GaussianBlur, cx)),
             ))
             .child(toolbar_divider())
@@ -287,6 +356,9 @@ pub fn render_inline_toolbar(
                 "icons/square-dashed.svg",
                 t.tb_mosaic_area,
                 style.mosaic_draw_mode == MosaicDrawMode::Area,
+                None,
+                secondary_tip_below,
+                |_, _, _| {},
                 cx.listener(|this, _, _, cx| this.set_mosaic_draw_mode(MosaicDrawMode::Area, cx)),
             ))
             .child(toolbar_icon_label_btn(
@@ -294,16 +366,26 @@ pub fn render_inline_toolbar(
                 "icons/paintbrush.svg",
                 t.tb_mosaic_brush,
                 style.mosaic_draw_mode == MosaicDrawMode::Brush,
+                None,
+                secondary_tip_below,
+                |_, _, _| {},
                 cx.listener(|this, _, _, cx| this.set_mosaic_draw_mode(MosaicDrawMode::Brush, cx)),
             ))
-            .child(toolbar_divider())
-            .child(toolbar_text_btn(
-                "mosaic-size",
-                size_label,
-                false,
-                true,
-                cx.listener(|this, _, _, cx| this.cycle_mosaic_size(cx)),
+            .child(toolbar_divider());
+        for (tier, &diameter) in SIZE_DOT_DIAMETERS.iter().enumerate() {
+            let btn_id = size_ids[tier];
+            pill = pill.child(size_dot_btn(
+                btn_id,
+                diameter,
+                active_tier == tier,
+                active_tip(btn_id, size_tips[tier]),
+                secondary_tip_below,
+                cx.listener(move |this, hovered, _, cx| {
+                    this.on_toolbar_btn_hover(btn_id, *hovered, cx);
+                }),
+                cx.listener(move |this, _, _, cx| this.set_mosaic_size_tier(tier, cx)),
             ));
+        }
         Some(pill.with_animation(
             "captr-mosaic-subbar-anim",
             fast_out_animation(motion::SUBBAR_ENTER_MS),
@@ -334,12 +416,114 @@ pub fn render_inline_toolbar(
     stack
 }
 
+fn stroke_width_tier(stroke_width: f64) -> usize {
+    if stroke_width < 2.5 {
+        0
+    } else if stroke_width < 4.5 {
+        1
+    } else {
+        2
+    }
+}
+
+fn mosaic_size_tier(style: AnnotationStyle) -> usize {
+    match style.mosaic_draw_mode {
+        MosaicDrawMode::Area => {
+            if style.mosaic_block_size < 12 {
+                0
+            } else if style.mosaic_block_size < 18 {
+                1
+            } else {
+                2
+            }
+        }
+        MosaicDrawMode::Brush => {
+            if style.brush_radius < 14.0 {
+                0
+            } else if style.brush_radius < 22.0 {
+                1
+            } else {
+                2
+            }
+        }
+    }
+}
+
+fn estimate_label_width(label: &str) -> f64 {
+    label
+        .chars()
+        .map(|ch| if ch.is_ascii() { 7.0 } else { 12.0 })
+        .sum()
+}
+
+fn estimate_icon_label_btn_width(label: &str) -> f64 {
+    18.0 + 14.0 + 5.0 + estimate_label_width(label)
+}
+
+fn estimate_text_btn_width(label: &str) -> f64 {
+    18.0 + estimate_label_width(label)
+}
+
+fn estimate_capsule_width(item_widths: &[f64]) -> f64 {
+    let outer_chrome = f64::from(metrics::CAPSULE_PAD * 2.0 + 2.0);
+    let gaps = CAPSULE_ITEM_GAP * item_widths.len().saturating_sub(1) as f64;
+    let items: f64 = item_widths.iter().sum();
+    (outer_chrome + gaps + items).ceil()
+}
+
+fn estimate_primary_toolbar_width(ocr_label: &str, copy_label: &str) -> f64 {
+    let icon = f64::from(metrics::CAPSULE_BTN_SIZE);
+    estimate_capsule_width(&[
+        icon, // arrow
+        icon, // rect
+        icon, // mosaic
+        DIVIDER_OUTER_WIDTH,
+        icon, // undo
+        icon, // redo
+        DIVIDER_OUTER_WIDTH,
+        estimate_icon_label_btn_width(ocr_label),
+        icon, // pin
+        icon, // save
+        estimate_icon_label_btn_width(copy_label),
+    ])
+}
+
+fn estimate_style_subbar_width() -> f64 {
+    let swatch = f64::from(SWATCH_BTN_SIZE);
+    let dot = f64::from(metrics::CAPSULE_BTN_SIZE);
+    let mut widths = Vec::with_capacity(PRESET_COLORS.len() + 1 + STROKE_WIDTH_PRESETS.len());
+    widths.resize(PRESET_COLORS.len(), swatch);
+    widths.push(DIVIDER_OUTER_WIDTH);
+    widths.extend([dot, dot, dot]);
+    estimate_capsule_width(&widths)
+}
+
+fn estimate_mosaic_subbar_width(
+    pixel_label: &str,
+    blur_label: &str,
+    area_label: &str,
+    brush_label: &str,
+) -> f64 {
+    let dot = f64::from(metrics::CAPSULE_BTN_SIZE);
+    estimate_capsule_width(&[
+        estimate_text_btn_width(pixel_label),
+        estimate_icon_label_btn_width(blur_label),
+        DIVIDER_OUTER_WIDTH,
+        estimate_icon_label_btn_width(area_label),
+        estimate_icon_label_btn_width(brush_label),
+        DIVIDER_OUTER_WIDTH,
+        dot,
+        dot,
+        dot,
+    ])
+}
+
 fn subbar_shell(id: &'static str) -> gpui_kit::Stateful<gpui_kit::Div> {
     div()
         .id(id)
         .flex()
         .items_center()
-        .gap(px(2.0))
+        .gap(px(CAPSULE_ITEM_GAP as f32))
         .p(px(metrics::CAPSULE_PAD))
         .rounded(px(metrics::CAPSULE_OUTER_RADIUS))
         .bg(rgba(surface::BG))
@@ -351,8 +535,94 @@ fn subbar_shell(id: &'static str) -> gpui_kit::Stateful<gpui_kit::Div> {
         })
 }
 
+fn wrap_with_tooltip(
+    el: gpui_kit::Stateful<gpui_kit::Div>,
+    tip_text: Option<&'static str>,
+    tip_below: bool,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let Some(label) = tip_text else {
+        return el;
+    };
+    let mut anchor = div().absolute().left_0().right_0().flex().justify_center();
+    anchor = if tip_below {
+        anchor.top(px(metrics::CAPSULE_BTN_SIZE + 8.0))
+    } else {
+        anchor.bottom(px(metrics::CAPSULE_BTN_SIZE + 8.0))
+    };
+    el.relative().child(
+        anchor.child(
+            div()
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .bg(rgba(surface::BG))
+                .border_1()
+                .border_color(rgba(surface::HAIRLINE))
+                .shadow(floating_capsule_shadow())
+                .text_color(rgba(surface::INK_PRIMARY))
+                .text_size(px(11.0))
+                .whitespace_nowrap()
+                .child(label)
+                .with_animation(
+                    "captr-toolbar-tip-anim",
+                    fast_out_animation(motion::SUBBAR_ENTER_MS),
+                    |tip, delta| tip.opacity(0.15 + 0.85 * delta),
+                ),
+        ),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn size_dot_btn(
+    id: &'static str,
+    dot_diameter: f32,
+    active: bool,
+    tip_text: Option<&'static str>,
+    tip_below: bool,
+    on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let bg = if active {
+        rgba(surface::ACTIVE_BG)
+    } else {
+        rgba(0x00000000)
+    };
+    let dot_color = if active {
+        rgba(surface::INK_STRONG)
+    } else {
+        rgba(surface::INK_PRIMARY)
+    };
+
+    let el = div()
+        .id(id)
+        .w(px(metrics::CAPSULE_BTN_SIZE))
+        .h(px(metrics::CAPSULE_BTN_SIZE))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(metrics::CAPSULE_INNER_RADIUS))
+        .bg(bg)
+        .cursor_pointer()
+        .hover(|s| s.bg(rgba(surface::HOVER_BG)))
+        .active(|s| s.bg(rgba(surface::PRESS_BG)))
+        .on_hover(on_hover)
+        .on_click(on_click)
+        .child(
+            div()
+                .w(px(dot_diameter))
+                .h(px(dot_diameter))
+                .rounded_full()
+                .bg(dot_color),
+        );
+
+    wrap_with_tooltip(el, tip_text, tip_below)
+}
+
 fn toolbar_mosaic_btn(
     active: bool,
+    tip_text: Option<&'static str>,
+    tip_below: bool,
+    on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let bg = if active {
@@ -382,7 +652,7 @@ fn toolbar_mosaic_btn(
         grid = grid.child(r);
     }
 
-    div()
+    let el = div()
         .id("tool-mosaic")
         .w(px(metrics::CAPSULE_BTN_SIZE))
         .h(px(metrics::CAPSULE_BTN_SIZE))
@@ -394,15 +664,22 @@ fn toolbar_mosaic_btn(
         .cursor_pointer()
         .hover(|s| s.bg(rgba(surface::HOVER_BG)))
         .active(|s| s.bg(rgba(surface::PRESS_BG)))
+        .on_hover(on_hover)
         .on_click(on_click)
-        .child(grid)
+        .child(grid);
+
+    wrap_with_tooltip(el, tip_text, tip_below)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn toolbar_icon_btn(
     id: &'static str,
     icon_path: &'static str,
     active: bool,
     enabled: bool,
+    tip_text: Option<&'static str>,
+    tip_below: bool,
+    on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let bg = if active {
@@ -427,6 +704,7 @@ fn toolbar_icon_btn(
         .justify_center()
         .rounded(px(metrics::CAPSULE_INNER_RADIUS))
         .bg(bg)
+        .on_hover(on_hover)
         .child(svg().path(icon_path).size(px(15.0)).text_color(fg));
 
     if enabled {
@@ -436,14 +714,18 @@ fn toolbar_icon_btn(
             .active(|s| s.bg(rgba(surface::PRESS_BG)))
             .on_click(on_click);
     }
-    el
+    wrap_with_tooltip(el, tip_text, tip_below)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn toolbar_icon_label_btn(
     id: &'static str,
     icon_path: &'static str,
     label: &'static str,
     active: bool,
+    tip_text: Option<&'static str>,
+    tip_below: bool,
+    on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let bg = if active {
@@ -457,7 +739,7 @@ fn toolbar_icon_label_btn(
         rgba(surface::INK_PRIMARY)
     };
 
-    div()
+    let el = div()
         .id(id)
         .h(px(metrics::CAPSULE_BTN_SIZE))
         .px(px(9.0))
@@ -471,9 +753,12 @@ fn toolbar_icon_label_btn(
         .text_color(fg)
         .text_xs()
         .cursor_pointer()
+        .on_hover(on_hover)
         .on_click(on_click)
         .child(svg().path(icon_path).size(px(14.0)).text_color(fg))
-        .child(label)
+        .child(label);
+
+    wrap_with_tooltip(el, tip_text, tip_below)
 }
 
 fn toolbar_text_btn(

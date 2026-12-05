@@ -739,6 +739,7 @@ impl PreferencesView {
                     .child(shortcut_item(t.sc_color, &["C"], p))
                     .child(shortcut_item(t.sc_copy, &["⌘", "C"], p))
                     .child(shortcut_item(t.sc_save, &["⌘", "S"], p))
+                    .child(shortcut_item(t.sc_tools, &["A", "R", "M", "V"], p))
                     .child(shortcut_item(t.sc_undo, &["⌘", "Z"], p))
                     .child(shortcut_item(t.sc_exit, &["Esc"], p)),
             )
