@@ -99,8 +99,8 @@
 
 ### 本地运行
 ```bash
-git clone https://github.com/hengistchan/Captr.git
-cd Captr
+git clone https://github.com/hengistchan/captr.git
+cd captr
 
 # 启动菜单栏应用
 cargo run -p captr-app

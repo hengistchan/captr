@@ -99,8 +99,8 @@ A clean, bilingual (English / 简体中文, auto-following macOS locale) Prefere
 
 ### Run Locally
 ```bash
-git clone https://github.com/hengistchan/Captr.git
-cd Captr
+git clone https://github.com/hengistchan/captr.git
+cd captr
 
 # Launch the menu-bar app
 cargo run -p captr-app
