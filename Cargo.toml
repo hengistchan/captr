@@ -100,3 +100,6 @@ opt-level = 3
 
 [profile.dev.package.image]
 opt-level = 3
+
+[profile.dev.package.captr-core]
+opt-level = 2

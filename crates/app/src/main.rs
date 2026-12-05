@@ -169,6 +169,11 @@ fn start_capture_session(
 
         let window_snapshot = Arc::new(windows);
 
+        // Open all per-display GPUI windows first while `App` is borrowed, then
+        // apply native `NSWindow` frame/level configuration OUTSIDE `cx.update`
+        // so synchronous AppKit `windowDidResize:` / `windowDidMove:` callbacks
+        // never collide with GPUI's `App` RefCell borrow.
+        let mut pending_native_configs = Vec::with_capacity(prepared_frames.len());
         cx.update(|cx| {
             for (frame, render_image) in prepared_frames {
                 let bounds = Bounds::new(
@@ -196,26 +201,37 @@ fn start_capture_session(
                 let svc = services.clone();
                 let display_id = frame.display.id;
                 let display_bounds = frame.display.bounds;
+                let mut raw_handle = None;
+
                 match cx.open_window(options, |window, cx| {
-                    if let Ok(handle) = HasWindowHandle::window_handle(window)
-                        && let Err(err) = svc.overlay.configure_window(
-                            handle.as_raw(),
-                            OverlayWindowMode::CaptureOverlay { display_bounds },
-                        )
-                    {
-                        tracing::error!(error = %err, "failed to configure native overlay window");
+                    if let Ok(handle) = HasWindowHandle::window_handle(window) {
+                        raw_handle = Some(handle.as_raw());
                     }
                     cx.new(|cx| {
                         CaptureOverlayView::new(frame, render_image, snap, svc, reg, window, cx)
                     })
                 }) {
-                    Ok(handle) => registry.register(display_id, handle.into()),
+                    Ok(handle) => {
+                        registry.register(display_id, handle.into());
+                        if let Some(raw) = raw_handle {
+                            pending_native_configs.push((raw, display_bounds));
+                        }
+                    }
                     Err(err) => {
                         tracing::error!(error = %err, "failed to open per-display overlay window");
                     }
                 }
             }
         });
+
+        for (raw_handle, display_bounds) in pending_native_configs {
+            if let Err(err) = services.overlay.configure_window(
+                raw_handle,
+                OverlayWindowMode::CaptureOverlay { display_bounds },
+            ) {
+                tracing::error!(error = %err, "failed to configure native overlay window");
+            }
+        }
     })
     .detach();
 }
