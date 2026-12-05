@@ -34,7 +34,11 @@ impl WindowOverlayExt for MacWindowOverlayExt {
         let window = ns_view.window().ok_or(PlatformError::InvalidWindowHandle)?;
 
         let clear = NSColor::clearColor();
-        window.setStyleMask(NSWindowStyleMask::Borderless);
+        // Preserve `NonactivatingPanel` on GPUI's `NSPanel` so interacting with
+        // the capture overlay never activates Captr or steals Space/app focus
+        // from underlying apps on other monitors (eliminating cross-monitor
+        // focus-change flashes on dismiss).
+        window.setStyleMask(NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel);
         window.setOpaque(false);
         window.setBackgroundColor(Some(&clear));
 

@@ -15,7 +15,10 @@ use captr_platform::{
     OverlayWindowMode, PermissionStatus, PlatformServices, ShellEvent, default_services,
     init_platform_shell,
 };
-use gpui_kit::{App, AppContext, Bounds, WindowBounds, WindowKind, WindowOptions, point, px, size};
+use gpui_kit::{
+    App, AppContext, Bounds, DisplayId, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions, point, px, size,
+};
 use raw_window_handle::HasWindowHandle;
 use tracing_subscriber::EnvFilter;
 
@@ -176,32 +179,43 @@ fn start_capture_session(
         let mut pending_native_configs = Vec::with_capacity(prepared_frames.len());
         cx.update(|cx| {
             for (frame, render_image) in prepared_frames {
+                let display_id = frame.display.id;
+                let display_bounds = frame.display.bounds;
+                let make_key = frame.display.is_primary;
+
+                // Configure GPUI cleanly up front for macOS per-display overlays:
+                // - `display_id` + display-local origin `(0, 0)` (gpui-pre-macos adds screen_frame.origin)
+                // - `show: false, focus: false` so the window never flashes with initial Titled/PopUp defaults
+                // - `inactive_frame_interval: None` so secondary/tertiary monitors stay 120fps (not 30fps)
+                // - `Transparent` background so no opaque white/black frame flashes on open or teardown
                 let bounds = Bounds::new(
-                    point(
-                        px(frame.display.bounds.x as f32),
-                        px(frame.display.bounds.y as f32),
-                    ),
+                    point(px(0.0), px(0.0)),
                     size(
-                        px(frame.display.bounds.width as f32),
-                        px(frame.display.bounds.height as f32),
+                        px(display_bounds.width as f32),
+                        px(display_bounds.height as f32),
                     ),
                 );
                 let options = WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    display_id: Some(DisplayId::new(u64::from(display_id))),
                     titlebar: None,
-                    focus: frame.display.is_primary,
-                    show: true,
+                    focus: false,
+                    show: false,
                     kind: WindowKind::PopUp,
                     is_movable: false,
+                    is_resizable: false,
+                    is_minimizable: false,
+                    inactive_frame_interval: None,
+                    low_power_frame_interval: None,
+                    thermal_frame_interval: None,
+                    window_background: WindowBackgroundAppearance::Transparent,
+                    use_display_p3: false,
                     ..WindowOptions::default()
                 };
 
                 let reg = registry.clone();
                 let snap = Arc::clone(&window_snapshot);
                 let svc = services.clone();
-                let display_id = frame.display.id;
-                let display_bounds = frame.display.bounds;
-                let make_key = frame.display.is_primary;
                 let mut raw_handle = None;
 
                 match cx.open_window(options, |window, cx| {
