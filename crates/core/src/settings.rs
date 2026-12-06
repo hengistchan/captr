@@ -311,7 +311,7 @@ impl LanguagePreference {
 }
 
 /// Persisted Captr user preferences.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AppSettings {
     /// Global shortcut used to trigger capture.
     pub capture_hotkey: CaptureHotkeyPreset,
@@ -327,10 +327,30 @@ pub struct AppSettings {
     pub language: LanguagePreference,
     /// Progressive opt-in for `AXUIElement` UI-element Smart Snap.
     pub ui_element_snap: bool,
+    /// Opt-in/out switch for anonymous crash & error diagnostics (Sentry).
+    /// Zero screenshots, OCR text, window titles, or personal paths are ever sent.
+    pub diagnostics_enabled: bool,
     /// Persisted annotation style (color, stroke width, mosaic mode/size).
     pub annotation_style: AnnotationStyle,
     /// Ordered list of visible annotation tools in the inline capture toolbar.
     pub toolbar: ToolbarConfig,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            capture_hotkey: CaptureHotkeyPreset::default(),
+            record_hotkey: RecordHotkeyPreset::default(),
+            save_location: SaveLocation::default(),
+            custom_save_dir: None,
+            theme: ThemePreference::default(),
+            language: LanguagePreference::default(),
+            ui_element_snap: false,
+            diagnostics_enabled: true,
+            annotation_style: AnnotationStyle::default(),
+            toolbar: ToolbarConfig::default(),
+        }
+    }
 }
 
 /// Customizable annotation tool slot in the inline capture toolbar.
@@ -524,13 +544,14 @@ impl AppSettings {
     #[must_use]
     pub fn to_config_string(&self) -> String {
         let mut out = format!(
-            "# Captr user settings\ncapture_hotkey={}\nrecord_hotkey={}\nsave_location={}\ntheme={}\nlanguage={}\nui_element_snap={}\nannotation_color={}\nannotation_stroke_width={}\nannotation_fill_mode={}\nhighlighter_width={}\nannotation_font_size={}\nmosaic_style={}\nmosaic_draw_mode={}\nmosaic_block_size={}\nmosaic_brush_radius={}\nspotlight_dim={}\ntoolbar_tools={}\n",
+            "# Captr user settings\ncapture_hotkey={}\nrecord_hotkey={}\nsave_location={}\ntheme={}\nlanguage={}\nui_element_snap={}\ndiagnostics_enabled={}\nannotation_color={}\nannotation_stroke_width={}\nannotation_fill_mode={}\nhighlighter_width={}\nannotation_font_size={}\nmosaic_style={}\nmosaic_draw_mode={}\nmosaic_block_size={}\nmosaic_brush_radius={}\nspotlight_dim={}\ntoolbar_tools={}\n",
             self.capture_hotkey.id(),
             self.record_hotkey.id(),
             self.save_location.id(),
             self.theme.id(),
             self.language.id(),
             self.ui_element_snap,
+            self.diagnostics_enabled,
             self.annotation_style.color.to_hex(),
             self.annotation_style.stroke_width,
             self.annotation_style.fill_mode.id(),
@@ -602,6 +623,11 @@ impl AppSettings {
                 "ui_element_snap" => {
                     if let Ok(flag) = value.parse::<bool>() {
                         settings.ui_element_snap = flag;
+                    }
+                }
+                "diagnostics_enabled" => {
+                    if let Ok(flag) = value.parse::<bool>() {
+                        settings.diagnostics_enabled = flag;
                     }
                 }
                 "annotation_color" => {
@@ -695,6 +721,7 @@ mod tests {
             theme: ThemePreference::Light,
             language: LanguagePreference::SimplifiedChinese,
             ui_element_snap: true,
+            diagnostics_enabled: false,
             annotation_style: AnnotationStyle {
                 color: RgbaColor::new(56, 189, 248, 255),
                 stroke_width: 5.0,

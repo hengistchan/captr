@@ -60,6 +60,7 @@ jobs:
         env:
           CAPTR_VERSION: ${{ steps.meta.outputs.version }}
           CARGO_BUILD_TARGET: ${{ matrix.target }}
+          CAPTR_SENTRY_DSN: ${{ secrets.CAPTR_SENTRY_DSN }}
         run: ./scripts/bundle-macos.sh
 
       - name: Package DMG and ZIP archives

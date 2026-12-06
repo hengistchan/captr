@@ -23,8 +23,8 @@ use gpui_kit::{
     WindowOptions, point, px, size,
 };
 use raw_window_handle::HasWindowHandle;
-use tracing_subscriber::EnvFilter;
 
+use captr_app::diagnostics;
 use captr_app::i18n::resolve_language;
 use captr_app::overlay::canvas::{
     MAX_GPU_ATLAS_DIM, build_render_image_bounded_bgra, build_render_image_owned_bgra,
@@ -35,7 +35,8 @@ use captr_app::pin::registry::PinWindowRegistry;
 use captr_app::settings::{PreferencesWindowRegistry, SharedSettings, apply_theme_preference};
 
 fn main() {
-    init_tracing();
+    let initial_diagnostics = SharedSettings::load_default().get().diagnostics_enabled;
+    let _diagnostics_guard = diagnostics::init(initial_diagnostics);
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
@@ -43,11 +44,6 @@ fn main() {
             gpui_kit::init(cx);
             bootstrap_app(cx);
         });
-}
-
-fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 }
 
 fn bootstrap_app(cx: &mut App) {

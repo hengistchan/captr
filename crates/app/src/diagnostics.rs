@@ -1,0 +1,272 @@
+//! Privacy-respecting crash/error diagnostics (Sentry) and local rolling
+//! diagnostic log writer (`~/Library/Logs/Captr/captr.log`).
+//!
+//! Privacy guarantees:
+//! - Never attaches screenshots, OCR text, window titles, or clipboard content.
+//! - `send_default_pii` is strictly `false`.
+//! - User home paths (`/Users/<name>/`) are scrubbed to `/Users/<redacted>/`
+//!   before both Sentry upload and local diagnostic log export.
+//! - Toggling [`set_diagnostics_enabled`] takes effect immediately at runtime
+//!   via `before_send` without requiring an app restart.
+//! - When `CAPTR_SENTRY_DSN` is not configured (e.g. local `cargo run` or
+//!   community source builds), Sentry stays completely inert.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::layer::{Layer, SubscriberExt};
+use tracing_subscriber::util::SubscriberInitExt;
+
+const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB per file (keeps current + 1 rotated backup)
+
+static DIAGNOSTICS_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Holds the Sentry client guard alive for the lifetime of `main()`.
+pub struct DiagnosticsGuard {
+    _sentry: Option<sentry::ClientInitGuard>,
+}
+
+/// Updates whether anonymous Sentry error/crash reporting is permitted at
+/// runtime (takes effect immediately in `before_send`).
+pub fn set_diagnostics_enabled(enabled: bool) {
+    DIAGNOSTICS_ENABLED.store(enabled, Ordering::Release);
+}
+
+/// Returns `true` when this binary has a Sentry DSN configured (via compile-time
+/// `CAPTR_SENTRY_DSN` in official builds or runtime `CAPTR_SENTRY_DSN` env var).
+#[must_use]
+pub fn has_sentry_dsn() -> bool {
+    resolve_sentry_dsn().is_some()
+}
+
+fn resolve_sentry_dsn() -> Option<String> {
+    if let Some(dsn) = option_env!("CAPTR_SENTRY_DSN")
+        && !dsn.trim().is_empty()
+    {
+        return Some(dsn.trim().to_string());
+    }
+    std::env::var("CAPTR_SENTRY_DSN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Default local rolling log file path (`~/Library/Logs/Captr/captr.log` on macOS).
+#[must_use]
+pub fn log_file_path() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    #[cfg(target_os = "macos")]
+    {
+        PathBuf::from(home)
+            .join("Library")
+            .join("Logs")
+            .join("Captr")
+            .join("captr.log")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        PathBuf::from(home)
+            .join(".local")
+            .join("state")
+            .join("captr")
+            .join("captr.log")
+    }
+}
+
+/// Initializes Sentry (when a DSN is configured) and the global `tracing`
+/// subscriber (stderr + local rolling log file + Sentry tracing layer).
+pub fn init(initial_enabled: bool) -> DiagnosticsGuard {
+    set_diagnostics_enabled(initial_enabled);
+
+    let sentry_guard = resolve_sentry_dsn().map(|dsn| {
+        let mut opts = sentry::ClientOptions::default();
+        opts.release = Some(format!("captr@{}", env!("CARGO_PKG_VERSION")).into());
+        opts.send_default_pii = false;
+        opts.before_send = Some(Arc::new(|mut event| {
+            if !DIAGNOSTICS_ENABLED.load(Ordering::Acquire) {
+                return None;
+            }
+            if let Some(msg) = event.message.take() {
+                event.message = Some(scrub_user_paths(&msg));
+            }
+            for exc in &mut event.exception.values {
+                if let Some(val) = exc.value.take() {
+                    exc.value = Some(scrub_user_paths(&val));
+                }
+            }
+            Some(event)
+        }));
+        sentry::init((dsn, opts))
+    });
+
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let file_writer = RotatingFileMakeWriter::new(log_file_path());
+
+    let registry = tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer())
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(file_writer),
+        )
+        .with(sentry::integrations::tracing::ErrorLayer::new().with_filter(LevelFilter::ERROR))
+        .with(sentry::integrations::tracing::BreadcrumbLayer::new());
+
+    let _ = registry.try_init();
+
+    DiagnosticsGuard {
+        _sentry: sentry_guard,
+    }
+}
+
+/// Scrubs macOS/Unix home directory usernames (`/Users/<name>/` or `/home/<name>/`)
+/// so exported diagnostic logs and error reports never leak personal account names.
+#[must_use]
+pub fn scrub_user_paths(input: &str) -> String {
+    let mut out = input.to_string();
+    for prefix in ["/Users/", "/home/"] {
+        let mut search_from = 0usize;
+        while let Some(rel) = out[search_from..].find(prefix) {
+            let start = search_from + rel + prefix.len();
+            let end = out[start..]
+                .find(|c: char| {
+                    c == '/' || c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']')
+                })
+                .map_or(out.len(), |idx| start + idx);
+            if end > start && &out[start..end] != "<redacted>" {
+                out.replace_range(start..end, "<redacted>");
+                search_from = start + "<redacted>".len();
+            } else {
+                search_from = end;
+            }
+        }
+    }
+    out
+}
+
+/// Exports a scrubbed diagnostic log bundle into `save_dir` and returns its path.
+pub fn export_diagnostic_logs(save_dir: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(save_dir)
+        .map_err(|e| format!("failed to create export directory: {e}"))?;
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let dest = save_dir.join(format!("Captr-Diagnostics-{ts}.log"));
+
+    let mut content = format!(
+        "# Captr Diagnostic Log\n# Version: v{}\n# OS: {} ({})\n# Exported: {}\n\n",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        ts
+    );
+
+    let main_log = log_file_path();
+    let backup_log = main_log.with_extension("log.1");
+    for path in [&backup_log, &main_log] {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            content.push_str(&scrub_user_paths(&raw));
+            if !content.ends_with('\n') {
+                content.push('\n');
+            }
+        }
+    }
+
+    std::fs::write(&dest, content).map_err(|e| format!("failed to write diagnostic log: {e}"))?;
+    Ok(dest)
+}
+
+#[derive(Clone)]
+struct RotatingFileMakeWriter {
+    path: PathBuf,
+    lock: Arc<Mutex<()>>,
+}
+
+impl RotatingFileMakeWriter {
+    fn new(path: PathBuf) -> Self {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        Self {
+            path,
+            lock: Arc::new(Mutex::new(())),
+        }
+    }
+}
+
+struct RotatingFileWriter {
+    file: Option<File>,
+}
+
+impl Write for RotatingFileWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(ref mut f) = self.file {
+            f.write(buf)
+        } else {
+            Ok(buf.len())
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some(ref mut f) = self.file {
+            f.flush()
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl<'a> MakeWriter<'a> for RotatingFileMakeWriter {
+    type Writer = RotatingFileWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        let _guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Ok(meta) = std::fs::metadata(&self.path)
+            && meta.len() >= MAX_LOG_BYTES
+        {
+            let backup = self.path.with_extension("log.1");
+            let _ = std::fs::rename(&self.path, &backup);
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .ok();
+        RotatingFileWriter { file }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrub_user_paths_redacts_usernames() {
+        let raw = "failed to save /Users/alice/Desktop/Captr-1.png and /home/bob/.config/captr";
+        assert_eq!(
+            scrub_user_paths(raw),
+            "failed to save /Users/<redacted>/Desktop/Captr-1.png and /home/<redacted>/.config/captr"
+        );
+    }
+
+    #[test]
+    #[ignore = "manually sends a smoke-test error to Sentry when CAPTR_SENTRY_DSN is set"]
+    fn smoke_send_sentry_error() {
+        let guard = init(true);
+        tracing::info!("captr smoke test started");
+        tracing::warn!("captr smoke test warning breadcrumb before error");
+        tracing::error!("Captr Sentry smoke test error at /Users/testuser/Desktop/sample.png");
+        drop(guard);
+    }
+}

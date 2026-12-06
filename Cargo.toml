@@ -21,6 +21,7 @@ captr-platform = { path = "crates/platform" }
 anyhow = "1.0"
 async-channel = "2.5"
 thiserror = "2.0"
+sentry = { version = "0.49", default-features = false, features = ["backtrace", "contexts", "panic", "reqwest", "rustls", "tracing"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 raw-window-handle = "0.6"

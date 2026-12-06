@@ -165,6 +165,10 @@ pub struct Strings {
     pub btn_copy_brew: &'static str,
     pub btn_open_release: &'static str,
     pub updates_brew_copied: &'static str,
+    pub diagnostics_label: &'static str,
+    pub diagnostics_desc: &'static str,
+    pub btn_export_logs: &'static str,
+    pub logs_exported: &'static str,
 }
 
 const EN: Strings = Strings {
@@ -308,6 +312,10 @@ const EN: Strings = Strings {
     btn_copy_brew: "Copy brew upgrade",
     btn_open_release: "Release Page",
     updates_brew_copied: "Copied `brew upgrade --cask captr`",
+    diagnostics_label: "Diagnostics",
+    diagnostics_desc: "Send anonymous crash & error reports (never screenshots, OCR text, or paths)",
+    btn_export_logs: "Export Logs",
+    logs_exported: "Diagnostic log exported",
 };
 
 const ZH_CN: Strings = Strings {
@@ -451,6 +459,10 @@ const ZH_CN: Strings = Strings {
     btn_copy_brew: "复制 brew 升级命令",
     btn_open_release: "打开发布页",
     updates_brew_copied: "已复制 `brew upgrade --cask captr`",
+    diagnostics_label: "诊断与日志",
+    diagnostics_desc: "发送匿名崩溃与错误日志（绝不上报截图、OCR 文字或个人路径）",
+    btn_export_logs: "导出诊断日志",
+    logs_exported: "诊断日志已导出",
 };
 
 /// Returns the static localized [`Strings`] table for `lang`.

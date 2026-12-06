@@ -21,6 +21,7 @@ captr-platform.workspace = true
 gpui-kit.workspace = true
 image.workspace = true
 raw-window-handle.workspace = true
+sentry.workspace = true
 smallvec.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

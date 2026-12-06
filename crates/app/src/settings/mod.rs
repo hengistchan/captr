@@ -10,7 +10,8 @@ use captr_core::settings::{
     SaveLocation, ThemePreference, ToolbarToolId,
 };
 use captr_platform::{
-    PermissionStatus, PlatformServices, ReleaseUpdateInfo, check_for_update, open_url_in_browser,
+    PermissionStatus, PlatformServices, ReleaseUpdateInfo, check_for_update,
+    open_file_in_default_app, open_url_in_browser,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
@@ -396,6 +397,34 @@ impl PreferencesView {
             self.status_note = None;
         }
         self.launch_at_login_enabled = self.services.launch_at_login.is_enabled();
+        cx.notify();
+    }
+
+    fn toggle_diagnostics(&mut self, checked: bool, cx: &mut Context<Self>) {
+        self.settings.update(|s| s.diagnostics_enabled = checked);
+        crate::diagnostics::set_diagnostics_enabled(checked);
+        cx.notify();
+    }
+
+    fn export_diagnostic_logs(&mut self, cx: &mut Context<Self>) {
+        let save_dir = self.settings.save_directory();
+        let lang = resolve_language(self.settings.get().language);
+        match crate::diagnostics::export_diagnostic_logs(&save_dir) {
+            Ok(path) => {
+                let _ = open_file_in_default_app(&path);
+                self.status_note = Some(format!(
+                    "{}: {}",
+                    strings(lang).logs_exported,
+                    path.file_name().map_or_else(
+                        || path.display().to_string(),
+                        |n| n.to_string_lossy().to_string()
+                    )
+                ));
+            }
+            Err(err) => {
+                self.status_note = Some(err);
+            }
+        }
         cx.notify();
     }
 
@@ -853,6 +882,48 @@ impl PreferencesView {
                             })),
                     )
                     .child(caption_text(t.launch_at_login_desc, p)),
+                p,
+            ))
+            .child(form_row(
+                t.diagnostics_label,
+                t.colon,
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                Switch::new("diagnostics-switch")
+                                    .checked(current.diagnostics_enabled)
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.toggle_diagnostics(*checked, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("export-diagnostic-logs-btn")
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .bg(p.btn_bg)
+                                    .border_1()
+                                    .border_color(p.btn_border)
+                                    .hover(|s| s.bg(p.btn_hover))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(p.fg)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.export_diagnostic_logs(cx);
+                                    }))
+                                    .child(t.btn_export_logs),
+                            ),
+                    )
+                    .child(caption_text(t.diagnostics_desc, p)),
                 p,
             ))
             .child(form_row(
