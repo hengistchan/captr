@@ -10,7 +10,7 @@ cask "captr" do
   desc "Ultra-fast GPU-accelerated screenshot and screen recording app built with Rust and GPUI"
   homepage "https://github.com/hengistchan/captr"
 
-  depends_on macos: ">= :sequoia"
+  depends_on macos: :sequoia
 
   app "Captr.app"
 

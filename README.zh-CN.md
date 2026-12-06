@@ -113,6 +113,7 @@
 ### 通过 Homebrew 安装（推荐 · macOS 15+）
 ```bash
 brew tap hengistchan/captr https://github.com/hengistchan/captr
+brew trust hengistchan/captr   # Homebrew 7+ 首次需要信任第三方 Tap
 brew install --cask captr
 ```
 后续一键升级：

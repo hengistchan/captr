@@ -113,6 +113,7 @@ A clean, bilingual (English / 简体中文, auto-following macOS locale) Prefere
 ### Install via Homebrew (Recommended · macOS 15+)
 ```bash
 brew tap hengistchan/captr https://github.com/hengistchan/captr
+brew trust hengistchan/captr   # required on Homebrew 7+
 brew install --cask captr
 ```
 To upgrade later:
