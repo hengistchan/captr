@@ -121,3 +121,16 @@ pub fn system_locale() -> Option<String> {
         .filter(|s| !s.is_empty())
         .or_else(|| std::env::var("LANG").ok().filter(|s| !s.is_empty()))
 }
+
+/// Returns `true` if the host OS appearance is currently set to Dark mode.
+#[must_use]
+pub fn system_prefers_dark_mode() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::system_prefers_dark_mode()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}

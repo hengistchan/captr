@@ -38,6 +38,116 @@ pub fn build_render_image(rgba: &[u8], phys_size: PhysicalSize) -> Arc<RenderIma
     build_render_image_owned_bgra(rgba_to_bgra(rgba), phys_size)
 }
 
+/// Paints the unified dimmed overlay inside `selection` outside all
+/// [`AnnotationShape::Spotlight`] cutouts using exact 2D cell decomposition.
+///
+/// When `active_spotlight_dim` is `Some(dim)`, the selection dims immediately
+/// even before the first cutout rectangle is drawn.
+pub fn paint_spotlight_cutouts(
+    bounds: Bounds<Pixels>,
+    selection: LogicalRect,
+    shapes: &[AnnotationShape],
+    active_spotlight_dim: Option<f64>,
+    window: &mut Window,
+) {
+    let mut cutouts: Vec<LogicalRect> = Vec::new();
+    let mut shape_dim: Option<f64> = None;
+    for shape in shapes {
+        if let AnnotationShape::Spotlight {
+            rect,
+            dim_opacity: d,
+        } = shape
+        {
+            if let Some(clipped) = rect.intersect(&selection)
+                && !clipped.is_empty()
+            {
+                cutouts.push(clipped);
+            }
+            shape_dim = Some((*d).clamp(0.15, 0.85));
+        }
+    }
+    let Some(dim_opacity) = shape_dim
+        .or(active_spotlight_dim)
+        .map(|d| d.clamp(0.15, 0.85))
+    else {
+        return;
+    };
+
+    let alpha = (dim_opacity * 255.0).round().clamp(0.0, 255.0) as u32;
+    let dim_color = rgba(alpha);
+
+    let mut xs = vec![selection.x, selection.max_x()];
+    let mut ys = vec![selection.y, selection.max_y()];
+    for c in &cutouts {
+        xs.push(c.x);
+        xs.push(c.max_x());
+        ys.push(c.y);
+        ys.push(c.max_y());
+    }
+    xs.sort_by(|a, b| a.total_cmp(b));
+    xs.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+    ys.sort_by(|a, b| a.total_cmp(b));
+    ys.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+
+    for row in ys.windows(2) {
+        let (y0, y1) = (row[0], row[1]);
+        if y1 - y0 < 0.5 {
+            continue;
+        }
+        let cy = (y0 + y1) * 0.5;
+        let mut span_start: Option<f64> = None;
+        for col in xs.windows(2) {
+            let (x0, x1) = (col[0], col[1]);
+            if x1 - x0 < 0.5 {
+                continue;
+            }
+            let cx = (x0 + x1) * 0.5;
+            let inside = cutouts
+                .iter()
+                .any(|c| c.contains_point(LogicalPoint::new(cx, cy)));
+            if !inside {
+                if span_start.is_none() {
+                    span_start = Some(x0);
+                }
+            } else if let Some(sx) = span_start.take() {
+                window.paint_quad(quad(
+                    Bounds::new(
+                        point(
+                            bounds.origin.x + px(sx as f32),
+                            bounds.origin.y + px(y0 as f32),
+                        ),
+                        size(px((x0 - sx) as f32), px((y1 - y0) as f32)),
+                    ),
+                    px(0.0),
+                    dim_color,
+                    px(0.0),
+                    rgba(0x00000000),
+                    BorderStyle::Solid,
+                ));
+            }
+        }
+        if let Some(sx) = span_start {
+            let ex = *xs.last().unwrap_or(&sx);
+            if ex > sx {
+                window.paint_quad(quad(
+                    Bounds::new(
+                        point(
+                            bounds.origin.x + px(sx as f32),
+                            bounds.origin.y + px(y0 as f32),
+                        ),
+                        size(px((ex - sx) as f32), px((y1 - y0) as f32)),
+                    ),
+                    px(0.0),
+                    dim_color,
+                    px(0.0),
+                    rgba(0x00000000),
+                    BorderStyle::Solid,
+                ));
+            }
+        }
+    }
+}
+
 /// Paints committed and in-progress vector annotations (`Rectangle`, `Ellipse`,
 /// `Line`, `Arrow`, `Freehand`, `Highlighter`, `Numbered`).
 ///
@@ -51,7 +161,8 @@ pub fn paint_annotations(bounds: Bounds<Pixels>, shapes: &[AnnotationShape], win
             | AnnotationShape::MosaicBrush { .. }
             | AnnotationShape::BlurRect { .. }
             | AnnotationShape::BlurBrush { .. }
-            | AnnotationShape::Text { .. } => {}
+            | AnnotationShape::Text { .. }
+            | AnnotationShape::Spotlight { .. } => {}
             AnnotationShape::Rectangle {
                 rect,
                 color,

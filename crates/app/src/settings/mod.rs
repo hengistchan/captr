@@ -147,8 +147,15 @@ fn default_config_path() -> Option<PathBuf> {
 /// Applies a [`ThemePreference`] to `gpui-component`'s global [`Theme`].
 pub fn apply_theme_preference(pref: ThemePreference, window: Option<&mut Window>, cx: &mut App) {
     let mode = match pref {
-        ThemePreference::Dark | ThemePreference::System => ThemeMode::Dark,
+        ThemePreference::Dark => ThemeMode::Dark,
         ThemePreference::Light => ThemeMode::Light,
+        ThemePreference::System => {
+            if captr_platform::services::system_prefers_dark_mode() {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            }
+        }
     };
     Theme::change(mode, window, cx);
 }

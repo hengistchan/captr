@@ -303,6 +303,7 @@ fn main() {
         e2e_overlay_visual_and_interaction_flows();
         e2e_multimonitor_loupe_exclusivity_and_fullscreen_toolbar();
         e2e_stage4_ocr_and_smart_pin_flows();
+        e2e_stage_c_spotlight_and_adaptive_theme();
     }
 }
 
@@ -690,4 +691,91 @@ fn e2e_stage4_ocr_and_smart_pin_flows() {
     });
     cx.run_until_parked();
     maybe_save_snapshot(&mut cx, prefs_win_dark, "10_preferences_permissions.png");
+}
+
+#[cfg(target_os = "macos")]
+fn e2e_stage_c_spotlight_and_adaptive_theme() {
+    let platform = gpui_kit::platform::current_platform(false);
+    let mut cx = VisualTestAppContext::new(platform);
+    cx.update(gpui_kit::init);
+
+    let (frame, snapshot) = synthetic_desktop_frame();
+    let render_image = build_render_image(&frame.pixels, frame.size);
+    let (services, clipboard) = mock_services();
+    let registry = OverlayWindowRegistry::default();
+    let settings = SharedSettings::in_memory(AppSettings {
+        theme: captr_core::settings::ThemePreference::Light,
+        language: LanguagePreference::English,
+        ..AppSettings::default()
+    });
+    let display_id = frame.display.id;
+    let frame_w = frame.size.width as usize;
+    let orig_pixels = frame.pixels.clone();
+
+    let win: gpui_kit::AnyWindowHandle = cx
+        .open_offscreen_window(size(px(1280.0), px(800.0)), |window, cx| {
+            apply_theme_preference(settings.get().theme, Some(window), cx);
+            cx.new(|cx| {
+                CaptureOverlayView::new(
+                    frame.display,
+                    frame.size,
+                    render_image,
+                    Arc::new(snapshot),
+                    services,
+                    registry.clone(),
+                    PinWindowRegistry::default(),
+                    settings,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("open offscreen Light overlay window")
+        .into();
+    registry.register(display_id, win, None);
+    cx.run_until_parked();
+
+    // Drag a freeform selection (100, 80) -> (500, 380).
+    send_drag(&mut cx, win, 100.0, 80.0, 500.0, 380.0);
+
+    // Activate Spotlight tool ('s') and draw a spotlight cutout (160, 140) -> (260, 240).
+    cx.dispatch_keystroke(win, Keystroke::parse("s").unwrap());
+    cx.run_until_parked();
+    send_drag(&mut cx, win, 160.0, 140.0, 260.0, 240.0);
+    maybe_save_snapshot(&mut cx, win, "11_light_chrome_spotlight.png");
+
+    // Export selection via Enter and verify spotlight cutout vs dimmed background pixels.
+    cx.dispatch_keystroke(win, Keystroke::parse("enter").unwrap());
+    cx.run_until_parked();
+
+    let copied = clipboard.last_image.lock().unwrap().take();
+    let (size, rgba) = copied.expect("spotlight selection copied to clipboard");
+    assert_eq!(size.width, 400);
+    assert_eq!(size.height, 300);
+
+    // Inside spotlight (relative to (100, 80), so (110, 110) -> desktop (210, 190))
+    // must remain untouched vs `frame.pixels`, whereas outside spotlight (10, 10)
+    // -> desktop (110, 90) must be dimmed by ~55% (keeping ~45% brightness).
+    let inside_idx = (110 * 400 + 110) * 4;
+    let orig_inside_idx = (190 * frame_w + 210) * 4;
+    assert_eq!(
+        &rgba[inside_idx..inside_idx + 3],
+        &orig_pixels[orig_inside_idx..orig_inside_idx + 3],
+        "inside spotlight pixel must remain untouched"
+    );
+
+    let outside_idx = (10 * 400 + 10) * 4;
+    let orig_outside_idx = (90 * frame_w + 110) * 4;
+    let orig_sum: u32 = orig_pixels[orig_outside_idx..orig_outside_idx + 3]
+        .iter()
+        .map(|&v| u32::from(v))
+        .sum();
+    let dimmed_sum: u32 = rgba[outside_idx..outside_idx + 3]
+        .iter()
+        .map(|&v| u32::from(v))
+        .sum();
+    assert!(
+        dimmed_sum * 2 <= orig_sum,
+        "expected outside spotlight pixel sum ({dimmed_sum}) to be dimmed to ~45% of original ({orig_sum})"
+    );
 }

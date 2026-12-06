@@ -288,6 +288,17 @@ pub fn preferred_system_locale() -> Option<String> {
     langs.firstObject().map(|s| s.to_string())
 }
 
+/// Returns `true` when macOS is currently configured to use Dark appearance
+/// (`AppleInterfaceStyle == "Dark"`).
+#[must_use]
+pub fn system_prefers_dark_mode() -> bool {
+    let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
+    let key = NSString::from_str("AppleInterfaceStyle");
+    defaults
+        .stringForKey(&key)
+        .is_some_and(|val| val.to_string().eq_ignore_ascii_case("dark"))
+}
+
 /// Switches the current macOS process to menu-bar-only (`Accessory`) mode so
 /// no Dock icon appears even when running locally via `cargo run`.
 ///

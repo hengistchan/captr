@@ -15,6 +15,7 @@ use captr_core::ocr::{NormalizedTextBlock, OcrLayerState};
 use captr_core::pin::PinState;
 use captr_core::settings::ResolvedLanguage;
 use captr_platform::{OverlayWindowMode, PlatformServices};
+use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::{
     AnimationExt, App, AppContext, AsyncApp, Bounds, ClickEvent, Context, DisplayId, FocusHandle,
     Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -27,7 +28,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use self::registry::PinWindowRegistry;
 use crate::i18n::{fmt_copied_text, fmt_pin_ocr_ready, fmt_pin_opacity, strings};
 use crate::overlay::canvas::paint_ocr_layer;
-use crate::tokens::{fast_out_animation, metrics, motion, surface};
+use crate::tokens::{SurfaceTheme, fast_out_animation, metrics, motion};
 
 const TOAST_AUTO_DISMISS_MS: u64 = 1_600;
 const WINDOW_DRAG_THRESHOLD_PX: f64 = 3.0;
@@ -532,6 +533,7 @@ impl Render for SmartPinView {
         } else {
             self.state.current_size()
         };
+        let theme = SurfaceTheme::from_is_dark(cx.theme().is_dark());
         let w = cur_size.width as f32;
         let h = cur_size.height as f32;
         let ocr_active = self.state.is_ocr_active();
@@ -590,7 +592,7 @@ impl Render for SmartPinView {
                     .inset_0()
                     .rounded(px(metrics::PIN_WINDOW_RADIUS))
                     .border_1()
-                    .border_color(rgba(surface::PIN_BORDER)),
+                    .border_color(rgba(theme.pin_border)),
             );
 
         if let Some(ocr) = ocr_snapshot {
@@ -616,14 +618,15 @@ impl Render for SmartPinView {
                 .gap(px(2.0))
                 .p(px(metrics::PIN_BAR_PAD))
                 .rounded(px(metrics::PIN_BAR_OUTER_RADIUS))
-                .bg(rgba(surface::BG))
+                .bg(rgba(theme.bg))
                 .border_1()
-                .border_color(rgba(surface::HAIRLINE))
+                .border_color(rgba(theme.hairline))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(pin_icon_btn(
                     "pin-ocr",
                     "icons/scan-text.svg",
                     ocr_active,
+                    theme,
                     cx.listener(|this, _, _, cx| {
                         this.menu_open = false;
                         this.toggle_ocr(cx);
@@ -633,6 +636,7 @@ impl Render for SmartPinView {
                     "pin-copy",
                     "icons/copy.svg",
                     false,
+                    theme,
                     cx.listener(|this, _, _, cx| {
                         this.menu_open = false;
                         this.copy_action(cx);
@@ -644,6 +648,7 @@ impl Render for SmartPinView {
                     "pin-reset",
                     "icons/rotate-ccw.svg",
                     false,
+                    theme,
                     cx.listener(|this, _, _, cx| {
                         this.menu_open = false;
                         this.apply_zoom(PinState::reset_transform, cx);
@@ -656,6 +661,7 @@ impl Render for SmartPinView {
                 "pin-close",
                 "icons/x.svg",
                 false,
+                theme,
                 cx.listener(|this, _, _, cx| this.close_pin(cx)),
             ));
 
@@ -677,11 +683,11 @@ impl Render for SmartPinView {
                 .items_center()
                 .justify_center()
                 .rounded(px(metrics::PIN_TRIGGER_SIZE * 0.5))
-                .bg(rgba(surface::BG_SUBTLE))
-                .hover(|s| s.bg(rgba(surface::BG)))
-                .active(|s| s.bg(rgba(surface::PRESS_BG)))
+                .bg(rgba(theme.bg_subtle))
+                .hover(move |s| s.bg(rgba(theme.bg)))
+                .active(move |s| s.bg(rgba(theme.press_bg)))
                 .border_1()
-                .border_color(rgba(surface::HAIRLINE))
+                .border_color(rgba(theme.hairline))
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -692,7 +698,7 @@ impl Render for SmartPinView {
                     svg()
                         .path("icons/ellipsis.svg")
                         .size(px(13.0))
-                        .text_color(rgba(surface::INK_PRIMARY)),
+                        .text_color(rgba(theme.ink_primary)),
                 );
 
             root = root.child(div().absolute().top(px(6.0)).right(px(6.0)).child(
@@ -713,10 +719,10 @@ impl Render for SmartPinView {
                     .px(px(8.0))
                     .py(px(3.0))
                     .rounded(px(metrics::PIN_BAR_INNER_RADIUS))
-                    .bg(rgba(surface::BG))
+                    .bg(rgba(theme.bg))
                     .border_1()
-                    .border_color(rgba(surface::HAIRLINE))
-                    .text_color(rgba(surface::INK_PRIMARY))
+                    .border_color(rgba(theme.hairline))
+                    .text_color(rgba(theme.ink_primary))
                     .text_xs()
                     .child(toast.clone()),
             );
@@ -730,6 +736,7 @@ fn pin_icon_btn(
     id: &'static str,
     icon_path: &'static str,
     active: bool,
+    theme: SurfaceTheme,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
@@ -741,24 +748,24 @@ fn pin_icon_btn(
         .justify_center()
         .rounded(px(metrics::PIN_BAR_INNER_RADIUS))
         .bg(if active {
-            rgba(surface::ACTIVE_BG)
+            rgba(theme.active_bg)
         } else {
             rgba(0x00000000)
         })
         .border_1()
         .border_color(if active {
-            rgba(surface::HAIRLINE_ACTIVE)
+            rgba(theme.hairline_active)
         } else {
             rgba(0x00000000)
         })
-        .hover(|s| s.bg(rgba(surface::HOVER_BG)))
-        .active(|s| s.bg(rgba(surface::PRESS_BG)))
+        .hover(move |s| s.bg(rgba(theme.hover_bg)))
+        .active(move |s| s.bg(rgba(theme.press_bg)))
         .cursor_pointer()
         .on_click(on_click)
         .child(svg().path(icon_path).size(px(14.0)).text_color(if active {
-            rgba(surface::INK_STRONG)
+            rgba(theme.ink_strong)
         } else {
-            rgba(surface::INK_PRIMARY)
+            rgba(theme.ink_primary)
         }))
 }
 

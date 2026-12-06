@@ -88,6 +88,7 @@ objc2-foundation = { version = "0.3", features = [
     "NSGeometry",
     "NSLocale",
     "NSString",
+    "NSUserDefaults",
 ] }
 objc2-screen-capture-kit = "0.3.2"
 objc2-vision = "0.3.2"

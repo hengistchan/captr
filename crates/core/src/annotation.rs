@@ -29,6 +29,8 @@ pub enum AnnotationTool {
     Numbered,
     /// Inline editable text annotation.
     Text,
+    /// Spotlight cutout region that dims the surrounding selection.
+    Spotlight,
 }
 
 /// Fill style for closed geometric shapes (`Rectangle`, `Ellipse`).
@@ -171,6 +173,8 @@ pub struct AnnotationStyle {
     pub mosaic_block_size: u32,
     /// Freehand brush radius in logical points.
     pub brush_radius: f64,
+    /// Background dim opacity (`0.15..=0.85`) outside [`AnnotationShape::Spotlight`] cutouts.
+    pub spotlight_dim: f64,
 }
 
 impl Default for AnnotationStyle {
@@ -185,6 +189,7 @@ impl Default for AnnotationStyle {
             mosaic_draw_mode: MosaicDrawMode::Area,
             mosaic_block_size: 10,
             brush_radius: 16.0,
+            spotlight_dim: 0.55,
         }
     }
 }
@@ -308,6 +313,13 @@ pub enum AnnotationShape {
         /// Brush radius in logical points.
         radius: f64,
     },
+    /// Rectangular spotlight cutout that keeps its interior bright while dimming the rest.
+    Spotlight {
+        /// Display-local logical rectangle.
+        rect: LogicalRect,
+        /// Background dim opacity (`0.15..=0.85`).
+        dim_opacity: f64,
+    },
 }
 
 /// Interactive hit target on an existing committed [`AnnotationShape`].
@@ -338,6 +350,7 @@ impl AnnotationShape {
             | Self::MosaicBrush { .. }
             | Self::BlurRect { .. }
             | Self::BlurBrush { .. } => AnnotationTool::Mosaic,
+            Self::Spotlight { .. } => AnnotationTool::Spotlight,
         }
     }
 
@@ -368,7 +381,8 @@ impl AnnotationShape {
             Self::Rectangle { rect, .. }
             | Self::Ellipse { rect, .. }
             | Self::Mosaic { rect, .. }
-            | Self::BlurRect { rect, .. } => Some(*rect),
+            | Self::BlurRect { rect, .. }
+            | Self::Spotlight { rect, .. } => Some(*rect),
             Self::Freehand {
                 points,
                 stroke_width,
@@ -451,6 +465,13 @@ impl AnnotationShape {
             } => vec![
                 (AnnotationHandle::Start, *center),
                 (AnnotationHandle::End, *tip),
+            ],
+            Self::Spotlight { rect, .. } => vec![
+                (AnnotationHandle::Start, LogicalPoint::new(rect.x, rect.y)),
+                (
+                    AnnotationHandle::End,
+                    LogicalPoint::new(rect.max_x(), rect.max_y()),
+                ),
             ],
             _ => Vec::new(),
         }
@@ -600,7 +621,9 @@ impl AnnotationShape {
                 );
                 hit.contains_point(pt).then_some(AnnotationHandle::Body)
             }
-            Self::Mosaic { rect, .. } | Self::BlurRect { rect, .. } => {
+            Self::Mosaic { rect, .. }
+            | Self::BlurRect { rect, .. }
+            | Self::Spotlight { rect, .. } => {
                 let pad = tolerance.min(4.0);
                 let hit = LogicalRect::new(
                     rect.x - pad,
@@ -625,7 +648,8 @@ impl AnnotationShape {
             Self::Rectangle { rect, .. }
             | Self::Ellipse { rect, .. }
             | Self::Mosaic { rect, .. }
-            | Self::BlurRect { rect, .. } => {
+            | Self::BlurRect { rect, .. }
+            | Self::Spotlight { rect, .. } => {
                 rect.x += dx;
                 rect.y += dy;
             }
@@ -672,6 +696,26 @@ impl AnnotationShape {
                 *target = Some(pt);
                 true
             }
+            (Self::Spotlight { rect, .. }, AnnotationHandle::Start) => {
+                let br = LogicalPoint::new(rect.max_x(), rect.max_y());
+                let next = LogicalRect::from_points(pt, br);
+                if next.width >= 4.0 && next.height >= 4.0 {
+                    *rect = next;
+                    true
+                } else {
+                    false
+                }
+            }
+            (Self::Spotlight { rect, .. }, AnnotationHandle::End) => {
+                let tl = LogicalPoint::new(rect.x, rect.y);
+                let next = LogicalRect::from_points(tl, pt);
+                if next.width >= 4.0 && next.height >= 4.0 {
+                    *rect = next;
+                    true
+                } else {
+                    false
+                }
+            }
             _ => false,
         }
     }
@@ -693,7 +737,8 @@ impl AnnotationShape {
             Self::Mosaic { .. }
             | Self::MosaicBrush { .. }
             | Self::BlurRect { .. }
-            | Self::BlurBrush { .. } => false,
+            | Self::BlurBrush { .. }
+            | Self::Spotlight { .. } => false,
         }
     }
 
@@ -750,6 +795,16 @@ impl AnnotationShape {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// Updates a spotlight annotation's background dim opacity, returning `true` if applicable.
+    pub fn set_spotlight_dim(&mut self, dim: f64) -> bool {
+        if let Self::Spotlight { dim_opacity, .. } = self {
+            *dim_opacity = dim.clamp(0.15, 0.85);
+            true
+        } else {
+            false
         }
     }
 
@@ -840,6 +895,9 @@ impl AnnotationShape {
                 style.mosaic_draw_mode = MosaicDrawMode::Brush;
                 style.brush_radius = *radius;
             }
+            Self::Spotlight { dim_opacity, .. } => {
+                style.spotlight_dim = *dim_opacity;
+            }
         }
         style
     }
@@ -924,6 +982,24 @@ impl AnnotationStack {
     #[must_use]
     pub fn get_mut(&mut self, index: usize) -> Option<&mut AnnotationShape> {
         self.committed.get_mut(index)
+    }
+
+    /// Updates `dim_opacity` on all committed [`AnnotationShape::Spotlight`]
+    /// shapes, recording an undo snapshot if any spotlight exists.
+    pub fn set_all_spotlight_dim(&mut self, dim: f64) -> bool {
+        let clamped = dim.clamp(0.15, 0.85);
+        let has_spotlight = self
+            .committed
+            .iter()
+            .any(|s| matches!(s, AnnotationShape::Spotlight { .. }));
+        if !has_spotlight {
+            return false;
+        }
+        self.snapshot_for_edit();
+        for shape in &mut self.committed {
+            shape.set_spotlight_dim(clamped);
+        }
+        true
     }
 
     /// Removes the annotation at `index`, recording an undo snapshot.
@@ -1225,8 +1301,15 @@ pub fn composite_annotations(
         return;
     }
 
+    let mut spotlight_applied = false;
     for shape in annotations {
         match shape {
+            AnnotationShape::Spotlight { .. } => {
+                if !spotlight_applied {
+                    spotlight_applied = true;
+                    apply_spotlight_cutouts(image, selection_origin, scale_factor, annotations);
+                }
+            }
             AnnotationShape::Mosaic { rect, block_size } => {
                 let x1 = ((rect.x - selection_origin.x) * scale_factor).round() as i32;
                 let y1 = ((rect.y - selection_origin.y) * scale_factor).round() as i32;
@@ -1414,6 +1497,53 @@ pub fn composite_annotations(
             AnnotationShape::Text { .. } => {
                 // Rasterized via `captr-platform::TextRasterizer` for native OS
                 // typography (full Unicode, CJK, and Emoji support).
+            }
+        }
+    }
+}
+
+/// Dims all pixels outside the union of every [`AnnotationShape::Spotlight`]
+/// rectangle in `annotations`.
+fn apply_spotlight_cutouts(
+    image: &mut RgbaImageData,
+    selection_origin: LogicalPoint,
+    scale_factor: f64,
+    annotations: &[AnnotationShape],
+) {
+    let mut cutouts: Vec<(i32, i32, i32, i32)> = Vec::new();
+    let mut dim_opacity = 0.55_f64;
+    for shape in annotations {
+        if let AnnotationShape::Spotlight {
+            rect,
+            dim_opacity: d,
+        } = shape
+        {
+            let x1 = ((rect.x - selection_origin.x) * scale_factor).round() as i32;
+            let y1 = ((rect.y - selection_origin.y) * scale_factor).round() as i32;
+            let x2 = ((rect.max_x() - selection_origin.x) * scale_factor).round() as i32;
+            let y2 = ((rect.max_y() - selection_origin.y) * scale_factor).round() as i32;
+            cutouts.push((x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2)));
+            dim_opacity = (*d).clamp(0.15, 0.85);
+        }
+    }
+    if cutouts.is_empty() {
+        return;
+    }
+
+    let keep = 1.0 - dim_opacity;
+    let w = image.size.width as i32;
+    let h = image.size.height as i32;
+    for y in 0..h {
+        let row_base = (y as usize) * (w as usize) * 4;
+        for x in 0..w {
+            let inside_cutout = cutouts
+                .iter()
+                .any(|&(x1, y1, x2, y2)| x >= x1 && x < x2 && y >= y1 && y < y2);
+            if !inside_cutout {
+                let idx = row_base + (x as usize) * 4;
+                image.rgba[idx] = (f64::from(image.rgba[idx]) * keep).round() as u8;
+                image.rgba[idx + 1] = (f64::from(image.rgba[idx + 1]) * keep).round() as u8;
+                image.rgba[idx + 2] = (f64::from(image.rgba[idx + 2]) * keep).round() as u8;
             }
         }
     }
@@ -2507,5 +2637,43 @@ mod tests {
         assert_eq!(stack.items().len(), 1);
         assert!(stack.undo());
         assert_eq!(stack.items().len(), 2);
+    }
+
+    #[test]
+    fn spotlight_unions_cutouts_and_supports_resize() {
+        let mut img = RgbaImageData {
+            size: crate::coords::PhysicalSize::new(80, 80),
+            rgba: vec![200; 80 * 80 * 4],
+        };
+        let mut s1 = AnnotationShape::Spotlight {
+            rect: LogicalRect::new(4.0, 4.0, 30.0, 30.0),
+            dim_opacity: 0.5,
+        };
+        let s2 = AnnotationShape::Spotlight {
+            rect: LogicalRect::new(44.0, 44.0, 20.0, 20.0),
+            dim_opacity: 0.5,
+        };
+        assert_eq!(s1.tool_kind(), AnnotationTool::Spotlight);
+        assert_eq!(
+            s1.hit_test(LogicalPoint::new(34.0, 34.0), 4.0),
+            Some(AnnotationHandle::End)
+        );
+        assert_eq!(
+            s1.hit_test(LogicalPoint::new(19.0, 19.0), 4.0),
+            Some(AnnotationHandle::Body)
+        );
+        assert!(s1.set_endpoint(AnnotationHandle::End, LogicalPoint::new(36.0, 36.0)));
+
+        composite_annotations(&mut img, LogicalPoint::new(0.0, 0.0), 1.0, &[s1, s2]);
+
+        // Inside spotlight 1 -> untouched (200).
+        let idx_in1 = (19 * 80 + 19) * 4;
+        assert_eq!(img.rgba[idx_in1], 200);
+        // Inside spotlight 2 -> untouched (200).
+        let idx_in2 = (54 * 80 + 54) * 4;
+        assert_eq!(img.rgba[idx_in2], 200);
+        // Outside both spotlights -> dimmed by 0.5 (~100).
+        let idx_out = (2 * 80 + 2) * 4;
+        assert!((98..=102).contains(&img.rgba[idx_out]));
     }
 }

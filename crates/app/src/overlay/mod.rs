@@ -50,6 +50,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use self::canvas::{
     build_loupe_render_image, build_render_image, pack_rgba, paint_annotations,
     paint_dimmed_mask_and_guides, paint_ocr_layer, paint_selected_annotation_overlay,
+    paint_spotlight_cutouts,
 };
 use self::registry::OverlayWindowRegistry;
 use self::toolbar::render_inline_toolbar;
@@ -57,7 +58,7 @@ use crate::i18n::{fmt_copied_hex, fmt_copied_text, fmt_ocr_ready, resolve_langua
 use crate::pin::registry::PinWindowRegistry;
 use crate::pin::spawn_smart_pin;
 use crate::settings::SharedSettings;
-use crate::tokens::{floating_capsule_shadow, surface};
+use crate::tokens::{SurfaceTheme, floating_capsule_shadow_for};
 
 const TOAST_AUTO_DISMISS_MS: u64 = 1_800;
 const TOOLTIP_HOVER_DELAY_MS: u64 = 320;
@@ -750,6 +751,18 @@ impl CaptureOverlayView {
         cx.notify();
     }
 
+    pub(super) fn set_spotlight_dim(&mut self, dim: f64, cx: &mut Context<Self>) {
+        self.style.spotlight_dim = dim.clamp(0.15, 0.85);
+        if self
+            .annotations
+            .set_all_spotlight_dim(self.style.spotlight_dim)
+        {
+            self.refresh_vector_shapes_cache();
+        }
+        self.persist_annotation_style();
+        cx.notify();
+    }
+
     pub(super) fn undo(&mut self, cx: &mut Context<Self>) {
         if self.annotations.undo() {
             self.selected_annotation = None;
@@ -1071,6 +1084,13 @@ impl CaptureOverlayView {
             | AnnotationTool::Pen
             | AnnotationTool::Highlighter
             | AnnotationTool::Text => None,
+            AnnotationTool::Spotlight => {
+                let rect = LogicalRect::from_points(start, end);
+                (!rect.is_empty()).then_some(AnnotationShape::Spotlight {
+                    rect,
+                    dim_opacity: self.style.spotlight_dim,
+                })
+            }
             AnnotationTool::Arrow => Some(AnnotationShape::Arrow {
                 start,
                 end,
@@ -1666,6 +1686,9 @@ impl CaptureOverlayView {
             "m" if !cmd && self.session.phase() == CapturePhase::Selected => {
                 self.toggle_tool(AnnotationTool::Mosaic, cx);
             }
+            "s" if !cmd && self.session.phase() == CapturePhase::Selected => {
+                self.toggle_tool(AnnotationTool::Spotlight, cx);
+            }
             "n" if !cmd && self.session.phase() == CapturePhase::Selected => {
                 self.toggle_tool(AnnotationTool::Numbered, cx);
             }
@@ -2029,6 +2052,7 @@ impl Render for CaptureOverlayView {
 
         // Only render the circular pixel loupe on the single monitor currently
         // under the cursor (never on idle secondary displays).
+        let surface_theme = SurfaceTheme::resolve(self.settings.get().theme);
         let show_loupe = !another_display_locked
             && ((self.session.phase() == CapturePhase::HoverSnap && is_active_hover)
                 || matches!(self.session.phase(), CapturePhase::DraggingNew { .. }));
@@ -2084,9 +2108,21 @@ impl Render for CaptureOverlayView {
             None
         };
 
+        let active_spotlight_dim = (self.active_tool == AnnotationTool::Spotlight
+            && !self.ocr_active)
+            .then_some(self.style.spotlight_dim);
         let overlay_canvas = gpui_canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
+                if is_selected && let Some(sel_rect) = highlight {
+                    paint_spotlight_cutouts(
+                        bounds,
+                        sel_rect,
+                        &all_shapes,
+                        active_spotlight_dim,
+                        window,
+                    );
+                }
                 if !all_shapes.is_empty() {
                     paint_annotations(bounds, &all_shapes, window);
                 }
@@ -2206,7 +2242,7 @@ impl Render for CaptureOverlayView {
             let t = strings(self.session_lang);
             let is_empty = edit.text.is_empty();
             let text_col = if is_empty {
-                rgba(surface::INK_MUTED)
+                rgba(surface_theme.ink_muted)
             } else {
                 rgba(pack_rgba(self.style.color))
             };
@@ -2295,10 +2331,10 @@ impl Render for CaptureOverlayView {
                     .px(px(8.0))
                     .py(px(3.0))
                     .rounded(px(6.0))
-                    .bg(rgba(surface::BG))
+                    .bg(rgba(surface_theme.bg))
                     .border_1()
-                    .border_color(rgba(surface::HAIRLINE))
-                    .text_color(rgba(surface::INK_PRIMARY))
+                    .border_color(rgba(surface_theme.hairline))
+                    .text_color(rgba(surface_theme.ink_primary))
                     .text_xs()
                     .child(format!("{phys_w} × {phys_h} px")),
             );
@@ -2333,7 +2369,7 @@ impl Render for CaptureOverlayView {
                             .overflow_hidden()
                             .border_2()
                             .border_color(rgba(0xFFFFFFEB))
-                            .shadow(floating_capsule_shadow())
+                            .shadow(floating_capsule_shadow_for(surface_theme.is_dark))
                             .child(
                                 img(loupe_img)
                                     .w(px(LOUPE_SIZE - 4.0))
@@ -2349,12 +2385,12 @@ impl Render for CaptureOverlayView {
                             .px(px(8.0))
                             .py(px(3.0))
                             .rounded(px(6.0))
-                            .bg(rgba(surface::BG))
+                            .bg(rgba(surface_theme.bg))
                             .border_1()
-                            .border_color(rgba(surface::HAIRLINE))
-                            .shadow(floating_capsule_shadow())
+                            .border_color(rgba(surface_theme.hairline))
+                            .shadow(floating_capsule_shadow_for(surface_theme.is_dark))
                             .font_family("Menlo")
-                            .text_color(rgba(surface::INK_PRIMARY))
+                            .text_color(rgba(surface_theme.ink_primary))
                             .text_size(px(11.0))
                             .child(
                                 div()
@@ -2407,6 +2443,7 @@ impl Render for CaptureOverlayView {
                 ocr_selected_count,
                 active_tooltip_id,
                 self.session_lang,
+                surface_theme,
                 cx,
             ));
         }
@@ -2425,10 +2462,10 @@ impl Render for CaptureOverlayView {
                             .px(px(14.0))
                             .py(px(6.0))
                             .rounded(px(999.0))
-                            .bg(rgba(surface::BG))
+                            .bg(rgba(surface_theme.bg))
                             .border_1()
-                            .border_color(rgba(surface::HAIRLINE))
-                            .text_color(rgba(surface::INK_PRIMARY))
+                            .border_color(rgba(surface_theme.hairline))
+                            .text_color(rgba(surface_theme.ink_primary))
                             .text_xs()
                             .child(toast.clone()),
                     ),

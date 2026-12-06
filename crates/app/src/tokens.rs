@@ -11,7 +11,129 @@
 
 use std::time::Duration;
 
+use captr_core::settings::ThemePreference;
 use gpui_kit::{Animation, BoxShadow, point, px, rgba};
+
+/// Resolved monochrome surface palette for Captr's floating macOS chrome,
+/// adapting cleanly between Dark and Light system appearances.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SurfaceTheme {
+    /// `true` when using the dark graphite palette.
+    pub is_dark: bool,
+    /// Primary frosted surface.
+    pub bg: u32,
+    /// Subtle translucent trigger surface.
+    pub bg_subtle: u32,
+    /// 1px outer hairline border.
+    pub hairline: u32,
+    /// 1px inner active hairline border.
+    pub hairline_active: u32,
+    /// 1px vertical toolbar divider.
+    pub divider: u32,
+    /// Primary icon & label ink.
+    pub ink_primary: u32,
+    /// High-contrast ink for active states.
+    pub ink_strong: u32,
+    /// Secondary muted ink.
+    pub ink_muted: u32,
+    /// Disabled icon ink.
+    pub ink_disabled: u32,
+    /// Faint icon accent (e.g. checkerboard cells).
+    pub icon_faint: u32,
+    /// Subtle neutral hover fill.
+    pub hover_bg: u32,
+    /// Tactile `:active` press fill.
+    pub press_bg: u32,
+    /// Selected tool fill.
+    pub active_bg: u32,
+    /// Restrained macOS system blue primary CTA surface.
+    pub cta_bg: u32,
+    /// Primary CTA hover surface.
+    pub cta_hover_bg: u32,
+    /// Primary CTA `:active` press surface.
+    pub cta_press_bg: u32,
+    /// Primary CTA pure white ink.
+    pub cta_ink: u32,
+    /// Neutral 1px Smart Pin outer hairline.
+    pub pin_border: u32,
+}
+
+impl SurfaceTheme {
+    /// Deep neutral graphite floating chrome (`#18181B` @ 92% alpha).
+    #[must_use]
+    pub const fn dark() -> Self {
+        Self {
+            is_dark: true,
+            bg: surface::BG,
+            bg_subtle: surface::BG_SUBTLE,
+            hairline: surface::HAIRLINE,
+            hairline_active: surface::HAIRLINE_ACTIVE,
+            divider: surface::DIVIDER,
+            ink_primary: surface::INK_PRIMARY,
+            ink_strong: surface::INK_STRONG,
+            ink_muted: surface::INK_MUTED,
+            ink_disabled: surface::INK_DISABLED,
+            icon_faint: 0xF4F4F538,
+            hover_bg: surface::HOVER_BG,
+            press_bg: surface::PRESS_BG,
+            active_bg: surface::ACTIVE_BG,
+            cta_bg: surface::CTA_BG,
+            cta_hover_bg: surface::CTA_HOVER_BG,
+            cta_press_bg: surface::CTA_PRESS_BG,
+            cta_ink: surface::CTA_INK,
+            pin_border: surface::PIN_BORDER,
+        }
+    }
+
+    /// Bright translucent neutral white floating chrome (`#FFFFFF` @ 93% alpha)
+    /// with crisp 1px dark hairline borders.
+    #[must_use]
+    pub const fn light() -> Self {
+        Self {
+            is_dark: false,
+            bg: 0xFFFFFFED,
+            bg_subtle: 0xFFFFFFCC,
+            hairline: 0x0000001F,
+            hairline_active: 0x0000002B,
+            divider: 0x0000001A,
+            ink_primary: 0x18181BFF,
+            ink_strong: 0x09090BFF,
+            ink_muted: 0x71717AFF,
+            ink_disabled: 0x18181B3D,
+            icon_faint: 0x18181B38,
+            hover_bg: 0x0000000F,
+            press_bg: 0x0000001F,
+            active_bg: 0x00000017,
+            cta_bg: 0x007AFFFF,
+            cta_hover_bg: 0x1A85FFFF,
+            cta_press_bg: 0x0062CCFF,
+            cta_ink: 0xFFFFFFFF,
+            pin_border: 0x00000026,
+        }
+    }
+
+    /// Selects the dark or light palette directly from a boolean flag.
+    #[must_use]
+    pub const fn from_is_dark(is_dark: bool) -> Self {
+        if is_dark { Self::dark() } else { Self::light() }
+    }
+
+    /// Resolves a [`ThemePreference`] against the current host OS appearance.
+    #[must_use]
+    pub fn resolve(pref: ThemePreference) -> Self {
+        match pref {
+            ThemePreference::Dark => Self::dark(),
+            ThemePreference::Light => Self::light(),
+            ThemePreference::System => {
+                if captr_platform::services::system_prefers_dark_mode() {
+                    Self::dark()
+                } else {
+                    Self::light()
+                }
+            }
+        }
+    }
+}
 
 /// Neutral monochrome surface palette for floating dark macOS chrome.
 pub mod surface {
@@ -90,25 +212,36 @@ pub mod motion {
     pub const PIN_MENU_ENTER_MS: u64 = 140;
 }
 
-/// Soft diffused dark drop shadow giving floating capsules crisp depth over dark wallpapers.
+/// Soft diffused drop shadow giving floating capsules crisp depth over light or dark wallpapers.
 #[must_use]
-pub fn floating_capsule_shadow() -> Vec<BoxShadow> {
+pub fn floating_capsule_shadow_for(is_dark: bool) -> Vec<BoxShadow> {
+    let (primary_alpha, secondary_alpha) = if is_dark {
+        (0x00000073, 0x00000040)
+    } else {
+        (0x0000002E, 0x00000018)
+    };
     vec![
         BoxShadow {
-            color: rgba(0x00000073).into(),
+            color: rgba(primary_alpha).into(),
             offset: point(px(0.0), px(8.0)),
             blur_radius: px(20.0),
             spread_radius: px(0.0),
             inset: false,
         },
         BoxShadow {
-            color: rgba(0x00000040).into(),
+            color: rgba(secondary_alpha).into(),
             offset: point(px(0.0), px(2.0)),
             blur_radius: px(6.0),
             spread_radius: px(0.0),
             inset: false,
         },
     ]
+}
+
+/// Soft diffused dark drop shadow giving floating capsules crisp depth over dark wallpapers.
+#[must_use]
+pub fn floating_capsule_shadow() -> Vec<BoxShadow> {
+    floating_capsule_shadow_for(true)
 }
 
 /// Strong quartic fast-out easing curve approximating `cubic-bezier(0.23, 1, 0.32, 1)`.

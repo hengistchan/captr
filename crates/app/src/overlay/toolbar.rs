@@ -25,7 +25,9 @@ use gpui_kit::{
 use super::CaptureOverlayView;
 use super::canvas::pack_rgba;
 use crate::i18n::{fmt_copy_count, strings};
-use crate::tokens::{fast_out_animation, floating_capsule_shadow, metrics, motion, surface};
+use crate::tokens::{
+    SurfaceTheme, fast_out_animation, floating_capsule_shadow_for, metrics, motion,
+};
 
 const CAPSULE_ITEM_GAP: f64 = 2.0;
 const DIVIDER_OUTER_WIDTH: f64 = 7.0; // 1px line + 3px horizontal margin on each side
@@ -63,6 +65,7 @@ pub fn render_inline_toolbar(
     ocr_selected_count: usize,
     active_tooltip_id: Option<&'static str>,
     lang: ResolvedLanguage,
+    theme: SurfaceTheme,
     cx: &mut Context<CaptureOverlayView>,
 ) -> impl IntoElement {
     let t = strings(lang);
@@ -88,7 +91,8 @@ pub fn render_inline_toolbar(
         AnnotationTool::Rectangle | AnnotationTool::Ellipse
     );
     let show_mosaic_subbar = !ocr_active && active_tool == AnnotationTool::Mosaic;
-    let has_subbar = show_style_subbar || show_mosaic_subbar;
+    let show_spotlight_subbar = !ocr_active && subbar_tool == AnnotationTool::Spotlight;
+    let has_subbar = show_style_subbar || show_mosaic_subbar || show_spotlight_subbar;
 
     let copy_label = if ocr_active && ocr_has_results {
         if ocr_selected_count > 0 {
@@ -109,6 +113,8 @@ pub fn render_inline_toolbar(
             t.tb_mosaic_area,
             t.tb_mosaic_brush,
         )
+    } else if show_spotlight_subbar {
+        estimate_spotlight_subbar_width()
     } else {
         estimate_style_subbar_width(show_fill_modes)
     };
@@ -129,13 +135,13 @@ pub fn render_inline_toolbar(
             .h(px(metrics::CAPSULE_BTN_SIZE))
             .px(px(9.0))
             .rounded(px(metrics::CAPSULE_INNER_RADIUS))
-            .bg(rgba(surface::CTA_BG))
-            .hover(|s| s.bg(rgba(surface::CTA_HOVER_BG)))
-            .active(|s| s.bg(rgba(surface::CTA_PRESS_BG)))
+            .bg(rgba(theme.cta_bg))
+            .hover(|s| s.bg(rgba(theme.cta_hover_bg)))
+            .active(|s| s.bg(rgba(theme.cta_press_bg)))
             .flex()
             .items_center()
             .gap(px(5.0))
-            .text_color(rgba(surface::CTA_INK))
+            .text_color(rgba(theme.cta_ink))
             .text_xs()
             .cursor_pointer()
             .on_hover(cx.listener(|this, hovered, _, cx| {
@@ -152,11 +158,12 @@ pub fn render_inline_toolbar(
                 svg()
                     .path("icons/copy.svg")
                     .size(px(13.0))
-                    .text_color(rgba(surface::CTA_INK)),
+                    .text_color(rgba(theme.cta_ink)),
             )
             .child(copy_label),
         active_tip("action-copy", t.tip_copy),
         primary_tip_below,
+        theme,
     );
 
     let main_capsule = div()
@@ -166,10 +173,10 @@ pub fn render_inline_toolbar(
         .gap(px(CAPSULE_ITEM_GAP as f32))
         .p(px(metrics::CAPSULE_PAD))
         .rounded(px(metrics::CAPSULE_OUTER_RADIUS))
-        .bg(rgba(surface::BG))
+        .bg(rgba(theme.bg))
         .border_1()
-        .border_color(rgba(surface::HAIRLINE))
-        .shadow(floating_capsule_shadow())
+        .border_color(rgba(theme.hairline))
+        .shadow(floating_capsule_shadow_for(theme.is_dark))
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
@@ -180,6 +187,7 @@ pub fn render_inline_toolbar(
             true,
             active_tip("tool-rect", t.tip_rect),
             primary_tip_below,
+            theme,
             cx.listener(|this, hovered, _, cx| {
                 this.on_toolbar_btn_hover("tool-rect", *hovered, cx);
             }),
@@ -192,6 +200,7 @@ pub fn render_inline_toolbar(
             true,
             active_tip("tool-ellipse", t.tip_ellipse),
             primary_tip_below,
+            theme,
             cx.listener(|this, hovered, _, cx| {
                 this.on_toolbar_btn_hover("tool-ellipse", *hovered, cx);
             }),
@@ -204,6 +213,7 @@ pub fn render_inline_toolbar(
             true,
             active_tip("tool-line", t.tip_line),
             primary_tip_below,
+            theme,
             cx.listener(|this, hovered, _, cx| {
                 this.on_toolbar_btn_hover("tool-line", *hovered, cx);
             }),
@@ -216,6 +226,7 @@ pub fn render_inline_toolbar(
             true,
             active_tip("tool-arrow", t.tip_arrow),
             primary_tip_below,
+            theme,
             cx.listener(|this, hovered, _, cx| {
                 this.on_toolbar_btn_hover("tool-arrow", *hovered, cx);
             }),
@@ -228,6 +239,7 @@ pub fn render_inline_toolbar(
             true,
             active_tip("tool-pen", t.tip_pen),
             primary_tip_below,
+            theme,
             cx.listener(|this, hovered, _, cx| {
                 this.on_toolbar_btn_hover("tool-pen", *hovered, cx);
             }),
@@ -240,6 +252,7 @@ pub fn render_inline_toolbar(
             true,
             active_tip("tool-highlighter", t.tip_highlighter),
             primary_tip_below,
+            theme,
             cx.listener(|this, hovered, _, cx| {
                 this.on_toolbar_btn_hover("tool-highlighter", *hovered, cx);
             }),
@@ -249,15 +262,27 @@ pub fn render_inline_toolbar(
             active_tool == AnnotationTool::Mosaic,
             active_tip("tool-mosaic", t.tip_mosaic),
             primary_tip_below,
+            theme,
             cx.listener(|this, hovered, _, cx| {
                 this.on_toolbar_btn_hover("tool-mosaic", *hovered, cx);
             }),
             cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Mosaic, cx)),
         ))
+        .child(toolbar_spotlight_btn(
+            active_tool == AnnotationTool::Spotlight,
+            active_tip("tool-spotlight", t.tip_spotlight),
+            primary_tip_below,
+            theme,
+            cx.listener(|this, hovered, _, cx| {
+                this.on_toolbar_btn_hover("tool-spotlight", *hovered, cx);
+            }),
+            cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Spotlight, cx)),
+        ))
         .child(toolbar_numbered_btn(
             active_tool == AnnotationTool::Numbered,
             active_tip("tool-numbered", t.tip_numbered),
             primary_tip_below,
+            theme,
             cx.listener(|this, hovered, _, cx| {
                 this.on_toolbar_btn_hover("tool-numbered", *hovered, cx);
             }),
@@ -270,12 +295,13 @@ pub fn render_inline_toolbar(
             true,
             active_tip("tool-text", t.tip_text),
             primary_tip_below,
+            theme,
             cx.listener(|this, hovered, _, cx| {
                 this.on_toolbar_btn_hover("tool-text", *hovered, cx);
             }),
             cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Text, cx)),
         ))
-        .child(toolbar_divider())
+        .child(toolbar_divider(theme))
         .child(toolbar_icon_btn(
             "action-undo",
             "icons/undo-2.svg",
@@ -283,6 +309,7 @@ pub fn render_inline_toolbar(
             can_undo,
             active_tip("action-undo", t.tip_undo),
             primary_tip_below,
+            theme,
             cx.listener(|this, hovered, _, cx| {
                 this.on_toolbar_btn_hover("action-undo", *hovered, cx);
             }),
@@ -295,12 +322,13 @@ pub fn render_inline_toolbar(
             can_redo,
             active_tip("action-redo", t.tip_redo),
             primary_tip_below,
+            theme,
             cx.listener(|this, hovered, _, cx| {
                 this.on_toolbar_btn_hover("action-redo", *hovered, cx);
             }),
             cx.listener(|this, _, _, cx| this.redo(cx)),
         ))
-        .child(toolbar_divider())
+        .child(toolbar_divider(theme))
         .child(toolbar_icon_label_btn(
             "action-ocr",
             "icons/scan-text.svg",
@@ -308,6 +336,7 @@ pub fn render_inline_toolbar(
             ocr_active,
             active_tip("action-ocr", t.tip_ocr),
             primary_tip_below,
+            theme,
             cx.listener(|this, hovered, _, cx| {
                 this.on_toolbar_btn_hover("action-ocr", *hovered, cx);
             }),
@@ -320,6 +349,7 @@ pub fn render_inline_toolbar(
             true,
             active_tip("action-pin", t.tip_pin),
             primary_tip_below,
+            theme,
             cx.listener(|this, hovered, _, cx| {
                 this.on_toolbar_btn_hover("action-pin", *hovered, cx);
             }),
@@ -332,6 +362,7 @@ pub fn render_inline_toolbar(
             true,
             active_tip("action-save", t.tip_save),
             primary_tip_below,
+            theme,
             cx.listener(|this, hovered, _, cx| {
                 this.on_toolbar_btn_hover("action-save", *hovered, cx);
             }),
@@ -366,13 +397,17 @@ pub fn render_inline_toolbar(
         } else {
             stroke_width_tier(style.stroke_width)
         };
-        let mut pill = subbar_shell("captr-style-subbar");
+        let mut pill = subbar_shell("captr-style-subbar", theme);
         for (idx, preset) in PRESET_COLORS.iter().copied().enumerate() {
             let active = style.color == preset;
-            let swatch_border = if preset.r < 48 && preset.g < 48 && preset.b < 48 {
-                rgba(0xFFFFFF4D)
+            let swatch_border = if theme.is_dark {
+                if preset.r < 48 && preset.g < 48 && preset.b < 48 {
+                    rgba(0xFFFFFF4D)
+                } else {
+                    rgba(0xFFFFFF29)
+                }
             } else {
-                rgba(0xFFFFFF29)
+                rgba(0x00000026)
             };
             pill = pill.child(
                 div()
@@ -385,13 +420,13 @@ pub fn render_inline_toolbar(
                     .justify_center()
                     .border_1()
                     .border_color(if active {
-                        rgba(surface::INK_STRONG)
+                        rgba(theme.ink_strong)
                     } else {
                         rgba(0x00000000)
                     })
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgba(surface::HOVER_BG)))
-                    .active(|s| s.bg(rgba(surface::PRESS_BG)))
+                    .hover(|s| s.bg(rgba(theme.hover_bg)))
+                    .active(|s| s.bg(rgba(theme.press_bg)))
                     .on_click(cx.listener(move |this, _, _, cx| this.set_color(preset, cx)))
                     .child(
                         div()
@@ -404,7 +439,7 @@ pub fn render_inline_toolbar(
                     ),
             );
         }
-        pill = pill.child(toolbar_divider());
+        pill = pill.child(toolbar_divider(theme));
         for tier in 0..3 {
             let btn_id = size_ids[tier];
             let width = if is_highlighter {
@@ -420,6 +455,7 @@ pub fn render_inline_toolbar(
                 active_tier == tier,
                 active_tip(btn_id, size_tips[tier]),
                 secondary_tip_below,
+                theme,
                 cx.listener(move |this, hovered, _, cx| {
                     this.on_toolbar_btn_hover(btn_id, *hovered, cx);
                 }),
@@ -444,7 +480,7 @@ pub fn render_inline_toolbar(
                 ),
                 ("fill-solid", ShapeFillMode::Solid, t.tip_fill_solid),
             ];
-            pill = pill.child(toolbar_divider());
+            pill = pill.child(toolbar_divider(theme));
             for (btn_id, mode, tip_label) in fill_specs {
                 pill = pill.child(fill_mode_btn(
                     btn_id,
@@ -452,6 +488,7 @@ pub fn render_inline_toolbar(
                     style.fill_mode == mode,
                     active_tip(btn_id, tip_label),
                     secondary_tip_below,
+                    theme,
                     cx.listener(move |this, hovered, _, cx| {
                         this.on_toolbar_btn_hover(btn_id, *hovered, cx);
                     }),
@@ -466,13 +503,14 @@ pub fn render_inline_toolbar(
         ))
     } else if show_mosaic_subbar {
         let active_tier = mosaic_size_tier(style);
-        let mut pill = subbar_shell("captr-mosaic-subbar")
+        let mut pill = subbar_shell("captr-mosaic-subbar", theme)
             // Effect: Pixelate vs Gaussian Blur
             .child(toolbar_text_btn(
                 "mosaic-effect-pixel",
                 t.tb_mosaic_pixel,
                 style.mosaic_style == MosaicStyle::Pixelate,
                 true,
+                theme,
                 cx.listener(|this, _, _, cx| this.set_mosaic_style(MosaicStyle::Pixelate, cx)),
             ))
             .child(toolbar_icon_label_btn(
@@ -482,10 +520,11 @@ pub fn render_inline_toolbar(
                 style.mosaic_style == MosaicStyle::GaussianBlur,
                 None,
                 secondary_tip_below,
+                theme,
                 |_, _, _| {},
                 cx.listener(|this, _, _, cx| this.set_mosaic_style(MosaicStyle::GaussianBlur, cx)),
             ))
-            .child(toolbar_divider())
+            .child(toolbar_divider(theme))
             // Draw shape: Area (rectangle) vs Brush (freehand)
             .child(toolbar_icon_label_btn(
                 "mosaic-mode-area",
@@ -494,6 +533,7 @@ pub fn render_inline_toolbar(
                 style.mosaic_draw_mode == MosaicDrawMode::Area,
                 None,
                 secondary_tip_below,
+                theme,
                 |_, _, _| {},
                 cx.listener(|this, _, _, cx| this.set_mosaic_draw_mode(MosaicDrawMode::Area, cx)),
             ))
@@ -504,10 +544,11 @@ pub fn render_inline_toolbar(
                 style.mosaic_draw_mode == MosaicDrawMode::Brush,
                 None,
                 secondary_tip_below,
+                theme,
                 |_, _, _| {},
                 cx.listener(|this, _, _, cx| this.set_mosaic_draw_mode(MosaicDrawMode::Brush, cx)),
             ))
-            .child(toolbar_divider());
+            .child(toolbar_divider(theme));
         for (tier, &diameter) in SIZE_DOT_DIAMETERS.iter().enumerate() {
             let btn_id = size_ids[tier];
             pill = pill.child(size_dot_btn(
@@ -516,6 +557,7 @@ pub fn render_inline_toolbar(
                 active_tier == tier,
                 active_tip(btn_id, size_tips[tier]),
                 secondary_tip_below,
+                theme,
                 cx.listener(move |this, hovered, _, cx| {
                     this.on_toolbar_btn_hover(btn_id, *hovered, cx);
                 }),
@@ -524,6 +566,33 @@ pub fn render_inline_toolbar(
         }
         Some(pill.with_animation(
             "captr-mosaic-subbar-anim",
+            fast_out_animation(motion::SUBBAR_ENTER_MS),
+            |el, delta| el.opacity(0.15 + 0.85 * delta),
+        ))
+    } else if show_spotlight_subbar {
+        let mut pill = subbar_shell("captr-spotlight-subbar", theme);
+        let presets: [(&'static str, &'static str, f64, &'static str); 3] = [
+            ("spot-dim-light", "35%", 0.35, t.tip_dim_light),
+            ("spot-dim-medium", "55%", 0.55, t.tip_dim_medium),
+            ("spot-dim-dark", "75%", 0.75, t.tip_dim_dark),
+        ];
+        for (btn_id, label, dim, tip) in presets {
+            let active = (style.spotlight_dim - dim).abs() < 0.08;
+            pill = pill.child(toolbar_spotlight_dim_btn(
+                btn_id,
+                label,
+                active,
+                active_tip(btn_id, tip),
+                secondary_tip_below,
+                theme,
+                cx.listener(move |this, hovered, _, cx| {
+                    this.on_toolbar_btn_hover(btn_id, *hovered, cx);
+                }),
+                cx.listener(move |this, _, _, cx| this.set_spotlight_dim(dim, cx)),
+            ));
+        }
+        Some(pill.with_animation(
+            "captr-spotlight-subbar-anim",
             fast_out_animation(motion::SUBBAR_ENTER_MS),
             |el, delta| el.opacity(0.15 + 0.85 * delta),
         ))
@@ -637,6 +706,7 @@ fn estimate_primary_toolbar_width(ocr_label: &str, copy_label: &str) -> f64 {
         icon, // pen
         icon, // highlighter
         icon, // mosaic
+        icon, // spotlight
         icon, // numbered
         icon, // text
         DIVIDER_OUTER_WIDTH,
@@ -684,7 +754,15 @@ fn estimate_mosaic_subbar_width(
     ])
 }
 
-fn subbar_shell(id: &'static str) -> gpui_kit::Stateful<gpui_kit::Div> {
+fn estimate_spotlight_subbar_width() -> f64 {
+    estimate_capsule_width(&[
+        estimate_text_btn_width("35%"),
+        estimate_text_btn_width("55%"),
+        estimate_text_btn_width("75%"),
+    ])
+}
+
+fn subbar_shell(id: &'static str, theme: SurfaceTheme) -> gpui_kit::Stateful<gpui_kit::Div> {
     div()
         .id(id)
         .flex()
@@ -692,10 +770,10 @@ fn subbar_shell(id: &'static str) -> gpui_kit::Stateful<gpui_kit::Div> {
         .gap(px(CAPSULE_ITEM_GAP as f32))
         .p(px(metrics::CAPSULE_PAD))
         .rounded(px(metrics::CAPSULE_OUTER_RADIUS))
-        .bg(rgba(surface::BG))
+        .bg(rgba(theme.bg))
         .border_1()
-        .border_color(rgba(surface::HAIRLINE))
-        .shadow(floating_capsule_shadow())
+        .border_color(rgba(theme.hairline))
+        .shadow(floating_capsule_shadow_for(theme.is_dark))
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
@@ -705,6 +783,7 @@ fn wrap_with_tooltip(
     el: gpui_kit::Stateful<gpui_kit::Div>,
     tip_text: Option<&'static str>,
     tip_below: bool,
+    theme: SurfaceTheme,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let Some(label) = tip_text else {
         return el;
@@ -721,11 +800,11 @@ fn wrap_with_tooltip(
                 .px(px(8.0))
                 .py(px(4.0))
                 .rounded(px(6.0))
-                .bg(rgba(surface::BG))
+                .bg(rgba(theme.bg))
                 .border_1()
-                .border_color(rgba(surface::HAIRLINE))
-                .shadow(floating_capsule_shadow())
-                .text_color(rgba(surface::INK_PRIMARY))
+                .border_color(rgba(theme.hairline))
+                .shadow(floating_capsule_shadow_for(theme.is_dark))
+                .text_color(rgba(theme.ink_primary))
                 .text_size(px(11.0))
                 .whitespace_nowrap()
                 .child(label)
@@ -745,18 +824,19 @@ fn size_dot_btn(
     active: bool,
     tip_text: Option<&'static str>,
     tip_below: bool,
+    theme: SurfaceTheme,
     on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let bg = if active {
-        rgba(surface::ACTIVE_BG)
+        rgba(theme.active_bg)
     } else {
         rgba(0x00000000)
     };
     let dot_color = if active {
-        rgba(surface::INK_STRONG)
+        rgba(theme.ink_strong)
     } else {
-        rgba(surface::INK_PRIMARY)
+        rgba(theme.ink_primary)
     };
 
     let el = div()
@@ -769,8 +849,8 @@ fn size_dot_btn(
         .rounded(px(metrics::CAPSULE_INNER_RADIUS))
         .bg(bg)
         .cursor_pointer()
-        .hover(|s| s.bg(rgba(surface::HOVER_BG)))
-        .active(|s| s.bg(rgba(surface::PRESS_BG)))
+        .hover(move |s| s.bg(rgba(theme.hover_bg)))
+        .active(move |s| s.bg(rgba(theme.press_bg)))
         .on_hover(on_hover)
         .on_click(on_click)
         .child(
@@ -781,7 +861,7 @@ fn size_dot_btn(
                 .bg(dot_color),
         );
 
-    wrap_with_tooltip(el, tip_text, tip_below)
+    wrap_with_tooltip(el, tip_text, tip_below, theme)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -791,22 +871,23 @@ fn fill_mode_btn(
     active: bool,
     tip_text: Option<&'static str>,
     tip_below: bool,
+    theme: SurfaceTheme,
     on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let bg = if active {
-        rgba(surface::ACTIVE_BG)
+        rgba(theme.active_bg)
     } else {
         rgba(0x00000000)
     };
     let ink = if active {
-        rgba(surface::INK_STRONG)
+        rgba(theme.ink_strong)
     } else {
-        rgba(surface::INK_PRIMARY)
+        rgba(theme.ink_primary)
     };
     let fill_bg = match mode {
         ShapeFillMode::None => rgba(0x00000000),
-        ShapeFillMode::Translucent => rgba(0xF4F4F559),
+        ShapeFillMode::Translucent => rgba(theme.icon_faint),
         ShapeFillMode::Solid => ink,
     };
 
@@ -820,8 +901,8 @@ fn fill_mode_btn(
         .rounded(px(metrics::CAPSULE_INNER_RADIUS))
         .bg(bg)
         .cursor_pointer()
-        .hover(|s| s.bg(rgba(surface::HOVER_BG)))
-        .active(|s| s.bg(rgba(surface::PRESS_BG)))
+        .hover(move |s| s.bg(rgba(theme.hover_bg)))
+        .active(move |s| s.bg(rgba(theme.press_bg)))
         .on_hover(on_hover)
         .on_click(on_click)
         .child(
@@ -834,25 +915,26 @@ fn fill_mode_btn(
                 .border_color(ink),
         );
 
-    wrap_with_tooltip(el, tip_text, tip_below)
+    wrap_with_tooltip(el, tip_text, tip_below, theme)
 }
 
 fn toolbar_numbered_btn(
     active: bool,
     tip_text: Option<&'static str>,
     tip_below: bool,
+    theme: SurfaceTheme,
     on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let bg = if active {
-        rgba(surface::ACTIVE_BG)
+        rgba(theme.active_bg)
     } else {
         rgba(0x00000000)
     };
     let fg = if active {
-        rgba(surface::INK_STRONG)
+        rgba(theme.ink_strong)
     } else {
-        rgba(surface::INK_PRIMARY)
+        rgba(theme.ink_primary)
     };
 
     let el = div()
@@ -865,8 +947,8 @@ fn toolbar_numbered_btn(
         .rounded(px(metrics::CAPSULE_INNER_RADIUS))
         .bg(bg)
         .cursor_pointer()
-        .hover(|s| s.bg(rgba(surface::HOVER_BG)))
-        .active(|s| s.bg(rgba(surface::PRESS_BG)))
+        .hover(move |s| s.bg(rgba(theme.hover_bg)))
+        .active(move |s| s.bg(rgba(theme.press_bg)))
         .on_hover(on_hover)
         .on_click(on_click)
         .child(
@@ -884,31 +966,28 @@ fn toolbar_numbered_btn(
                 .child("1"),
         );
 
-    wrap_with_tooltip(el, tip_text, tip_below)
+    wrap_with_tooltip(el, tip_text, tip_below, theme)
 }
 
 fn toolbar_mosaic_btn(
     active: bool,
     tip_text: Option<&'static str>,
     tip_below: bool,
+    theme: SurfaceTheme,
     on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let bg = if active {
-        rgba(surface::ACTIVE_BG)
+        rgba(theme.active_bg)
     } else {
         rgba(0x00000000)
     };
     let solid = if active {
-        rgba(surface::INK_STRONG)
+        rgba(theme.ink_strong)
     } else {
-        rgba(surface::INK_PRIMARY)
+        rgba(theme.ink_primary)
     };
-    let faint = if active {
-        rgba(0xFFFFFF4D)
-    } else {
-        rgba(0xF4F4F538)
-    };
+    let faint = rgba(theme.icon_faint);
 
     // Classic 3×3 checkerboard mosaic icon (14×14px: three 4px cells + two 1px gaps).
     let mut grid = div().w(px(14.0)).h(px(14.0)).flex().flex_col().gap(px(1.0));
@@ -931,13 +1010,104 @@ fn toolbar_mosaic_btn(
         .rounded(px(metrics::CAPSULE_INNER_RADIUS))
         .bg(bg)
         .cursor_pointer()
-        .hover(|s| s.bg(rgba(surface::HOVER_BG)))
-        .active(|s| s.bg(rgba(surface::PRESS_BG)))
+        .hover(move |s| s.bg(rgba(theme.hover_bg)))
+        .active(move |s| s.bg(rgba(theme.press_bg)))
         .on_hover(on_hover)
         .on_click(on_click)
         .child(grid);
 
-    wrap_with_tooltip(el, tip_text, tip_below)
+    wrap_with_tooltip(el, tip_text, tip_below, theme)
+}
+
+fn toolbar_spotlight_btn(
+    active: bool,
+    tip_text: Option<&'static str>,
+    tip_below: bool,
+    theme: SurfaceTheme,
+    on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let bg = if active {
+        rgba(theme.active_bg)
+    } else {
+        rgba(0x00000000)
+    };
+    let ink = if active {
+        rgba(theme.ink_strong)
+    } else {
+        rgba(theme.ink_primary)
+    };
+    let frame = div()
+        .w(px(15.0))
+        .h(px(15.0))
+        .rounded(px(3.5))
+        .border_1()
+        .border_color(ink)
+        .bg(rgba(theme.icon_faint))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(div().w(px(7.0)).h(px(7.0)).rounded(px(2.0)).bg(ink));
+
+    let el = div()
+        .id("tool-spotlight")
+        .w(px(metrics::CAPSULE_BTN_SIZE))
+        .h(px(metrics::CAPSULE_BTN_SIZE))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(metrics::CAPSULE_INNER_RADIUS))
+        .bg(bg)
+        .cursor_pointer()
+        .hover(move |s| s.bg(rgba(theme.hover_bg)))
+        .active(move |s| s.bg(rgba(theme.press_bg)))
+        .on_hover(on_hover)
+        .on_click(on_click)
+        .child(frame);
+
+    wrap_with_tooltip(el, tip_text, tip_below, theme)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn toolbar_spotlight_dim_btn(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    tip_text: Option<&'static str>,
+    tip_below: bool,
+    theme: SurfaceTheme,
+    on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let bg = if active {
+        rgba(theme.active_bg)
+    } else {
+        rgba(0x00000000)
+    };
+    let fg = if active {
+        rgba(theme.ink_strong)
+    } else {
+        rgba(theme.ink_primary)
+    };
+    let el = div()
+        .id(id)
+        .h(px(metrics::CAPSULE_BTN_SIZE))
+        .px(px(9.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(metrics::CAPSULE_INNER_RADIUS))
+        .bg(bg)
+        .text_color(fg)
+        .text_xs()
+        .cursor_pointer()
+        .hover(move |s| s.bg(rgba(theme.hover_bg)))
+        .active(move |s| s.bg(rgba(theme.press_bg)))
+        .on_hover(on_hover)
+        .on_click(on_click)
+        .child(label);
+
+    wrap_with_tooltip(el, tip_text, tip_below, theme)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -948,20 +1118,21 @@ fn toolbar_icon_btn(
     enabled: bool,
     tip_text: Option<&'static str>,
     tip_below: bool,
+    theme: SurfaceTheme,
     on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let bg = if active {
-        rgba(surface::ACTIVE_BG)
+        rgba(theme.active_bg)
     } else {
         rgba(0x00000000)
     };
     let fg = if !enabled {
-        rgba(surface::INK_DISABLED)
+        rgba(theme.ink_disabled)
     } else if active {
-        rgba(surface::INK_STRONG)
+        rgba(theme.ink_strong)
     } else {
-        rgba(surface::INK_PRIMARY)
+        rgba(theme.ink_primary)
     };
 
     let mut el = div()
@@ -979,11 +1150,11 @@ fn toolbar_icon_btn(
     if enabled {
         el = el
             .cursor_pointer()
-            .hover(|s| s.bg(rgba(surface::HOVER_BG)))
-            .active(|s| s.bg(rgba(surface::PRESS_BG)))
+            .hover(move |s| s.bg(rgba(theme.hover_bg)))
+            .active(move |s| s.bg(rgba(theme.press_bg)))
             .on_click(on_click);
     }
-    wrap_with_tooltip(el, tip_text, tip_below)
+    wrap_with_tooltip(el, tip_text, tip_below, theme)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -994,18 +1165,19 @@ fn toolbar_icon_label_btn(
     active: bool,
     tip_text: Option<&'static str>,
     tip_below: bool,
+    theme: SurfaceTheme,
     on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let bg = if active {
-        rgba(surface::ACTIVE_BG)
+        rgba(theme.active_bg)
     } else {
         rgba(0x00000000)
     };
     let fg = if active {
-        rgba(surface::INK_STRONG)
+        rgba(theme.ink_strong)
     } else {
-        rgba(surface::INK_PRIMARY)
+        rgba(theme.ink_primary)
     };
 
     let el = div()
@@ -1017,8 +1189,8 @@ fn toolbar_icon_label_btn(
         .gap(px(5.0))
         .rounded(px(metrics::CAPSULE_INNER_RADIUS))
         .bg(bg)
-        .hover(|s| s.bg(rgba(surface::HOVER_BG)))
-        .active(|s| s.bg(rgba(surface::PRESS_BG)))
+        .hover(move |s| s.bg(rgba(theme.hover_bg)))
+        .active(move |s| s.bg(rgba(theme.press_bg)))
         .text_color(fg)
         .text_xs()
         .cursor_pointer()
@@ -1027,7 +1199,7 @@ fn toolbar_icon_label_btn(
         .child(svg().path(icon_path).size(px(14.0)).text_color(fg))
         .child(label);
 
-    wrap_with_tooltip(el, tip_text, tip_below)
+    wrap_with_tooltip(el, tip_text, tip_below, theme)
 }
 
 fn toolbar_text_btn(
@@ -1035,19 +1207,20 @@ fn toolbar_text_btn(
     label: &'static str,
     active: bool,
     enabled: bool,
+    theme: SurfaceTheme,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let bg = if active {
-        rgba(surface::ACTIVE_BG)
+        rgba(theme.active_bg)
     } else {
         rgba(0x00000000)
     };
     let fg = if !enabled {
-        rgba(surface::INK_DISABLED)
+        rgba(theme.ink_disabled)
     } else if active {
-        rgba(surface::INK_STRONG)
+        rgba(theme.ink_strong)
     } else {
-        rgba(surface::INK_PRIMARY)
+        rgba(theme.ink_primary)
     };
 
     let mut el = div()
@@ -1066,17 +1239,17 @@ fn toolbar_text_btn(
     if enabled {
         el = el
             .cursor_pointer()
-            .hover(|s| s.bg(rgba(surface::HOVER_BG)))
-            .active(|s| s.bg(rgba(surface::PRESS_BG)))
+            .hover(move |s| s.bg(rgba(theme.hover_bg)))
+            .active(move |s| s.bg(rgba(theme.press_bg)))
             .on_click(on_click);
     }
     el
 }
 
-fn toolbar_divider() -> impl IntoElement {
+fn toolbar_divider(theme: SurfaceTheme) -> impl IntoElement {
     div()
         .w(px(1.0))
         .h(px(16.0))
         .mx(px(3.0))
-        .bg(rgba(surface::DIVIDER))
+        .bg(rgba(theme.divider))
 }

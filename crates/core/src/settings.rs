@@ -271,7 +271,7 @@ impl AppSettings {
     #[must_use]
     pub fn to_config_string(&self) -> String {
         let mut out = format!(
-            "# Captr user settings\ncapture_hotkey={}\nsave_location={}\ntheme={}\nlanguage={}\nui_element_snap={}\nannotation_color={}\nannotation_stroke_width={}\nannotation_fill_mode={}\nhighlighter_width={}\nannotation_font_size={}\nmosaic_style={}\nmosaic_draw_mode={}\nmosaic_block_size={}\nmosaic_brush_radius={}\n",
+            "# Captr user settings\ncapture_hotkey={}\nsave_location={}\ntheme={}\nlanguage={}\nui_element_snap={}\nannotation_color={}\nannotation_stroke_width={}\nannotation_fill_mode={}\nhighlighter_width={}\nannotation_font_size={}\nmosaic_style={}\nmosaic_draw_mode={}\nmosaic_block_size={}\nmosaic_brush_radius={}\nspotlight_dim={}\n",
             self.capture_hotkey.id(),
             self.save_location.id(),
             self.theme.id(),
@@ -286,6 +286,7 @@ impl AppSettings {
             self.annotation_style.mosaic_draw_mode.id(),
             self.annotation_style.mosaic_block_size,
             self.annotation_style.brush_radius,
+            self.annotation_style.spotlight_dim,
         );
         if let Some(dir) = &self.custom_save_dir
             && !dir.trim().is_empty()
@@ -402,6 +403,14 @@ impl AppSettings {
                         settings.annotation_style.brush_radius = radius;
                     }
                 }
+                "spotlight_dim" => {
+                    if let Ok(dim) = value.parse::<f64>()
+                        && dim.is_finite()
+                        && (0.15..=0.85).contains(&dim)
+                    {
+                        settings.annotation_style.spotlight_dim = dim;
+                    }
+                }
                 _ => {}
             }
         }
@@ -432,6 +441,7 @@ mod tests {
                 mosaic_draw_mode: MosaicDrawMode::Brush,
                 mosaic_block_size: 20,
                 brush_radius: 24.0,
+                spotlight_dim: 0.70,
             },
         };
         let encoded = original.to_config_string();
