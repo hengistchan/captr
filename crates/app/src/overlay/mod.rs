@@ -27,9 +27,6 @@ use captr_core::annotation::{
     MosaicDrawMode, MosaicStyle, ShapeFillMode, composite_annotations, compute_loupe_layout,
     contrasting_ink,
 };
-use captr_core::beautify::{
-    BEAUTIFY_RADIUS_PRESETS, BeautifyConfig, BeautifyPreset, apply_beautify,
-};
 use captr_core::capture::{CapturePhase, CaptureSessionState, HANDLE_HIT_RADIUS};
 use captr_core::coords::{
     DisplayInfo, LogicalPoint, LogicalRect, LogicalSize, PhysicalPoint, PhysicalRect, PhysicalSize,
@@ -53,7 +50,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use self::canvas::{
     build_loupe_render_image, build_render_image, build_render_image_owned_bgra, pack_rgba,
-    paint_annotations, paint_beautify_frame, paint_dimmed_mask_and_guides, paint_ocr_layer,
+    paint_annotations, paint_dimmed_mask_and_guides, paint_ocr_layer,
     paint_selected_annotation_overlay, paint_spotlight_cutouts,
 };
 use self::registry::OverlayWindowRegistry;
@@ -277,7 +274,6 @@ pub struct CaptureOverlayView {
     session: CaptureSessionState,
     active_tool: AnnotationTool,
     style: AnnotationStyle,
-    beautify: BeautifyConfig,
     annotations: AnnotationStack,
     /// Immutable snapshot of committed + draft vector shapes (`Arrow` /
     /// `Rectangle`) rebuilt only when annotations change (zero per-frame clones).
@@ -364,10 +360,6 @@ impl CaptureOverlayView {
             session,
             active_tool: AnnotationTool::Select,
             style: cfg.annotation_style,
-            beautify: BeautifyConfig {
-                enabled: false,
-                ..cfg.beautify
-            },
             annotations: AnnotationStack::new(),
             cached_vector_shapes: Arc::from([]),
             draft_origin: None,
@@ -427,10 +419,6 @@ impl CaptureOverlayView {
         let cfg = self.settings.get();
         self.surface_theme = SurfaceTheme::resolve(cfg.theme);
         self.toolbar_config = cfg.toolbar.clone();
-        self.beautify = BeautifyConfig {
-            enabled: false,
-            ..cfg.beautify
-        };
         self.display = display;
         self.frame_size = frame_size;
         self.render_image = Some(render_image);
@@ -1063,54 +1051,6 @@ impl CaptureOverlayView {
         cx.notify();
     }
 
-    fn persist_beautify(&self) {
-        let beautify = BeautifyConfig {
-            enabled: false,
-            ..self.beautify
-        };
-        self.settings.update(|s| s.beautify = beautify);
-    }
-
-    pub(super) fn toggle_beautify(&mut self, cx: &mut Context<Self>) {
-        self.beautify.enabled = !self.beautify.enabled;
-        if self.beautify.enabled {
-            self.active_tool = AnnotationTool::Select;
-            self.ocr_active = false;
-        }
-        cx.notify();
-    }
-
-    pub(super) fn set_beautify_preset(&mut self, preset: BeautifyPreset, cx: &mut Context<Self>) {
-        self.beautify.preset = preset;
-        self.persist_beautify();
-        cx.notify();
-    }
-
-    pub(super) fn set_beautify_padding(&mut self, padding: u32, cx: &mut Context<Self>) {
-        self.beautify.padding = padding;
-        self.persist_beautify();
-        cx.notify();
-    }
-
-    pub(super) fn toggle_beautify_shadow(&mut self, cx: &mut Context<Self>) {
-        self.beautify.shadow = !self.beautify.shadow;
-        self.persist_beautify();
-        cx.notify();
-    }
-
-    pub(super) fn cycle_beautify_radius(&mut self, cx: &mut Context<Self>) {
-        let next = match BEAUTIFY_RADIUS_PRESETS
-            .iter()
-            .position(|&r| r == self.beautify.corner_radius)
-        {
-            Some(idx) => BEAUTIFY_RADIUS_PRESETS[(idx + 1) % BEAUTIFY_RADIUS_PRESETS.len()],
-            None => BEAUTIFY_RADIUS_PRESETS[1],
-        };
-        self.beautify.corner_radius = next;
-        self.persist_beautify();
-        cx.notify();
-    }
-
     pub(super) fn start_scroll_capture(&mut self, cx: &mut Context<Self>) {
         self.commit_active_text_edit();
         let Some(sel) = self.session.selection() else {
@@ -1355,23 +1295,12 @@ impl CaptureOverlayView {
         let selection_origin = LogicalPoint::new(sel_rect.x, sel_rect.y);
         let scale_factor = self.display.scale_factor;
         let display_id = self.display.id;
-        let beautify = self.beautify;
-        let global_bounds = if beautify.enabled {
-            let pad = f64::from(beautify.padding);
-            LogicalRect::new(
-                self.display.bounds.x + sel_rect.x - pad,
-                self.display.bounds.y + sel_rect.y - pad,
-                sel_rect.width + pad * 2.0,
-                sel_rect.height + pad * 2.0,
-            )
-        } else {
-            LogicalRect::new(
-                self.display.bounds.x + sel_rect.x,
-                self.display.bounds.y + sel_rect.y,
-                sel_rect.width,
-                sel_rect.height,
-            )
-        };
+        let global_bounds = LogicalRect::new(
+            self.display.bounds.x + sel_rect.x,
+            self.display.bounds.y + sel_rect.y,
+            sel_rect.width,
+            sel_rect.height,
+        );
         let services = self.services.clone();
         let text_rasterizer = Arc::clone(&self.services.text_rasterizer);
         let pin_registry = self.pin_registry.clone();
@@ -1398,9 +1327,6 @@ impl CaptureOverlayView {
                         scale_factor,
                         &annotations,
                     );
-                    if beautify.enabled {
-                        cropped = apply_beautify(&cropped, scale_factor, &beautify);
-                    }
                     let render_image = build_render_image(&cropped.rgba, cropped.size);
                     Some((cropped.rgba, cropped.size, render_image))
                 })
@@ -2103,9 +2029,6 @@ impl CaptureOverlayView {
             "s" if !cmd && self.session.phase() == CapturePhase::Selected => {
                 self.toggle_tool(AnnotationTool::Spotlight, cx);
             }
-            "b" if !cmd && self.session.phase() == CapturePhase::Selected => {
-                self.toggle_beautify(cx);
-            }
             "g" if !cmd && self.session.phase() == CapturePhase::Selected => {
                 self.start_scroll_capture(cx);
             }
@@ -2173,7 +2096,6 @@ impl CaptureOverlayView {
         let annotations = self.annotations.shared_items();
         let selection_origin = LogicalPoint::new(sel.rect().x, sel.rect().y);
         let scale_factor = self.display.scale_factor;
-        let beautify = self.beautify;
         let clipboard = Arc::clone(&self.services.clipboard);
         let text_rasterizer = Arc::clone(&self.services.text_rasterizer);
 
@@ -2200,9 +2122,6 @@ impl CaptureOverlayView {
                     scale_factor,
                     &annotations,
                 );
-                if beautify.enabled {
-                    cropped = apply_beautify(&cropped, scale_factor, &beautify);
-                }
                 let crop_ms = started.elapsed().as_millis();
 
                 if let Err(err) = clipboard.write_image_rgba(&cropped.rgba, cropped.size) {
@@ -2237,7 +2156,6 @@ impl CaptureOverlayView {
         let annotations = self.annotations.shared_items();
         let selection_origin = LogicalPoint::new(sel.rect().x, sel.rect().y);
         let scale_factor = self.display.scale_factor;
-        let beautify = self.beautify;
         let path = default_save_path(&self.settings);
         let text_rasterizer = Arc::clone(&self.services.text_rasterizer);
 
@@ -2262,9 +2180,6 @@ impl CaptureOverlayView {
                     scale_factor,
                     &annotations,
                 );
-                if beautify.enabled {
-                    cropped = apply_beautify(&cropped, scale_factor, &beautify);
-                }
                 if let Err(err) = save_rgba_as_png(&cropped.rgba, cropped.size, &path) {
                     tracing::error!(error = %err, path = %path.display(), "failed to save PNG");
                     return;
@@ -2539,7 +2454,6 @@ impl Render for CaptureOverlayView {
         let active_spotlight_dim = (self.active_tool == AnnotationTool::Spotlight
             && !self.ocr_active)
             .then_some(self.style.spotlight_dim);
-        let beautify_for_canvas = self.beautify;
         let overlay_canvas = gpui_canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
@@ -2555,31 +2469,7 @@ impl Render for CaptureOverlayView {
                 if !all_shapes.is_empty() {
                     paint_annotations(bounds, &all_shapes, window);
                 }
-                let mask_highlight = if is_selected && beautify_for_canvas.enabled {
-                    highlight.map(|r| {
-                        let pad = f64::from(beautify_for_canvas.padding);
-                        let x = (r.x - pad).max(0.0);
-                        let y = (r.y - pad).max(0.0);
-                        LogicalRect::new(
-                            x,
-                            y,
-                            (r.max_x() + pad).min(display_size.width) - x,
-                            (r.max_y() + pad).min(display_size.height) - y,
-                        )
-                    })
-                } else {
-                    highlight
-                };
-                paint_dimmed_mask_and_guides(
-                    bounds,
-                    mask_highlight,
-                    is_selected,
-                    show_handles && !beautify_for_canvas.enabled,
-                    window,
-                );
-                if is_selected && let Some(sel_rect) = highlight {
-                    paint_beautify_frame(bounds, sel_rect, &beautify_for_canvas, window);
-                }
+                paint_dimmed_mask_and_guides(bounds, highlight, is_selected, show_handles, window);
                 if let Some(selected_shape) = &selected_shape_for_canvas {
                     paint_selected_annotation_overlay(bounds, selected_shape, window);
                 }
@@ -2767,25 +2657,14 @@ impl Render for CaptureOverlayView {
         if let Some(rect) = highlight
             && !rect.is_empty()
         {
-            let badge_rect = if is_selected && self.beautify.enabled {
-                let pad = f64::from(self.beautify.padding);
-                LogicalRect::new(
-                    (rect.x - pad).max(0.0),
-                    (rect.y - pad).max(0.0),
-                    rect.width + pad * 2.0,
-                    rect.height + pad * 2.0,
-                )
-            } else {
-                rect
-            };
             let phys_w = (rect.width * self.display.scale_factor).round() as u32;
             let phys_h = (rect.height * self.display.scale_factor).round() as u32;
-            let badge_y = if badge_rect.y >= 36.0 {
-                badge_rect.y as f32 - 32.0
+            let badge_y = if rect.y >= 36.0 {
+                rect.y as f32 - 32.0
             } else {
-                badge_rect.y as f32 + 10.0
+                rect.y as f32 + 10.0
             };
-            let badge_x = (badge_rect.x as f32).clamp(8.0, (display_w - 130.0).max(8.0));
+            let badge_x = (rect.x as f32).clamp(8.0, (display_w - 130.0).max(8.0));
 
             root = root.child(
                 div()
@@ -2894,22 +2773,8 @@ impl Render for CaptureOverlayView {
             } else {
                 self.style
             };
-            let toolbar_anchor = if self.beautify.enabled {
-                let pad = f64::from(self.beautify.padding);
-                let r = sel.rect();
-                let x = (r.x - pad).max(0.0);
-                let y = (r.y - pad).max(0.0);
-                LogicalRect::new(
-                    x,
-                    y,
-                    (r.max_x() + pad).min(display_size.width) - x,
-                    (r.max_y() + pad).min(display_size.height) - y,
-                )
-            } else {
-                sel.rect()
-            };
             root = root.child(render_inline_toolbar(
-                toolbar_anchor,
+                sel.rect(),
                 display_size,
                 self.active_tool,
                 selected_shape_tool,
@@ -2920,7 +2785,6 @@ impl Render for CaptureOverlayView {
                 ocr_has_results,
                 ocr_selected_count,
                 active_tooltip_id,
-                self.beautify,
                 &self.toolbar_config,
                 self.session_lang,
                 surface_theme,

@@ -14,7 +14,6 @@ use captr_core::annotation::{
     AnnotationStyle, AnnotationTool, MosaicDrawMode, MosaicStyle, ShapeFillMode, ToolbarPlacement,
     compute_toolbar_layout,
 };
-use captr_core::beautify::{BEAUTIFY_PADDING_PRESETS, BeautifyConfig, BeautifyPreset};
 use captr_core::coords::{LogicalRect, LogicalSize};
 use captr_core::image::RgbaColor;
 use captr_core::settings::{ResolvedLanguage, ToolbarConfig, ToolbarToolId};
@@ -65,7 +64,6 @@ pub fn render_inline_toolbar(
     ocr_has_results: bool,
     ocr_selected_count: usize,
     active_tooltip_id: Option<&'static str>,
-    beautify: BeautifyConfig,
     toolbar_config: &ToolbarConfig,
     lang: ResolvedLanguage,
     theme: SurfaceTheme,
@@ -95,13 +93,7 @@ pub fn render_inline_toolbar(
     );
     let show_mosaic_subbar = !ocr_active && active_tool == AnnotationTool::Mosaic;
     let show_spotlight_subbar = !ocr_active && subbar_tool == AnnotationTool::Spotlight;
-    let show_beautify_subbar = !ocr_active
-        && !show_style_subbar
-        && !show_mosaic_subbar
-        && !show_spotlight_subbar
-        && beautify.enabled;
-    let has_subbar =
-        show_style_subbar || show_mosaic_subbar || show_spotlight_subbar || show_beautify_subbar;
+    let has_subbar = show_style_subbar || show_mosaic_subbar || show_spotlight_subbar;
 
     let copy_label = if ocr_active && ocr_has_results {
         if ocr_selected_count > 0 {
@@ -125,8 +117,6 @@ pub fn render_inline_toolbar(
         )
     } else if show_spotlight_subbar {
         estimate_spotlight_subbar_width()
-    } else if show_beautify_subbar {
-        estimate_beautify_subbar_width(t.tb_beautify_shadow)
     } else {
         estimate_style_subbar_width(show_fill_modes)
     };
@@ -373,16 +363,6 @@ pub fn render_inline_toolbar(
                 this.on_toolbar_btn_hover("action-ocr", *hovered, cx);
             }),
             cx.listener(|this, _, _, cx| this.toggle_ocr(cx)),
-        ))
-        .child(toolbar_beautify_btn(
-            beautify.enabled,
-            active_tip("action-beautify", t.tip_beautify),
-            primary_tip_below,
-            theme,
-            cx.listener(|this, hovered, _, cx| {
-                this.on_toolbar_btn_hover("action-beautify", *hovered, cx);
-            }),
-            cx.listener(|this, _, _, cx| this.toggle_beautify(cx)),
         ))
         .child(toolbar_icon_btn(
             "action-scroll",
@@ -651,95 +631,6 @@ pub fn render_inline_toolbar(
             fast_out_animation(motion::SUBBAR_ENTER_MS),
             |el, delta| el.opacity(0.15 + 0.85 * delta),
         ))
-    } else if show_beautify_subbar {
-        let mut pill = subbar_shell("captr-beautify-subbar", theme);
-        for (idx, preset) in BeautifyPreset::all().iter().copied().enumerate() {
-            let active = beautify.preset == preset;
-            let swatch_bg = match preset.gradient_colors() {
-                Some((c0, _)) => rgba(pack_rgba(c0)),
-                None => rgba(theme.icon_faint),
-            };
-            pill = pill.child(
-                div()
-                    .id(("beautify-preset", idx))
-                    .w(px(SWATCH_BTN_SIZE))
-                    .h(px(SWATCH_BTN_SIZE))
-                    .rounded(px(SWATCH_BTN_SIZE * 0.5))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .border_1()
-                    .border_color(if active {
-                        rgba(theme.ink_strong)
-                    } else {
-                        rgba(0x00000000)
-                    })
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(rgba(theme.hover_bg)))
-                    .active(move |s| s.bg(rgba(theme.press_bg)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_beautify_preset(preset, cx);
-                    }))
-                    .child(
-                        div()
-                            .w(px(14.0))
-                            .h(px(14.0))
-                            .rounded(px(7.0))
-                            .bg(swatch_bg)
-                            .border_1()
-                            .border_color(rgba(theme.hairline)),
-                    ),
-            );
-        }
-        pill = pill.child(toolbar_divider(theme));
-        for (tier, &pad_val) in BEAUTIFY_PADDING_PRESETS.iter().enumerate() {
-            let btn_id = size_ids[tier];
-            pill = pill.child(size_dot_btn(
-                btn_id,
-                SIZE_DOT_DIAMETERS[tier],
-                beautify.padding == pad_val,
-                active_tip(btn_id, size_tips[tier]),
-                secondary_tip_below,
-                theme,
-                cx.listener(move |this, hovered, _, cx| {
-                    this.on_toolbar_btn_hover(btn_id, *hovered, cx);
-                }),
-                cx.listener(move |this, _, _, cx| this.set_beautify_padding(pad_val, cx)),
-            ));
-        }
-        let radius_label = match beautify.corner_radius {
-            0 => "R0",
-            20 => "R20",
-            _ => "R12",
-        };
-        pill = pill
-            .child(toolbar_divider(theme))
-            .child(toolbar_spotlight_dim_btn(
-                "beautify-radius",
-                radius_label,
-                beautify.corner_radius > 0,
-                active_tip("beautify-radius", t.tip_beautify_radius),
-                secondary_tip_below,
-                theme,
-                cx.listener(|this, hovered, _, cx| {
-                    this.on_toolbar_btn_hover("beautify-radius", *hovered, cx);
-                }),
-                cx.listener(|this, _, _, cx| this.cycle_beautify_radius(cx)),
-            ))
-            .child(toolbar_divider(theme))
-            .child(toolbar_text_btn(
-                "beautify-shadow",
-                t.tb_beautify_shadow,
-                beautify.shadow,
-                true,
-                theme,
-                cx.listener(|this, _, _, cx| this.toggle_beautify_shadow(cx)),
-            ));
-        Some(pill.with_animation(
-            "captr-beautify-subbar-anim",
-            fast_out_animation(motion::SUBBAR_ENTER_MS),
-            |el, delta| el.opacity(0.15 + 0.85 * delta),
-        ))
     } else {
         None
     };
@@ -856,7 +747,6 @@ fn estimate_primary_toolbar_width(
         icon, // redo
         DIVIDER_OUTER_WIDTH,
         estimate_icon_label_btn_width(ocr_label),
-        icon, // beautify
         icon, // scroll
         icon, // pin
         icon, // save
@@ -904,26 +794,6 @@ fn estimate_spotlight_subbar_width() -> f64 {
         estimate_text_btn_width("35%"),
         estimate_text_btn_width("55%"),
         estimate_text_btn_width("75%"),
-    ])
-}
-
-fn estimate_beautify_subbar_width(shadow_label: &str) -> f64 {
-    let swatch = f64::from(SWATCH_BTN_SIZE);
-    let dot = f64::from(metrics::CAPSULE_BTN_SIZE);
-    estimate_capsule_width(&[
-        swatch,
-        swatch,
-        swatch,
-        swatch,
-        swatch,
-        DIVIDER_OUTER_WIDTH,
-        dot,
-        dot,
-        dot,
-        DIVIDER_OUTER_WIDTH,
-        estimate_text_btn_width("R12"),
-        DIVIDER_OUTER_WIDTH,
-        estimate_text_btn_width(shadow_label),
     ])
 }
 
@@ -1025,62 +895,6 @@ fn size_dot_btn(
                 .rounded_full()
                 .bg(dot_color),
         );
-
-    wrap_with_tooltip(el, tip_text, tip_below, theme)
-}
-
-fn toolbar_beautify_btn(
-    active: bool,
-    tip_text: Option<&'static str>,
-    tip_below: bool,
-    theme: SurfaceTheme,
-    on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let bg = if active {
-        rgba(theme.active_bg)
-    } else {
-        rgba(0x00000000)
-    };
-    let ink = if active {
-        rgba(theme.ink_strong)
-    } else {
-        rgba(theme.ink_primary)
-    };
-    let card = div()
-        .w(px(15.0))
-        .h(px(15.0))
-        .rounded(px(3.5))
-        .border_1()
-        .border_color(ink)
-        .bg(rgba(theme.icon_faint))
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(
-            div()
-                .w(px(8.0))
-                .h(px(6.0))
-                .rounded(px(1.5))
-                .border_1()
-                .border_color(ink),
-        );
-
-    let el = div()
-        .id("action-beautify")
-        .w(px(metrics::CAPSULE_BTN_SIZE))
-        .h(px(metrics::CAPSULE_BTN_SIZE))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(metrics::CAPSULE_INNER_RADIUS))
-        .bg(bg)
-        .cursor_pointer()
-        .hover(move |s| s.bg(rgba(theme.hover_bg)))
-        .active(move |s| s.bg(rgba(theme.press_bg)))
-        .on_hover(on_hover)
-        .on_click(on_click)
-        .child(card);
 
     wrap_with_tooltip(el, tip_text, tip_below, theme)
 }
