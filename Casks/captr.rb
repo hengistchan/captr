@@ -1,9 +1,9 @@
 cask "captr" do
   arch arm: "arm64", intel: "x64"
 
-  version "0.0.4"
-  sha256 arm:   "f970431c874d370188d25e5fe7494eeee5adb8a8a19fbcd5466d5031e3ca8fc0",
-         intel: "038ee9f1f2ecbed41d5fb66de16f05db22eb9a1ba84b339c71f17c43aea7e86a"
+  version "0.0.5"
+  sha256 arm:   "2fd7770e49f457bf5a98faf594573b4aa7f412579bd996e8a6bdcfb728467931",
+         intel: "f67a212d5ace26f2377993092776c3eb82caa99e293da0338f113a0c5597fd67"
 
   url "https://github.com/hengistchan/captr/releases/download/v#{version}/Captr-v#{version}-macos-#{arch}.dmg"
   name "Captr"

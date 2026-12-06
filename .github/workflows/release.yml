@@ -114,6 +114,7 @@ jobs:
           cd release-assets
           cat SHA256SUMS-*.txt > SHA256SUMS.txt
           rm -f SHA256SUMS-*.txt
+          cp SHA256SUMS.txt "${RUNNER_TEMP}/SHA256SUMS.txt"
           cat SHA256SUMS.txt
 
       - name: Resolve tag & prerelease flag
@@ -169,8 +170,8 @@ jobs:
         run: |
           TAG="${{ steps.release.outputs.tag }}"
           VERSION="${TAG#v}"
-          ARM_SHA="$(awk -v f="Captr-${TAG}-macos-arm64.dmg" '$2 == f { print $1; exit }' release-assets/SHA256SUMS.txt)"
-          X64_SHA="$(awk -v f="Captr-${TAG}-macos-x64.dmg" '$2 == f { print $1; exit }' release-assets/SHA256SUMS.txt)"
+          ARM_SHA="$(awk -v f="Captr-${TAG}-macos-arm64.dmg" '$2 == f { print $1; exit }' "${RUNNER_TEMP}/SHA256SUMS.txt")"
+          X64_SHA="$(awk -v f="Captr-${TAG}-macos-x64.dmg" '$2 == f { print $1; exit }' "${RUNNER_TEMP}/SHA256SUMS.txt")"
           if [ -z "$ARM_SHA" ] || [ -z "$X64_SHA" ]; then
             echo "Missing DMG SHA256 in SHA256SUMS.txt; skipping Cask update."
             exit 0
