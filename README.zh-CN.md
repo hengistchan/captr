@@ -110,11 +110,20 @@
 
 ## 快速上手
 
-### 环境要求
+### 通过 Homebrew 安装（推荐 · macOS 15+）
+```bash
+brew tap hengistchan/captr https://github.com/hengistchan/captr
+brew install --cask captr
+```
+后续一键升级：
+```bash
+brew upgrade --cask captr
+```
+
+### 从源码运行
 - **macOS 15+**（Apple Silicon / Intel）
 - **Rust** 工具链（Edition 2024）
 
-### 本地运行
 ```bash
 git clone https://github.com/hengistchan/captr.git
 cd captr

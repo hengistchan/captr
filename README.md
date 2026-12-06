@@ -110,11 +110,20 @@ A clean, bilingual (English / 简体中文, auto-following macOS locale) Prefere
 
 ## Quick Start
 
-### Requirements
+### Install via Homebrew (Recommended · macOS 15+)
+```bash
+brew tap hengistchan/captr https://github.com/hengistchan/captr
+brew install --cask captr
+```
+To upgrade later:
+```bash
+brew upgrade --cask captr
+```
+
+### Build from Source
 - **macOS 15+** (Apple Silicon or Intel)
 - **Rust** toolchain (edition 2024)
 
-### Run Locally
 ```bash
 git clone https://github.com/hengistchan/captr.git
 cd captr

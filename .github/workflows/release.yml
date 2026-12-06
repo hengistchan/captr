@@ -139,16 +139,57 @@ jobs:
           prerelease: ${{ steps.release.outputs.prerelease }}
           generate_release_notes: true
           body: |
-            ### Downloads (macOS 15+)
+            ### Install via Homebrew (Recommended · macOS 15+)
+            ```bash
+            brew tap hengistchan/captr https://github.com/hengistchan/captr
+            brew install --cask captr
+            ```
+            To upgrade later: `brew upgrade --cask captr`
+
+            ### Manual Downloads (macOS 15+)
             - **Apple Silicon (M1/M2/M3/M4)**: `Captr-${{ steps.release.outputs.tag }}-macos-arm64.dmg` (or `.zip`)
             - **Intel Mac**: `Captr-${{ steps.release.outputs.tag }}-macos-x64.dmg` (or `.zip`)
 
-            > **Note on Gatekeeper (Unsigned / Ad-hoc Build)**
-            > Until Apple Developer notarization is enabled, macOS may show a warning on first launch. After dragging `Captr.app` into `/Applications`, run:
-            > ```bash
-            > xattr -cr /Applications/Captr.app
-            > ```
+            > **Note on Gatekeeper (Manual Download)**
+            > Installing via Homebrew automatically handles quarantine attributes. If you download the DMG manually, run `xattr -cr /Applications/Captr.app` after dragging `Captr.app` into `/Applications`.
           files: |
             release-assets/*.dmg
             release-assets/*.zip
             release-assets/SHA256SUMS.txt
+
+      - name: Checkout repository for Homebrew Cask update
+        if: steps.release.outputs.prerelease == 'false'
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Update Homebrew Cask
+        if: steps.release.outputs.prerelease == 'false'
+        run: |
+          TAG="${{ steps.release.outputs.tag }}"
+          VERSION="${TAG#v}"
+          ARM_SHA="$(awk -v f="Captr-${TAG}-macos-arm64.dmg" '$2 == f { print $1; exit }' release-assets/SHA256SUMS.txt)"
+          X64_SHA="$(awk -v f="Captr-${TAG}-macos-x64.dmg" '$2 == f { print $1; exit }' release-assets/SHA256SUMS.txt)"
+          if [ -z "$ARM_SHA" ] || [ -z "$X64_SHA" ]; then
+            echo "Missing DMG SHA256 in SHA256SUMS.txt; skipping Cask update."
+            exit 0
+          fi
+
+          python3 - "$VERSION" "$ARM_SHA" "$X64_SHA" <<'PY'
+          import pathlib, re, sys
+          version, arm_sha, x64_sha = sys.argv[1:4]
+          p = pathlib.Path("Casks/captr.rb")
+          text = p.read_text(encoding="utf-8")
+          text = re.sub(r'version "[^"]+"', f'version "{version}"', text, count=1)
+          text = re.sub(r'sha256 arm:\s+"[^"]+"', f'sha256 arm:   "{arm_sha}"', text, count=1)
+          text = re.sub(r'intel:\s+"[^"]+"', f'intel: "{x64_sha}"', text, count=1)
+          p.write_text(text, encoding="utf-8")
+          PY
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/captr.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(cask): update captr to ${TAG}"
+            git push origin main
+          fi
