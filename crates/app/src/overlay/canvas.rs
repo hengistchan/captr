@@ -30,12 +30,71 @@ pub fn build_render_image_owned_bgra(bgra: Vec<u8>, phys_size: PhysicalSize) -> 
     Arc::new(RenderImage::new(frames))
 }
 
+/// Safe upper bound per edge for a single GPUI Metal Texture Atlas image tile
+/// (GPUI's Metal polychrome atlas page is 4096×4096; keeping tiles <= 3840px
+/// prevents `ERROR : allocating atlas tile` on tall scroll captures or 5K/6K pins).
+pub const MAX_GPU_ATLAS_DIM: u32 = 3_840;
+
 /// Converts a tightly packed **RGBA8** buffer into a BGRA [`RenderImage`] ready
 /// for Metal upload. Designed for background-thread use (Smart Pins, blur
 /// previews, and offscreen tests).
 #[must_use]
 pub fn build_render_image(rgba: &[u8], phys_size: PhysicalSize) -> Arc<RenderImage> {
     build_render_image_owned_bgra(rgba_to_bgra(rgba), phys_size)
+}
+
+/// Like [`build_render_image`], but proportionally downsamples the GPU display
+/// texture when either dimension exceeds `max_dim` so tall scroll captures or
+/// 5K/6K pins never exceed GPUI's Metal Texture Atlas page limit.
+///
+/// Callers should still retain the original full-resolution RGBA buffer for
+/// lossless Save, Copy, and OCR.
+#[must_use]
+pub fn build_render_image_bounded(
+    rgba: &[u8],
+    phys_size: PhysicalSize,
+    max_dim: u32,
+) -> Arc<RenderImage> {
+    let limit = max_dim.max(64);
+    if phys_size.width <= limit && phys_size.height <= limit {
+        return build_render_image(rgba, phys_size);
+    }
+    let scale = (f64::from(limit) / f64::from(phys_size.width.max(phys_size.height))).min(1.0);
+    let dst_w = ((f64::from(phys_size.width) * scale).round() as u32).clamp(1, limit);
+    let dst_h = ((f64::from(phys_size.height) * scale).round() as u32).clamp(1, limit);
+    if let Some(src) = RgbaImage::from_raw(phys_size.width, phys_size.height, rgba.to_vec()) {
+        let resized =
+            image::imageops::resize(&src, dst_w, dst_h, image::imageops::FilterType::Triangle);
+        let raw = resized.into_raw();
+        return build_render_image(&raw, PhysicalSize::new(dst_w, dst_h));
+    }
+    build_render_image(rgba, phys_size)
+}
+
+/// Returns `Some(bounded_bgra_render_image)` only when `phys_size` exceeds
+/// `max_dim` (e.g. 5K Studio Display / 6K Pro Display XDR), so normal displays
+/// incur zero extra allocation while 5K/6K displays stay safely within GPUI's
+/// 4096×4096 Metal Texture Atlas page limit.
+#[must_use]
+pub fn build_render_image_bounded_bgra(
+    bgra: &[u8],
+    phys_size: PhysicalSize,
+    max_dim: u32,
+) -> Option<Arc<RenderImage>> {
+    let limit = max_dim.max(64);
+    if phys_size.width <= limit && phys_size.height <= limit {
+        return None;
+    }
+    let scale = (f64::from(limit) / f64::from(phys_size.width.max(phys_size.height))).min(1.0);
+    let dst_w = ((f64::from(phys_size.width) * scale).round() as u32).clamp(1, limit);
+    let dst_h = ((f64::from(phys_size.height) * scale).round() as u32).clamp(1, limit);
+    let src = RgbaImage::from_raw(phys_size.width, phys_size.height, bgra.to_vec())?;
+    let resized =
+        image::imageops::resize(&src, dst_w, dst_h, image::imageops::FilterType::Triangle);
+    Some(build_render_image_owned_bgra(
+        resized.into_raw(),
+        PhysicalSize::new(dst_w, dst_h),
+    ))
 }
 
 /// Paints the unified dimmed overlay inside `selection` outside all

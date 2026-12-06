@@ -381,7 +381,12 @@ pub(crate) fn excluding_windows_for_pid(
             if let Some(app) = win.owningApplication()
                 && app.processID() == pid
             {
-                excluded.push(win);
+                let is_recording_effects = win.title().is_some_and(|t| {
+                    t.to_string() == crate::macos::overlay::RECORDING_EFFECTS_WINDOW_TITLE
+                });
+                if !is_recording_effects {
+                    excluded.push(win);
+                }
             }
         }
         let refs: Vec<&SCWindow> = excluded.iter().map(Retained::as_ref).collect();

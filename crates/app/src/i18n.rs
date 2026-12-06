@@ -149,6 +149,22 @@ pub struct Strings {
     pub rec_discard: &'static str,
     pub rec_copy_file: &'static str,
     pub rec_save_local: &'static str,
+    pub rec_click_highlight: &'static str,
+    pub rec_keystrokes: &'static str,
+    pub rec_keystrokes_denied: &'static str,
+    pub rec_trimming: &'static str,
+    pub rec_trim_reset: &'static str,
+
+    // Launch at Login & Updates
+    pub launch_at_login: &'static str,
+    pub launch_at_login_desc: &'static str,
+    pub updates_label: &'static str,
+    pub btn_check_updates: &'static str,
+    pub updates_checking: &'static str,
+    pub updates_up_to_date: &'static str,
+    pub btn_copy_brew: &'static str,
+    pub btn_open_release: &'static str,
+    pub updates_brew_copied: &'static str,
 }
 
 const EN: Strings = Strings {
@@ -277,6 +293,21 @@ const EN: Strings = Strings {
     rec_discard: "Discard",
     rec_copy_file: "Copy to Clipboard",
     rec_save_local: "Save to Disk",
+    rec_click_highlight: "Clicks",
+    rec_keystrokes: "Keys",
+    rec_keystrokes_denied: "Grant Accessibility permission in System Settings for Keystroke HUD",
+    rec_trimming: "Trimming…",
+    rec_trim_reset: "Reset Trim",
+
+    launch_at_login: "Launch at Login",
+    launch_at_login_desc: "Start Captr automatically in the menu bar when you log in",
+    updates_label: "Updates",
+    btn_check_updates: "Check for Updates",
+    updates_checking: "Checking…",
+    updates_up_to_date: "You're up to date",
+    btn_copy_brew: "Copy brew upgrade",
+    btn_open_release: "Release Page",
+    updates_brew_copied: "Copied `brew upgrade --cask captr`",
 };
 
 const ZH_CN: Strings = Strings {
@@ -405,6 +436,21 @@ const ZH_CN: Strings = Strings {
     rec_discard: "丢弃",
     rec_copy_file: "复制到剪贴板",
     rec_save_local: "保存到本地",
+    rec_click_highlight: "点击高亮",
+    rec_keystrokes: "按键回显",
+    rec_keystrokes_denied: "请在系统设置中授予辅助功能权限以启用按键回显",
+    rec_trimming: "正在裁剪…",
+    rec_trim_reset: "重置裁剪",
+
+    launch_at_login: "登录时启动",
+    launch_at_login_desc: "开机登录后自动在菜单栏启动 Captr",
+    updates_label: "软件更新",
+    btn_check_updates: "检查更新",
+    updates_checking: "正在检查…",
+    updates_up_to_date: "已是最新版本",
+    btn_copy_brew: "复制 brew 升级命令",
+    btn_open_release: "打开发布页",
+    updates_brew_copied: "已复制 `brew upgrade --cask captr`",
 };
 
 /// Returns the static localized [`Strings`] table for `lang`.

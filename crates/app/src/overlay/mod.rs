@@ -54,9 +54,10 @@ use gpui_kit::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use self::canvas::{
-    build_loupe_render_image, build_render_image, build_render_image_owned_bgra, pack_rgba,
-    paint_annotations, paint_dimmed_mask_and_guides, paint_ocr_layer,
-    paint_selected_annotation_overlay, paint_spotlight_cutouts,
+    MAX_GPU_ATLAS_DIM, build_loupe_render_image, build_render_image_bounded,
+    build_render_image_bounded_bgra, build_render_image_owned_bgra, pack_rgba, paint_annotations,
+    paint_dimmed_mask_and_guides, paint_ocr_layer, paint_selected_annotation_overlay,
+    paint_spotlight_cutouts,
 };
 use self::registry::OverlayWindowRegistry;
 use self::toast::OverlayToastView;
@@ -285,6 +286,10 @@ pub struct CaptureOverlayView {
     /// rendering, pixel sampling, loupe extraction, and selection export.
     /// Set to `None` while the window is hidden in the reusable overlay pool.
     render_image: Option<Arc<RenderImage>>,
+    /// Optional GPU-bounded backdrop (`<= 3840px` per edge) used only on 5K/6K
+    /// displays so GPUI's Metal Texture Atlas never overflows while `render_image`
+    /// keeps 100% lossless full-resolution BGRA8 pixels for export/loupe/OCR.
+    display_backdrop: Option<Arc<RenderImage>>,
     window_snapshot: Arc<WindowSnapshot>,
     services: PlatformServices,
     own_pid: i32,
@@ -379,12 +384,17 @@ impl CaptureOverlayView {
         let toolbar_view = cx.new(|_| OverlayToolbarView::new(parent_weak));
         let toast_view = cx.new(|_| OverlayToastView::new(surface_theme, safe_area_top as f32));
 
+        let display_backdrop = render_image
+            .as_bytes(0)
+            .and_then(|bgra| build_render_image_bounded_bgra(bgra, frame_size, MAX_GPU_ATLAS_DIM));
+
         Self {
             mode: OverlayMode::Screenshot,
             recording_options: RecordingOptions::default(),
             display,
             frame_size,
             render_image: Some(render_image),
+            display_backdrop,
             window_snapshot,
             services,
             own_pid: std::process::id() as i32,
@@ -468,6 +478,9 @@ impl CaptureOverlayView {
         self.toolbar_config = Arc::new(cfg.toolbar.clone());
         self.display = display;
         self.frame_size = frame_size;
+        self.display_backdrop = render_image
+            .as_bytes(0)
+            .and_then(|bgra| build_render_image_bounded_bgra(bgra, frame_size, MAX_GPU_ATLAS_DIM));
         self.render_image = Some(render_image);
         self.window_snapshot = window_snapshot;
         self.session = CaptureSessionState::new(display);
@@ -498,6 +511,9 @@ impl CaptureOverlayView {
     ) {
         if let Some(old) = self.render_image.take() {
             let _ = window.drop_image(old);
+        }
+        if let Some(old_disp) = self.display_backdrop.take() {
+            let _ = window.drop_image(old_disp);
         }
         if let Some((_, old_blur)) = self.blur_preview.take() {
             let _ = window.drop_image(old_blur);
@@ -1116,6 +1132,26 @@ impl CaptureOverlayView {
         cx.notify();
     }
 
+    pub(super) fn toggle_recording_click_highlight(&mut self, cx: &mut Context<Self>) {
+        self.recording_options.show_click_highlight = !self.recording_options.show_click_highlight;
+        cx.notify();
+    }
+
+    pub(super) fn toggle_recording_keystrokes(&mut self, cx: &mut Context<Self>) {
+        if self.recording_options.show_keystrokes {
+            self.recording_options.show_keystrokes = false;
+            cx.notify();
+            return;
+        }
+        if self.services.permissions.accessibility_status() != PermissionStatus::Granted {
+            let _ = self.services.permissions.request_accessibility();
+            self.show_toast(strings(self.session_lang).rec_keystrokes_denied, cx);
+            return;
+        }
+        self.recording_options.show_keystrokes = true;
+        cx.notify();
+    }
+
     pub(super) fn toggle_recording_mic(&mut self, cx: &mut Context<Self>) {
         if self.recording_options.audio.capture_microphone {
             self.recording_options.audio.capture_microphone = false;
@@ -1476,7 +1512,8 @@ impl CaptureOverlayView {
                         scale_factor,
                         &annotations,
                     );
-                    let render_image = build_render_image(&cropped.rgba, cropped.size);
+                    let render_image =
+                        build_render_image_bounded(&cropped.rgba, cropped.size, MAX_GPU_ATLAS_DIM);
                     Some((cropped.rgba, cropped.size, render_image))
                 })
                 .await;
@@ -2648,13 +2685,14 @@ impl Render for CaptureOverlayView {
             .h(px(display_h))
             .overflow_hidden()
             .cursor(cursor_style);
+        let paint_backdrop = self.display_backdrop.clone().unwrap_or(backdrop_image);
         root = root
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_key_down(cx.listener(Self::on_key_down))
             .child(
-                img(backdrop_image)
+                img(paint_backdrop)
                     .absolute()
                     .inset_0()
                     .w(px(display_w))

@@ -10,7 +10,7 @@ members = [
 version = "0.0.4"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/captr-app/captr"
+repository = "https://github.com/hengistchan/captr"
 authors = ["Captr Contributors"]
 rust-version = "1.100"
 
@@ -42,6 +42,7 @@ objc2-app-kit = { version = "0.3", features = [
     "NSButton",
     "NSColor",
     "NSControl",
+    "NSEvent",
     "NSFont",
     "NSGraphics",
     "NSGraphicsContext",
@@ -96,14 +97,16 @@ objc2-foundation = { version = "0.3", features = [
 ] }
 objc2-av-foundation = { version = "0.3.2", features = [
     "AVAsset",
+    "AVAssetExportSession",
     "AVAssetImageGenerator",
     "AVCaptureDevice",
     "AVMediaFormat",
     "AVVideoSettings",
+    "block2",
     "objc2-core-graphics",
     "objc2-core-media",
 ] }
-objc2-core-media = { version = "0.3.2", features = ["CMSampleBuffer", "CMTime"] }
+objc2-core-media = { version = "0.3.2", features = ["CMSampleBuffer", "CMTime", "CMTimeRange"] }
 objc2-core-video = { version = "0.3.2", features = ["CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer"] }
 objc2-screen-capture-kit = "0.3.2"
 objc2-vision = "0.3.2"

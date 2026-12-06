@@ -10,8 +10,9 @@ use captr_core::settings::{CaptureHotkeyPreset, RecordHotkeyPreset, ResolvedLang
 
 use crate::error::PlatformError;
 use crate::traits::{
-    ClipboardProvider, OcrEngine, PermissionChecker, ScreenCapturer, ScreenRecorder,
-    TextRasterizer, UiElementDetector, WindowDetector, WindowOverlayExt,
+    ClipboardProvider, InputActivityMonitor, LaunchAtLoginProvider, OcrEngine, PermissionChecker,
+    ScreenCapturer, ScreenRecorder, TextRasterizer, UiElementDetector, WindowDetector,
+    WindowOverlayExt,
 };
 
 /// High-level events pushed immediately by native OS hotkey and tray callbacks.
@@ -25,6 +26,8 @@ pub enum ShellEvent {
     CancelCapture,
     /// Tray "Preferences" item clicked.
     OpenPreferences,
+    /// Tray "Check for Updates…" item clicked.
+    CheckForUpdates,
     /// Tray "Quit" item clicked.
     Quit,
 }
@@ -57,6 +60,10 @@ pub struct PlatformServices {
     pub overlay: Arc<dyn WindowOverlayExt>,
     /// Progressive OS privacy permission checker.
     pub permissions: Arc<dyn PermissionChecker>,
+    /// Launch-at-login registration provider (e.g. macOS `SMAppService`).
+    pub launch_at_login: Arc<dyn LaunchAtLoginProvider>,
+    /// Global click & keystroke monitor for screen recording presentation overlays.
+    pub input_monitor: Arc<dyn InputActivityMonitor>,
 }
 
 /// Constructs the default [`PlatformServices`] implementation for the current OS.
@@ -75,6 +82,8 @@ pub fn default_services() -> Result<PlatformServices, PlatformError> {
             clipboard: Arc::new(crate::macos::MacClipboardProvider),
             overlay: Arc::new(crate::macos::MacWindowOverlayExt),
             permissions: Arc::new(crate::macos::MacPermissionChecker),
+            launch_at_login: Arc::new(crate::macos::MacLaunchAtLoginProvider),
+            input_monitor: Arc::new(crate::macos::MacInputActivityMonitor),
         })
     }
 

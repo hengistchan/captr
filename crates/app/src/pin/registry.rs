@@ -76,9 +76,12 @@ impl PinWindowRegistry {
             if let Some(raw) = entry.raw {
                 let _ = overlay_ext.dismiss_window(raw);
             }
-            let _ = entry
-                .window
-                .update(cx, |_, window, _| window.remove_window());
+            let _ = entry.window.update(cx, |root, window, cx| {
+                if let Ok(pin) = root.downcast::<SmartPinView>() {
+                    pin.update(cx, |view, _| view.evict_gpu_images(window));
+                }
+                window.remove_window();
+            });
         }
     }
 }

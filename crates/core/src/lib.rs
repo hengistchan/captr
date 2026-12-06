@@ -15,4 +15,5 @@ pub mod recording;
 pub mod scroll;
 pub mod selection;
 pub mod settings;
+pub mod update;
 pub mod window;

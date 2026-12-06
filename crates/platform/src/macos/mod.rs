@@ -11,6 +11,8 @@
 pub mod accessibility;
 pub mod capture;
 pub mod clipboard;
+pub mod input_monitor;
+pub mod login_item;
 pub mod ocr;
 pub mod overlay;
 pub mod permissions;
@@ -22,6 +24,8 @@ pub mod windows;
 pub use accessibility::MacUiElementDetector;
 pub use capture::MacScreenCapturer;
 pub use clipboard::MacClipboardProvider;
+pub use input_monitor::MacInputActivityMonitor;
+pub use login_item::MacLaunchAtLoginProvider;
 pub use ocr::MacVisionOcrEngine;
 pub use overlay::MacWindowOverlayExt;
 pub use permissions::MacPermissionChecker;
@@ -88,6 +92,7 @@ struct LiveCaptureHotkey {
     capture_menu_item: MenuItem,
     record_menu_item: MenuItem,
     preferences_item: MenuItem,
+    update_item: MenuItem,
     quit_item: MenuItem,
 }
 
@@ -95,18 +100,20 @@ fn tray_labels(
     lang: ResolvedLanguage,
     preset: CaptureHotkeyPreset,
     record_preset: RecordHotkeyPreset,
-) -> (String, String, &'static str, &'static str) {
+) -> (String, String, &'static str, &'static str, &'static str) {
     match lang {
         ResolvedLanguage::En => (
             format!("Capture Area ({})", preset.display_label()),
             format!("Record Screen ({})", record_preset.display_label()),
             "Preferences…",
+            "Check for Updates…",
             "Quit Captr",
         ),
         ResolvedLanguage::ZhCn => (
             format!("截取区域 ({})", preset.display_label()),
             format!("录制屏幕 ({})", record_preset.display_label()),
             "偏好设置…",
+            "检查更新…",
             "退出 Captr",
         ),
     }
@@ -179,7 +186,7 @@ pub(crate) fn set_capture_hotkey(preset: CaptureHotkeyPreset) -> Result<(), Plat
         live.current = next;
         live.current_preset = preset;
         ACTIVE_CAPTURE_HOTKEY_ID.store(next.id(), Ordering::Release);
-        let (capture_text, _, _, _) =
+        let (capture_text, _, _, _, _) =
             tray_labels(live.current_lang, preset, live.current_record_preset);
         live.capture_menu_item.set_text(capture_text);
         tracing::info!(
@@ -213,7 +220,7 @@ pub(crate) fn set_record_hotkey(preset: RecordHotkeyPreset) -> Result<(), Platfo
         live.current_record = next;
         live.current_record_preset = preset;
         ACTIVE_RECORD_HOTKEY_ID.store(next.id(), Ordering::Release);
-        let (_, record_text, _, _) = tray_labels(live.current_lang, live.current_preset, preset);
+        let (_, record_text, _, _, _) = tray_labels(live.current_lang, live.current_preset, preset);
         live.record_menu_item.set_text(record_text);
         tracing::info!(
             hotkey = preset.display_label(),
@@ -234,11 +241,12 @@ pub(crate) fn set_shell_language(lang: ResolvedLanguage) -> Result<(), PlatformE
             return Ok(());
         };
         live.current_lang = lang;
-        let (capture_text, record_text, prefs_text, quit_text) =
+        let (capture_text, record_text, prefs_text, update_text, quit_text) =
             tray_labels(lang, live.current_preset, live.current_record_preset);
         live.capture_menu_item.set_text(capture_text);
         live.record_menu_item.set_text(record_text);
         live.preferences_item.set_text(prefs_text);
+        live.update_item.set_text(update_text);
         live.quit_item.set_text(quit_text);
         Ok(())
     })
@@ -332,6 +340,7 @@ pub fn init_macos_shell(
     let capture_menu_item = tray.capture_item.clone();
     let record_menu_item = tray.record_item.clone();
     let preferences_item = tray.preferences_item.clone();
+    let update_item = tray.update_item.clone();
     let quit_item = tray.quit_item.clone();
     LIVE_CAPTURE_HOTKEY.with(|cell| {
         *cell.borrow_mut() = Some(LiveCaptureHotkey {
@@ -344,6 +353,7 @@ pub fn init_macos_shell(
             capture_menu_item,
             record_menu_item,
             preferences_item,
+            update_item,
             quit_item,
         });
     });
@@ -369,6 +379,7 @@ pub fn init_macos_shell(
     let capture_id = tray.capture_id.clone();
     let record_id = tray.record_id.clone();
     let preferences_id = tray.preferences_id.clone();
+    let update_id = tray.update_id.clone();
     let quit_id = tray.quit_id.clone();
     MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
         if event.id == capture_id {
@@ -377,6 +388,8 @@ pub fn init_macos_shell(
             on_event(ShellEvent::RecordScreen);
         } else if event.id == preferences_id {
             on_event(ShellEvent::OpenPreferences);
+        } else if event.id == update_id {
+            on_event(ShellEvent::CheckForUpdates);
         } else if event.id == quit_id {
             on_event(ShellEvent::Quit);
         }
@@ -531,10 +544,12 @@ pub struct MacTrayManager {
     capture_item: MenuItem,
     record_item: MenuItem,
     preferences_item: MenuItem,
+    update_item: MenuItem,
     quit_item: MenuItem,
     capture_id: MenuId,
     record_id: MenuId,
     preferences_id: MenuId,
+    update_id: MenuId,
     quit_id: MenuId,
 }
 
@@ -555,25 +570,28 @@ impl MacTrayManager {
     ) -> Result<Self, PlatformError> {
         let mtm = MainThreadMarker::new().ok_or(PlatformError::NotMainThread)?;
 
-        let (capture_text, record_text, prefs_text, quit_text) =
+        let (capture_text, record_text, prefs_text, update_text, quit_text) =
             tray_labels(initial_language, initial_hotkey, initial_record_hotkey);
 
         let menu = Menu::new();
         let capture_item = MenuItem::new(capture_text, true, None);
         let record_item = MenuItem::new(record_text, true, None);
         let preferences_item = MenuItem::new(prefs_text, true, None);
+        let update_item = MenuItem::new(update_text, true, None);
         let separator = PredefinedMenuItem::separator();
         let quit_item = MenuItem::new(quit_text, true, None);
 
         let capture_id = capture_item.id().clone();
         let record_id = record_item.id().clone();
         let preferences_id = preferences_item.id().clone();
+        let update_id = update_item.id().clone();
         let quit_id = quit_item.id().clone();
 
         menu.append_items(&[
             &capture_item,
             &record_item,
             &preferences_item,
+            &update_item,
             &separator,
             &quit_item,
         ])
@@ -616,10 +634,12 @@ impl MacTrayManager {
             capture_item,
             record_item,
             preferences_item,
+            update_item,
             quit_item,
             capture_id,
             record_id,
             preferences_id,
+            update_id,
             quit_id,
         })
     }

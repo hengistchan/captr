@@ -1,6 +1,7 @@
 //! Cross-platform OS capability traits and DTOs.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use captr_core::annotation::AnnotationShape;
 use captr_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalRect, PhysicalSize};
@@ -288,6 +289,12 @@ pub enum OverlayWindowMode {
         /// Exact global logical bounds of the guide border window.
         bounds: LogicalRect,
     },
+    /// Borderless, click-through floating presentation overlay (click ripples +
+    /// Keystroke HUD) that is intentionally **included** in Screen Recording output.
+    RecordingEffects {
+        /// Exact global logical bounds of the recording region.
+        bounds: LogicalRect,
+    },
 }
 
 /// Configures native OS window attributes (window level, Spaces behavior,
@@ -432,4 +439,48 @@ pub trait PermissionChecker: Send + Sync {
     fn request_microphone(&self) -> Result<(), PlatformError> {
         Ok(())
     }
+}
+
+/// Manages OS "Launch at Login" registration (e.g. macOS `SMAppService`).
+pub trait LaunchAtLoginProvider: Send + Sync {
+    /// Returns `true` if Captr is currently registered to launch at login.
+    fn is_enabled(&self) -> bool;
+
+    /// Enables or disables Launch at Login registration.
+    fn set_enabled(&self, enabled: bool) -> Result<(), PlatformError>;
+}
+
+/// Global user input event emitted while a screen recording presentation
+/// overlay (click highlight ripples / Keystroke HUD) is active.
+#[derive(Debug, Clone)]
+pub enum InputActivityEvent {
+    /// Global mouse button press in top-left global logical screen coordinates.
+    MouseDown {
+        /// Global X coordinate in logical points (top-left origin).
+        global_x: f64,
+        /// Global Y coordinate in logical points (top-left origin).
+        global_y: f64,
+        /// `true` for secondary (right) click.
+        is_right: bool,
+    },
+    /// Global key press formatted for HUD display (e.g. `"⌘C"`, `"Space"`, `"↩"`).
+    KeyDown {
+        /// Display-ready key/shortcut badge text.
+        label: String,
+    },
+}
+
+/// Opaque RAII guard that stops global input monitoring when dropped.
+pub trait InputMonitorGuard: Send {}
+
+/// Monitors global mouse clicks and keystrokes during screen recording.
+pub trait InputActivityMonitor: Send + Sync {
+    /// Starts monitoring the requested input classes, invoking `on_event` on
+    /// each event until the returned guard is dropped.
+    fn start(
+        &self,
+        capture_clicks: bool,
+        capture_keys: bool,
+        on_event: Arc<dyn Fn(InputActivityEvent) + Send + Sync>,
+    ) -> Result<Box<dyn InputMonitorGuard>, PlatformError>;
 }

@@ -694,7 +694,7 @@ pub fn render_recording_setup_bar(
     let audio = options.effective_audio();
     let supports_audio = options.format.supports_audio();
     let bar_h = f64::from(metrics::CAPSULE_BTN_SIZE + metrics::CAPSULE_PAD * 2.0 + 2.0);
-    let est_w = if supports_audio { 490.0 } else { 268.0 };
+    let est_w = if supports_audio { 616.0 } else { 392.0 };
     let layout = compute_toolbar_layout_with_insets(
         selection,
         display_size,
@@ -818,6 +818,29 @@ pub fn render_recording_setup_bar(
     }
 
     capsule = capsule
+        .child(
+            div()
+                .w(px(1.0))
+                .h(px(16.0))
+                .mx(px(2.0))
+                .bg(rgba(theme.divider)),
+        )
+        .child(pill_btn(
+            "rec-clicks",
+            t.rec_click_highlight.to_string(),
+            options.show_click_highlight,
+            Box::new(cx.listener(|this, _, _, cx| {
+                this.toggle_recording_click_highlight(cx);
+            })),
+        ))
+        .child(pill_btn(
+            "rec-keys",
+            t.rec_keystrokes.to_string(),
+            options.show_keystrokes,
+            Box::new(cx.listener(|this, _, _, cx| {
+                this.toggle_recording_keystrokes(cx);
+            })),
+        ))
         .child(
             div()
                 .w(px(1.0))

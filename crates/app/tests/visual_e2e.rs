@@ -15,7 +15,8 @@ use captr_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, LogicalSize, Ph
 use captr_core::settings::{AppSettings, LanguagePreference, ResolvedLanguage};
 use captr_core::window::{WindowInfo, WindowSnapshot};
 use captr_platform::{
-    ActiveRecording, CapturedFrame, ClipboardProvider, OcrBlock, OcrEngine, OverlayWindowMode,
+    ActiveRecording, CapturedFrame, ClipboardProvider, InputActivityEvent, InputActivityMonitor,
+    InputMonitorGuard, LaunchAtLoginProvider, OcrBlock, OcrEngine, OverlayWindowMode,
     PermissionChecker, PermissionStatus, PlatformError, PlatformServices, RecordingRequest,
     ScreenCapturer, ScreenRecorder, TextRasterizer, UiElementDetector, WindowDetector,
     WindowOverlayExt, save_rgba_as_png,
@@ -170,6 +171,29 @@ fn mock_services() -> (PlatformServices, Arc<MockClipboard>) {
     (services, clipboard)
 }
 
+struct NoopInputGuard;
+impl InputMonitorGuard for NoopInputGuard {}
+
+impl LaunchAtLoginProvider for NoopPlatform {
+    fn is_enabled(&self) -> bool {
+        false
+    }
+    fn set_enabled(&self, _enabled: bool) -> Result<(), PlatformError> {
+        Ok(())
+    }
+}
+
+impl InputActivityMonitor for NoopPlatform {
+    fn start(
+        &self,
+        _capture_clicks: bool,
+        _capture_keys: bool,
+        _on_event: Arc<dyn Fn(InputActivityEvent) + Send + Sync>,
+    ) -> Result<Box<dyn InputMonitorGuard>, PlatformError> {
+        Ok(Box::new(NoopInputGuard))
+    }
+}
+
 fn mock_services_with_recorder() -> (PlatformServices, Arc<MockClipboard>, Arc<MockRecorder>) {
     let clipboard = Arc::new(MockClipboard::default());
     let recorder = Arc::new(MockRecorder::default());
@@ -183,7 +207,9 @@ fn mock_services_with_recorder() -> (PlatformServices, Arc<MockClipboard>, Arc<M
         text_rasterizer: noop.clone(),
         clipboard: clipboard.clone(),
         overlay: noop.clone(),
-        permissions: noop,
+        permissions: noop.clone(),
+        launch_at_login: noop.clone(),
+        input_monitor: noop,
     };
     (services, clipboard, recorder)
 }

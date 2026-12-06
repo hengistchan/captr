@@ -70,6 +70,7 @@ pub struct SmartPinView {
     focus_handle: FocusHandle,
     status_toast: Option<String>,
     toast_seq: u64,
+    gpu_images_evicted: bool,
 }
 
 impl Drop for SmartPinView {
@@ -97,11 +98,22 @@ impl SmartPinView {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+        let weak_self = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = weak_self.update(cx, |pin, _| pin.evict_gpu_images(window));
+            true
+        });
 
         if phys_size.width >= 256 && phys_size.height >= 256 {
             let rgba_bg = Arc::clone(&rgba);
-            let dst =
-                PhysicalSize::new((phys_size.width / 2).max(1), (phys_size.height / 2).max(1));
+            let max_mip = crate::overlay::canvas::MAX_GPU_ATLAS_DIM / 2;
+            let raw_w = (phys_size.width / 2).max(1);
+            let raw_h = (phys_size.height / 2).max(1);
+            let mip_scale = (f64::from(max_mip) / f64::from(raw_w.max(raw_h))).min(1.0);
+            let dst = PhysicalSize::new(
+                ((f64::from(raw_w) * mip_scale).round() as u32).clamp(1, max_mip),
+                ((f64::from(raw_h) * mip_scale).round() as u32).clamp(1, max_mip),
+            );
             cx.spawn(async move |this, cx| {
                 let mip = cx
                     .background_executor()
@@ -150,6 +162,20 @@ impl SmartPinView {
             focus_handle,
             status_toast: None,
             toast_seq: 0,
+            gpu_images_evicted: false,
+        }
+    }
+
+    /// Explicitly evicts both full-resolution and half-resolution Smart Pin
+    /// textures from GPUI's Metal Texture Atlas before the window closes.
+    pub fn evict_gpu_images(&mut self, window: &mut Window) {
+        if self.gpu_images_evicted {
+            return;
+        }
+        self.gpu_images_evicted = true;
+        let _ = window.drop_image(Arc::clone(&self.render_image));
+        if let Some(half) = self.half_render_image.take() {
+            let _ = window.drop_image(half);
         }
     }
 

@@ -17,6 +17,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-core-linux
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy captr-core
@@ -40,6 +43,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-workspace-macos
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy workspace

@@ -121,7 +121,10 @@ impl PermissionChecker for MacPermissionChecker {
             unsafe {
                 AVCaptureDevice::requestAccessForMediaType_completionHandler(media_type, &block);
             }
-            if rx.recv().unwrap_or(false) {
+            if rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .unwrap_or(false)
+            {
                 return Ok(());
             }
             return Err(PlatformError::PermissionDenied("Microphone"));

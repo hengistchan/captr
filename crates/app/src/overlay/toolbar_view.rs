@@ -208,6 +208,12 @@ impl OverlayToolbarView {
     pub(super) fn toggle_recording_mic(&mut self, cx: &mut Context<Self>) {
         self.with_parent(cx, |o, cx| o.toggle_recording_mic(cx));
     }
+    pub(super) fn toggle_recording_click_highlight(&mut self, cx: &mut Context<Self>) {
+        self.with_parent(cx, |o, cx| o.toggle_recording_click_highlight(cx));
+    }
+    pub(super) fn toggle_recording_keystrokes(&mut self, cx: &mut Context<Self>) {
+        self.with_parent(cx, |o, cx| o.toggle_recording_keystrokes(cx));
+    }
     pub(super) fn start_recording_and_close(&mut self, cx: &mut Context<Self>) {
         self.with_parent(cx, |o, cx| o.start_recording_and_close(cx));
     }

@@ -8,7 +8,11 @@ use objc2_app_kit::{
     NSStatusWindowLevel, NSView, NSWindowAnimationBehavior, NSWindowCollectionBehavior,
     NSWindowStyleMask,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+
+/// Title assigned to the click-through presentation overlay window so
+/// `ScreenCaptureKit` includes click highlights & keystrokes in recordings.
+pub(crate) const RECORDING_EFFECTS_WINDOW_TITLE: &str = "CaptrRecordingEffects";
 use raw_window_handle::RawWindowHandle;
 
 use crate::error::PlatformError;
@@ -37,7 +41,9 @@ impl WindowOverlayExt for MacWindowOverlayExt {
 
         let clear = NSColor::clearColor();
         let desired_mask = match mode {
-            OverlayWindowMode::CaptureOverlay { .. } | OverlayWindowMode::ScrollGuide { .. } => {
+            OverlayWindowMode::CaptureOverlay { .. }
+            | OverlayWindowMode::ScrollGuide { .. }
+            | OverlayWindowMode::RecordingEffects { .. } => {
                 // Preserve `NonactivatingPanel` on GPUI's `NSPanel` so interacting with
                 // the capture overlay never activates Captr or steals Space/app focus
                 // from underlying apps on other monitors.
@@ -158,7 +164,12 @@ impl WindowOverlayExt for MacWindowOverlayExt {
                     window.orderFrontRegardless();
                 }
             }
-            OverlayWindowMode::ScrollGuide { bounds } => {
+            OverlayWindowMode::ScrollGuide { bounds }
+            | OverlayWindowMode::RecordingEffects { bounds } => {
+                if matches!(mode, OverlayWindowMode::RecordingEffects { .. }) {
+                    let title = NSString::from_str(RECORDING_EFFECTS_WINDOW_TITLE);
+                    window.setTitle(&title);
+                }
                 window.setHasShadow(false);
                 window.setHidesOnDeactivate(false);
                 window.setAnimationBehavior(NSWindowAnimationBehavior::None);

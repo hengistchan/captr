@@ -127,7 +127,12 @@ impl ScreenRecorder for MacScreenRecorder {
             ));
         }
         if let Some(parent) = request.output_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent).map_err(|e| {
+                PlatformError::Backend(format!(
+                    "failed to create recording directory {}: {e}",
+                    parent.display()
+                ))
+            })?;
         }
 
         let displays = self.capturer.list_displays()?;
@@ -333,12 +338,14 @@ impl MacMp4Recording {
         let _ = stop_rx.recv_timeout(Duration::from_secs(3));
         // Wait for `SCRecordingOutputDelegate::recordingOutputDidFinishRecording:`
         // so the MP4 moov atom is completely flushed to disk.
-        match self.finished_rx.recv_timeout(Duration::from_secs(5)) {
+        match self.finished_rx.recv_timeout(Duration::from_secs(20)) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(msg)) => Err(PlatformError::Backend(format!(
                 "MP4 recording failed to finalize: {msg}"
             ))),
-            Err(_) => Ok(()),
+            Err(_) => Err(PlatformError::Backend(
+                "MP4 recording timed out while flushing moov atom to disk".to_string(),
+            )),
         }
     }
 }
@@ -452,7 +459,7 @@ fn start_gif_recording(
                                 patch.width,
                                 patch.height,
                                 &mut patch.rgba,
-                                6,
+                                10,
                             );
                             f.left = patch.left;
                             f.top = patch.top;
@@ -462,8 +469,12 @@ fn start_gif_recording(
                     }
                 } else {
                     let mut first_rgba = raw.rgba.clone();
-                    let mut f =
-                        gif::Frame::from_rgba_speed(out_w as u16, out_h as u16, &mut first_rgba, 6);
+                    let mut f = gif::Frame::from_rgba_speed(
+                        out_w as u16,
+                        out_h as u16,
+                        &mut first_rgba,
+                        10,
+                    );
                     f.dispose = gif::DisposalMethod::Keep;
                     f
                 };
@@ -663,14 +674,14 @@ fn decode_mp4_preview_stream(
         let generator = AVAssetImageGenerator::assetImageGeneratorWithAsset(asset_ref);
         generator.setAppliesPreferredTrackTransform(true);
         generator.setMaximumSize(CGSize::new(max_dim, max_dim));
-        let zero = CMTime {
-            value: 0,
+        let tolerance = CMTime {
+            value: 60, // ±0.1s at timescale 600 for fast keyframe-assisted preview seeking
             timescale: 600,
             flags: CMTimeFlags::Valid,
             epoch: 0,
         };
-        generator.setRequestedTimeToleranceBefore(zero);
-        generator.setRequestedTimeToleranceAfter(zero);
+        generator.setRequestedTimeToleranceBefore(tolerance);
+        generator.setRequestedTimeToleranceAfter(tolerance);
 
         let target_count = ((duration_secs * 8.0).ceil() as usize).clamp(1, max_frames.max(1));
         let step_secs = if target_count > 1 {
@@ -712,5 +723,281 @@ fn decode_mp4_preview_stream(
             }
         }
         Ok(())
+    }
+}
+
+/// Trims a recorded `.mp4` or `.gif` file to `[start_ms, end_ms]` and writes
+/// the result to `dst_path`.
+///
+/// - **MP4**: Uses `AVAssetExportSession` with `AVAssetExportPresetPassthrough`
+///   for near-instant, lossless remux trimming (falling back to
+///   `AVAssetExportPresetHighestQuality` if needed).
+/// - **GIF**: Composites full canvas frames so delta-encoded GIFs never corrupt
+///   at cut boundaries, then re-encodes frames overlapping `[start_ms, end_ms]`
+///   using `compute_gif_delta_patch`.
+pub fn trim_recording(
+    src_path: &Path,
+    dst_path: &Path,
+    format: RecordingFormat,
+    start_ms: u64,
+    end_ms: u64,
+) -> Result<(), PlatformError> {
+    if end_ms <= start_ms {
+        return Err(PlatformError::Backend(
+            "invalid trim range: end must exceed start".into(),
+        ));
+    }
+    match format {
+        RecordingFormat::Mp4 => trim_mp4(src_path, dst_path, start_ms, end_ms),
+        RecordingFormat::Gif => trim_gif(src_path, dst_path, start_ms, end_ms),
+    }
+}
+
+fn trim_mp4(
+    src_path: &Path,
+    dst_path: &Path,
+    start_ms: u64,
+    end_ms: u64,
+) -> Result<(), PlatformError> {
+    use objc2_av_foundation::{
+        AVAsset, AVAssetExportPresetHighestQuality, AVAssetExportPresetPassthrough,
+        AVAssetExportSession, AVAssetExportSessionStatus, AVFileTypeMPEG4, AVURLAsset,
+    };
+    use objc2_core_media::{CMTime, CMTimeFlags, CMTimeRange};
+
+    if dst_path.exists() {
+        let _ = std::fs::remove_file(dst_path);
+    }
+
+    let src_ns = NSString::from_str(&src_path.to_string_lossy());
+    let src_url = NSURL::fileURLWithPath(&src_ns);
+    let dst_ns = NSString::from_str(&dst_path.to_string_lossy());
+    let dst_url = NSURL::fileURLWithPath(&dst_ns);
+
+    // SAFETY: Standard AVFoundation `AVURLAsset` and `AVAssetExportSession`
+    // usage on a background thread; completion block signals via `sync_channel`.
+    unsafe {
+        let asset = AVURLAsset::URLAssetWithURL_options(&src_url, None);
+        let asset_ref: &AVAsset = &asset;
+
+        let session = AVAssetExportSession::exportSessionWithAsset_presetName(
+            asset_ref,
+            AVAssetExportPresetPassthrough,
+        )
+        .or_else(|| {
+            AVAssetExportSession::exportSessionWithAsset_presetName(
+                asset_ref,
+                AVAssetExportPresetHighestQuality,
+            )
+        })
+        .ok_or_else(|| {
+            PlatformError::Backend("failed to create AVAssetExportSession for MP4 trim".into())
+        })?;
+
+        session.setOutputURL(Some(&dst_url));
+        session.setOutputFileType(AVFileTypeMPEG4);
+        session.setShouldOptimizeForNetworkUse(true);
+
+        let start = CMTime {
+            value: (start_ms as i64) * 600 / 1000,
+            timescale: 600,
+            flags: CMTimeFlags::Valid,
+            epoch: 0,
+        };
+        let duration = CMTime {
+            value: ((end_ms - start_ms) as i64) * 600 / 1000,
+            timescale: 600,
+            flags: CMTimeFlags::Valid,
+            epoch: 0,
+        };
+        session.setTimeRange(CMTimeRange { start, duration });
+
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        let tx_slot = Mutex::new(Some(tx));
+        let block = RcBlock::new(move || {
+            if let Ok(mut guard) = tx_slot.lock()
+                && let Some(sender) = guard.take()
+            {
+                let _ = sender.send(());
+            }
+        });
+        #[allow(deprecated)]
+        session.exportAsynchronouslyWithCompletionHandler(&block);
+
+        rx.recv_timeout(Duration::from_secs(60))
+            .map_err(|_| PlatformError::Backend("MP4 trim export timed out".into()))?;
+
+        let status = session.status();
+        if status == AVAssetExportSessionStatus::Completed {
+            Ok(())
+        } else {
+            let reason = session
+                .error()
+                .map_or_else(|| format!("status {:?}", status), |e| e.to_string());
+            Err(PlatformError::Backend(format!("MP4 trim failed: {reason}")))
+        }
+    }
+}
+
+fn trim_gif(
+    src_path: &Path,
+    dst_path: &Path,
+    start_ms: u64,
+    end_ms: u64,
+) -> Result<(), PlatformError> {
+    let file = File::open(src_path)
+        .map_err(|e| PlatformError::Backend(format!("failed to open GIF for trim: {e}")))?;
+    let mut opts = gif::DecodeOptions::new();
+    opts.set_color_output(gif::ColorOutput::RGBA);
+    let mut decoder = opts
+        .read_info(file)
+        .map_err(|e| PlatformError::Backend(format!("failed to decode GIF header: {e}")))?;
+
+    let w = decoder.width();
+    let h = decoder.height();
+    if w == 0 || h == 0 {
+        return Err(PlatformError::Backend("empty GIF dimensions".into()));
+    }
+
+    let mut canvas = vec![0u8; usize::from(w) * usize::from(h) * 4];
+    let mut kept: Vec<(Vec<u8>, u16)> = Vec::new();
+    let mut cursor_ms = 0u64;
+
+    while let Some(frame) = decoder
+        .read_next_frame()
+        .map_err(|e| PlatformError::Backend(format!("failed to decode GIF frame: {e}")))?
+    {
+        let fw = usize::from(frame.width);
+        let fh = usize::from(frame.height);
+        let fl = usize::from(frame.left);
+        let ft = usize::from(frame.top);
+        for y in 0..fh {
+            let dst_y = ft + y;
+            if dst_y >= usize::from(h) {
+                break;
+            }
+            for x in 0..fw {
+                let dst_x = fl + x;
+                if dst_x >= usize::from(w) {
+                    break;
+                }
+                let src_idx = (y * fw + x) * 4;
+                let dst_idx = (dst_y * usize::from(w) + dst_x) * 4;
+                if frame.buffer[src_idx + 3] > 0 {
+                    canvas[dst_idx..dst_idx + 4]
+                        .copy_from_slice(&frame.buffer[src_idx..src_idx + 4]);
+                }
+            }
+        }
+        let delay_cs = frame.delay.max(2);
+        let frame_dur_ms = u64::from(delay_cs) * 10;
+        let frame_end_ms = cursor_ms + frame_dur_ms;
+        if frame_end_ms > start_ms && cursor_ms < end_ms {
+            kept.push((canvas.clone(), delay_cs));
+        }
+        cursor_ms = frame_end_ms;
+    }
+
+    if kept.is_empty() {
+        return Err(PlatformError::Backend(
+            "no GIF frames remained in selected trim range".into(),
+        ));
+    }
+
+    let out_file = File::create(dst_path)
+        .map_err(|e| PlatformError::Backend(format!("failed to create trimmed GIF: {e}")))?;
+    let mut encoder = gif::Encoder::new(out_file, w, h, &[])
+        .map_err(|e| PlatformError::Backend(format!("failed to create GIF encoder: {e}")))?;
+    encoder
+        .set_repeat(gif::Repeat::Infinite)
+        .map_err(|e| PlatformError::Backend(format!("failed to set GIF repeat: {e}")))?;
+
+    let mut prev_full: Option<Vec<u8>> = None;
+    for (mut rgba, delay_cs) in kept {
+        if let Some(ref prev) = prev_full {
+            let Some(mut patch) =
+                compute_gif_delta_patch(prev, &rgba, u32::from(w), u32::from(h), 4)
+            else {
+                continue;
+            };
+            let mut gframe =
+                gif::Frame::from_rgba_speed(patch.width, patch.height, &mut patch.rgba, 10);
+            gframe.left = patch.left;
+            gframe.top = patch.top;
+            gframe.delay = delay_cs;
+            gframe.dispose = gif::DisposalMethod::Keep;
+            encoder
+                .write_frame(&gframe)
+                .map_err(|e| PlatformError::Backend(format!("failed to write trimmed GIF: {e}")))?;
+            prev_full = Some(rgba);
+        } else {
+            let snapshot = rgba.clone();
+            let mut gframe = gif::Frame::from_rgba_speed(w, h, &mut rgba, 10);
+            gframe.delay = delay_cs;
+            gframe.dispose = gif::DisposalMethod::Keep;
+            encoder
+                .write_frame(&gframe)
+                .map_err(|e| PlatformError::Backend(format!("failed to write trimmed GIF: {e}")))?;
+            prev_full = Some(snapshot);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gif_trim_and_preview_decode_round_trip() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let src = dir.join(format!("captr-test-src-{pid}.gif"));
+        let dst = dir.join(format!("captr-test-dst-{pid}.gif"));
+
+        // Write a 4-frame delta-encoded GIF (each frame 500ms = 50cs, total 2000ms).
+        {
+            let file = File::create(&src).expect("create test gif");
+            let mut enc = gif::Encoder::new(file, 8, 8, &[]).expect("gif encoder");
+            let mut prev: Option<Vec<u8>> = None;
+            for step in 0..4u8 {
+                let mut rgba = vec![40u8; 8 * 8 * 4];
+                for px in rgba.as_chunks_mut::<4>().0 {
+                    px[3] = 255;
+                }
+                // Paint a distinct colored pixel per frame.
+                let i = (usize::from(step) * 8 + usize::from(step)) * 4;
+                rgba[i] = 250;
+                rgba[i + 1] = step * 60;
+                rgba[i + 2] = 20;
+
+                if let Some(ref p) = prev {
+                    let mut patch = compute_gif_delta_patch(p, &rgba, 8, 8, 2).expect("patch");
+                    let mut f =
+                        gif::Frame::from_rgba_speed(patch.width, patch.height, &mut patch.rgba, 10);
+                    f.left = patch.left;
+                    f.top = patch.top;
+                    f.delay = 50;
+                    f.dispose = gif::DisposalMethod::Keep;
+                    enc.write_frame(&f).expect("write delta frame");
+                } else {
+                    let mut first = rgba.clone();
+                    let mut f = gif::Frame::from_rgba_speed(8, 8, &mut first, 10);
+                    f.delay = 50;
+                    f.dispose = gif::DisposalMethod::Keep;
+                    enc.write_frame(&f).expect("write first frame");
+                }
+                prev = Some(rgba);
+            }
+        }
+
+        // Trim middle window [500ms, 1500ms] -> should keep frames 1 and 2 (2 frames).
+        trim_recording(&src, &dst, RecordingFormat::Gif, 500, 1500).expect("trim gif");
+        let frames = load_recording_preview_frames(&dst, 960, 16).expect("decode trimmed gif");
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].size, PhysicalSize::new(8, 8));
+
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&dst);
     }
 }

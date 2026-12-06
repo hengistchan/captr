@@ -79,6 +79,14 @@ fn bootstrap_app(cx: &mut App) {
             .detach();
     }
 
+    // Reap stale recording temp files older than 24h left behind by clipboard
+    // copies so `/tmp` never accumulates unbounded `.mp4`/`.gif` archives.
+    cx.background_executor()
+        .spawn(async move {
+            cleanup_stale_recording_temp_files();
+        })
+        .detach();
+
     cx.spawn(async move |cx| {
         // Wait one brief tick after `applicationDidFinishLaunching` so macOS
         // finishes status-bar layout before inserting `NSStatusItem`, preventing
@@ -137,6 +145,12 @@ fn bootstrap_app(cx: &mut App) {
                     let prefs = prefs_window.clone();
                     let settings = settings.clone();
                     cx.update(|cx| {
+                        // Singleton guard + global stop shortcut: if a recording
+                        // is already running, stop it and open Preview instead of
+                        // starting an overlapping recording session.
+                        if captr_app::recording::stop_active_recording(cx) {
+                            return;
+                        }
                         start_capture_session(
                             services,
                             registry,
@@ -158,6 +172,12 @@ fn bootstrap_app(cx: &mut App) {
                     let settings = settings.clone();
                     let prefs = prefs_window.clone();
                     cx.update(|cx| prefs.open_or_focus(settings, services, cx));
+                }
+                ShellEvent::CheckForUpdates => {
+                    let services = services.clone();
+                    let settings = settings.clone();
+                    let prefs = prefs_window.clone();
+                    cx.update(|cx| prefs.open_and_check_updates(settings, services, cx));
                 }
                 ShellEvent::Quit => {
                     tracing::info!("tray Quit clicked, shutting down Captr");
@@ -406,4 +426,32 @@ fn start_capture_session(
         );
     })
     .detach();
+}
+
+/// Removes stale `captr-recording-*` and `captr-trimmed-*` temp files older
+/// than 24 hours from the OS temp directory (runs once off the main thread on
+/// startup so clipboard-kept recordings never accumulate indefinitely).
+fn cleanup_stale_recording_temp_files() {
+    let max_age = Duration::from_secs(24 * 60 * 60);
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("captr-recording-") && !name_str.starts_with("captr-trimmed-") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if let Ok(modified) = meta.modified()
+            && now.duration_since(modified).unwrap_or_default() >= max_age
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }

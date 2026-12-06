@@ -9,7 +9,9 @@ use captr_core::settings::{
     AppSettings, CaptureHotkeyPreset, LanguagePreference, RecordHotkeyPreset, ResolvedLanguage,
     SaveLocation, ThemePreference, ToolbarToolId,
 };
-use captr_platform::{PermissionStatus, PlatformServices};
+use captr_platform::{
+    PermissionStatus, PlatformServices, ReleaseUpdateInfo, check_for_update, open_url_in_browser,
+};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::switch::Switch;
@@ -105,6 +107,12 @@ impl SharedSettings {
         self.inner.read().map(|g| g.clone()).unwrap_or_default()
     }
 
+    /// Returns the monotonic revision incremented on every [`Self::update`].
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
     /// Mutates settings and persists them to disk if backed by a file path.
     pub fn update(&self, f: impl FnOnce(&mut AppSettings)) -> AppSettings {
         let updated = match self.inner.write() {
@@ -114,9 +122,9 @@ impl SharedSettings {
             }
             Err(_) => return self.get(),
         };
+        let rev = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
         if let Some(path) = &self.path {
             let contents = updated.to_config_string();
-            let rev = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
             let latest = Arc::clone(&self.revision);
             let lock = Arc::clone(&self.write_lock);
             let path = path.clone();
@@ -210,11 +218,38 @@ impl PreferencesWindowRegistry {
         services: PlatformServices,
         cx: &mut App,
     ) {
+        self.open_inner(settings, services, false, cx);
+    }
+
+    /// Opens or focuses the Preferences window and immediately checks GitHub
+    /// Releases for a newer version.
+    pub fn open_and_check_updates(
+        &self,
+        settings: SharedSettings,
+        services: PlatformServices,
+        cx: &mut App,
+    ) {
+        self.open_inner(settings, services, true, cx);
+    }
+
+    fn open_inner(
+        &self,
+        settings: SharedSettings,
+        services: PlatformServices,
+        trigger_update_check: bool,
+        cx: &mut App,
+    ) {
         if let Ok(guard) = self.handle.lock()
             && let Some(existing) = *guard
             && existing
-                .update(cx, |_, window, _| {
+                .update(cx, |root, window, cx| {
                     window.activate_window();
+                    if trigger_update_check && let Ok(view) = root.downcast::<PreferencesView>() {
+                        view.update(cx, |prefs, cx| {
+                            prefs.active_tab = PreferencesTab::General;
+                            prefs.trigger_update_check(cx);
+                        });
+                    }
                 })
                 .is_ok()
         {
@@ -227,7 +262,7 @@ impl PreferencesWindowRegistry {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(640.0), px(508.0)),
+                size(px(640.0), px(576.0)),
                 cx,
             ))),
             titlebar: Some(TitlebarOptions {
@@ -244,7 +279,13 @@ impl PreferencesWindowRegistry {
 
         match cx.open_window(options, |window, cx| {
             apply_theme_preference(settings.get().theme, Some(window), cx);
-            cx.new(|cx| PreferencesView::new(settings, services, reg.clone(), window, cx))
+            cx.new(|cx| {
+                let mut view = PreferencesView::new(settings, services, reg.clone(), window, cx);
+                if trigger_update_check {
+                    view.trigger_update_check(cx);
+                }
+                view
+            })
         }) {
             Ok(handle) => {
                 if let Ok(mut guard) = self.handle.lock() {
@@ -264,6 +305,16 @@ impl PreferencesWindowRegistry {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+enum UpdateCheckState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available(ReleaseUpdateInfo),
+    Failed(String),
+}
+
 /// Native macOS-style Preferences view (centered icon toolbar + two-column form + footer).
 pub struct PreferencesView {
     settings: SharedSettings,
@@ -273,6 +324,12 @@ pub struct PreferencesView {
     save_menu_open: bool,
     focus_handle: FocusHandle,
     status_note: Option<String>,
+    update_state: UpdateCheckState,
+    launch_at_login_enabled: bool,
+    cached_settings: AppSettings,
+    cached_settings_rev: u64,
+    screen_recording_granted: bool,
+    accessibility_granted: bool,
 }
 
 impl Drop for PreferencesView {
@@ -292,16 +349,22 @@ impl PreferencesView {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+        let cached_settings = settings.get();
+        let cached_settings_rev = settings.revision();
         let initial_note = if captr_platform::startup_hotkey_failed() {
-            let current = settings.get();
-            let lang = resolve_language(current.language);
+            let lang = resolve_language(cached_settings.language);
             Some(fmt_hotkey_failed(
                 lang,
-                current.capture_hotkey.display_label(),
+                cached_settings.capture_hotkey.display_label(),
             ))
         } else {
             None
         };
+        let launch_at_login_enabled = services.launch_at_login.is_enabled();
+        let screen_recording_granted =
+            services.permissions.screen_recording_status() == PermissionStatus::Granted;
+        let accessibility_granted =
+            services.permissions.accessibility_status() == PermissionStatus::Granted;
         Self {
             settings,
             services,
@@ -310,7 +373,54 @@ impl PreferencesView {
             save_menu_open: false,
             focus_handle,
             status_note: initial_note,
+            update_state: UpdateCheckState::Idle,
+            launch_at_login_enabled,
+            cached_settings,
+            cached_settings_rev,
+            screen_recording_granted,
+            accessibility_granted,
         }
+    }
+
+    fn refresh_permission_statuses(&mut self) {
+        self.screen_recording_granted =
+            self.services.permissions.screen_recording_status() == PermissionStatus::Granted;
+        self.accessibility_granted =
+            self.services.permissions.accessibility_status() == PermissionStatus::Granted;
+    }
+
+    fn toggle_launch_at_login(&mut self, checked: bool, cx: &mut Context<Self>) {
+        if let Err(err) = self.services.launch_at_login.set_enabled(checked) {
+            self.status_note = Some(err.to_string());
+        } else {
+            self.status_note = None;
+        }
+        self.launch_at_login_enabled = self.services.launch_at_login.is_enabled();
+        cx.notify();
+    }
+
+    fn trigger_update_check(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.update_state, UpdateCheckState::Checking) {
+            return;
+        }
+        self.update_state = UpdateCheckState::Checking;
+        cx.notify();
+        let current_ver = env!("CARGO_PKG_VERSION").to_string();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { check_for_update("hengistchan/captr", &current_ver) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.update_state = match result {
+                    Ok(Some(info)) => UpdateCheckState::Available(info),
+                    Ok(None) => UpdateCheckState::UpToDate,
+                    Err(err) => UpdateCheckState::Failed(err.to_string()),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Switches the active toolbar tab.
@@ -319,6 +429,9 @@ impl PreferencesView {
             self.active_tab = tab;
             self.save_menu_open = false;
             self.status_note = None;
+            if tab == PreferencesTab::Permissions {
+                self.refresh_permission_statuses();
+            }
             cx.notify();
         }
     }
@@ -680,7 +793,7 @@ impl PreferencesView {
         div()
             .flex()
             .flex_col()
-            .gap(px(20.0))
+            .gap(px(16.0))
             .child(form_row(
                 t.capture_shortcut,
                 t.colon,
@@ -724,6 +837,134 @@ impl PreferencesView {
                     .child(caption_text(t.language_desc, p)),
                 p,
             ))
+            .child(form_row(
+                t.launch_at_login,
+                t.colon,
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(5.0))
+                    .child(
+                        Switch::new("launch-at-login-switch")
+                            .checked(self.launch_at_login_enabled)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.toggle_launch_at_login(*checked, cx);
+                            })),
+                    )
+                    .child(caption_text(t.launch_at_login_desc, p)),
+                p,
+            ))
+            .child(form_row(
+                t.updates_label,
+                t.colon,
+                self.render_updates_control(t, p, cx),
+                p,
+            ))
+    }
+
+    fn render_updates_control(
+        &self,
+        t: &'static Strings,
+        p: NativePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut row = div().flex().items_center().gap(px(8.0)).flex_wrap();
+        let checking = matches!(self.update_state, UpdateCheckState::Checking);
+        row = row.child(
+            div()
+                .id("check-updates-btn")
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded(px(5.0))
+                .bg(p.btn_bg)
+                .border_1()
+                .border_color(p.btn_border)
+                .hover(|s| s.bg(p.btn_hover))
+                .cursor_pointer()
+                .text_xs()
+                .text_color(p.fg)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.trigger_update_check(cx);
+                }))
+                .child(if checking {
+                    t.updates_checking
+                } else {
+                    t.btn_check_updates
+                }),
+        );
+
+        match &self.update_state {
+            UpdateCheckState::Idle | UpdateCheckState::Checking => {}
+            UpdateCheckState::UpToDate => {
+                row = row.child(div().text_xs().text_color(p.muted).child(format!(
+                    "{} (v{})",
+                    t.updates_up_to_date,
+                    env!("CARGO_PKG_VERSION")
+                )));
+            }
+            UpdateCheckState::Available(info) => {
+                let url = info.html_url.clone();
+                let copied_msg = t.updates_brew_copied;
+                row = row
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(0x38BDF8FF))
+                            .child(info.tag_name.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("copy-brew-upgrade-btn")
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(p.btn_bg)
+                            .border_1()
+                            .border_color(p.btn_border)
+                            .hover(|s| s.bg(p.btn_hover))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(p.fg)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let _ = this
+                                    .services
+                                    .clipboard
+                                    .write_text("brew upgrade --cask captr");
+                                this.status_note = Some(copied_msg.to_string());
+                                cx.notify();
+                            }))
+                            .child(t.btn_copy_brew),
+                    )
+                    .child(
+                        div()
+                            .id("open-release-url-btn")
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(p.btn_bg)
+                            .border_1()
+                            .border_color(p.btn_border)
+                            .hover(|s| s.bg(p.btn_hover))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(p.fg)
+                            .on_click(cx.listener(move |_, _, _, _| {
+                                let _ = open_url_in_browser(&url);
+                            }))
+                            .child(t.btn_open_release),
+                    );
+            }
+            UpdateCheckState::Failed(err) => {
+                row = row.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgba(0xF87171FF))
+                        .child(err.clone()),
+                );
+            }
+        }
+        row
     }
 
     fn render_permissions_tab(
@@ -733,9 +974,8 @@ impl PreferencesView {
         p: NativePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let screen_ok =
-            self.services.permissions.screen_recording_status() == PermissionStatus::Granted;
-        let ax_ok = self.services.permissions.accessibility_status() == PermissionStatus::Granted;
+        let screen_ok = self.screen_recording_granted;
+        let ax_ok = self.accessibility_granted;
 
         let mut col = div()
             .flex()
@@ -779,6 +1019,7 @@ impl PreferencesView {
                                         let _ =
                                             this.services.permissions.request_screen_recording();
                                     }
+                                    this.refresh_permission_statuses();
                                     cx.notify();
                                 }),
                             )),
@@ -833,6 +1074,7 @@ impl PreferencesView {
                                         let t =
                                             strings(resolve_language(this.settings.get().language));
                                         let _ = this.services.permissions.request_accessibility();
+                                        this.refresh_permission_statuses();
                                         this.status_note = Some(t.note_ax_prompted.to_string());
                                         cx.notify();
                                     }),
@@ -1089,7 +1331,12 @@ struct NativePalette {
 
 impl Render for PreferencesView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let current = self.settings.get();
+        let rev = self.settings.revision();
+        if rev != self.cached_settings_rev {
+            self.cached_settings = self.settings.get();
+            self.cached_settings_rev = rev;
+        }
+        let current = self.cached_settings.clone();
         let lang = resolve_language(current.language);
         let t = strings(lang);
 
@@ -1233,6 +1480,7 @@ impl Render for PreferencesView {
         };
 
         let body = div()
+            .id(("prefs-body-scroll", self.active_tab as usize))
             .flex_1()
             .min_h(px(0.0))
             .w_full()
@@ -1241,7 +1489,7 @@ impl Render for PreferencesView {
                 div()
                     .w_full()
                     .px(px(28.0))
-                    .py(px(22.0))
+                    .py(px(18.0))
                     .flex()
                     .flex_col()
                     .child(tab_content),

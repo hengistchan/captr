@@ -91,6 +91,10 @@ pub struct RecordingOptions {
     pub audio: RecordingAudioConfig,
     /// Whether the mouse cursor is included in the recorded video.
     pub shows_cursor: bool,
+    /// Show animated click ripple highlights during recording.
+    pub show_click_highlight: bool,
+    /// Show floating keystroke HUD pill during recording.
+    pub show_keystrokes: bool,
 }
 
 impl Default for RecordingOptions {
@@ -104,6 +108,8 @@ impl Default for RecordingOptions {
                 capture_microphone: false,
             },
             shows_cursor: true,
+            show_click_highlight: false,
+            show_keystrokes: false,
         }
     }
 }
@@ -263,6 +269,79 @@ pub fn compute_gif_delta_patch(
     })
 }
 
+/// Non-destructive in/out trim window for a recorded clip (in milliseconds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrimRange {
+    /// Start offset in milliseconds (`0 <= start_ms < end_ms`).
+    pub start_ms: u64,
+    /// End offset in milliseconds (`start_ms < end_ms <= total_ms`).
+    pub end_ms: u64,
+}
+
+impl TrimRange {
+    /// Minimum trimmed clip span in milliseconds (200ms).
+    pub const MIN_SPAN_MS: u64 = 200;
+
+    /// Full untrimmed range `[0, total_ms]`.
+    #[must_use]
+    pub const fn full(total_ms: u64) -> Self {
+        Self {
+            start_ms: 0,
+            end_ms: total_ms,
+        }
+    }
+
+    /// Returns `true` when either the start or end handle has been pulled inward.
+    #[must_use]
+    pub const fn is_trimmed(self, total_ms: u64) -> bool {
+        total_ms > 0 && (self.start_ms > 0 || self.end_ms < total_ms)
+    }
+
+    /// Trimmed clip duration in milliseconds.
+    #[must_use]
+    pub const fn duration_ms(self) -> u64 {
+        self.end_ms.saturating_sub(self.start_ms)
+    }
+
+    /// Moves the start handle while preserving `MIN_SPAN_MS` and `[0, total_ms]`.
+    pub fn set_start_ms(&mut self, ms: u64, total_ms: u64) {
+        let min_span = Self::MIN_SPAN_MS.min(total_ms);
+        let max_start = self.end_ms.saturating_sub(min_span).min(total_ms);
+        self.start_ms = ms.min(max_start);
+    }
+
+    /// Moves the end handle while preserving `MIN_SPAN_MS` and `[0, total_ms]`.
+    pub fn set_end_ms(&mut self, ms: u64, total_ms: u64) {
+        let min_span = Self::MIN_SPAN_MS.min(total_ms);
+        let min_end = self.start_ms.saturating_add(min_span).min(total_ms);
+        self.end_ms = ms.clamp(min_end, total_ms);
+    }
+
+    /// Clamps a playback timestamp into `[start_ms, end_ms]`.
+    #[must_use]
+    pub const fn clamp_ms(self, ms: u64) -> u64 {
+        if ms < self.start_ms {
+            self.start_ms
+        } else if ms > self.end_ms {
+            self.end_ms
+        } else {
+            ms
+        }
+    }
+}
+
+/// Formats a millisecond timestamp concisely as `MM:SS.d` (tenths of a second)
+/// for timeline trim badges.
+#[must_use]
+pub fn format_trim_time_ms(ms: u64) -> String {
+    let total_tenths = ms / 100;
+    let tenths = total_tenths % 10;
+    let total_secs = total_tenths / 10;
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    format!("{mins:02}:{secs:02}.{tenths}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,5 +410,28 @@ mod tests {
         // Top-left pixel (2,3) is changed -> opaque; (3,3) is unchanged -> transparent.
         assert_eq!(patch.rgba[3], 255);
         assert_eq!(patch.rgba[7], 0);
+    }
+
+    #[test]
+    fn trim_range_clamps_handles_and_formats_timestamps() {
+        let mut trim = TrimRange::full(5_000);
+        assert!(!trim.is_trimmed(5_000));
+        assert_eq!(trim.duration_ms(), 5_000);
+
+        trim.set_start_ms(1_250, 5_000);
+        assert!(trim.is_trimmed(5_000));
+        assert_eq!(trim.start_ms, 1_250);
+
+        // Cannot cross end_ms - MIN_SPAN_MS
+        trim.set_start_ms(4_950, 5_000);
+        assert_eq!(trim.start_ms, 4_800);
+
+        // Reset start and test end handle
+        trim.set_start_ms(1_000, 5_000);
+        trim.set_end_ms(1_050, 5_000);
+        assert_eq!(trim.end_ms, 1_200);
+        assert_eq!(trim.clamp_ms(500), 1_000);
+        assert_eq!(trim.clamp_ms(2_000), 1_200);
+        assert_eq!(format_trim_time_ms(65_400), "01:05.4");
     }
 }

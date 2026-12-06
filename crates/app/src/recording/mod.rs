@@ -10,13 +10,16 @@ pub mod preview;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use captr_core::coords::{LogicalPoint, LogicalRect, PhysicalRect};
 use captr_core::recording::{RecordingOptions, format_recording_duration};
 use captr_core::settings::ResolvedLanguage;
-use captr_platform::{ActiveRecording, OverlayWindowMode, PlatformServices, RecordingRequest};
+use captr_platform::{
+    ActiveRecording, InputActivityEvent, InputMonitorGuard, OverlayWindowMode, PlatformServices,
+    RecordingRequest,
+};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, AsyncApp, Context, FocusHandle, Focusable,
@@ -34,6 +37,51 @@ use crate::tokens::{SurfaceTheme, metrics};
 const HUD_WIDTH: f64 = 356.0;
 const HUD_HEIGHT: f64 = 42.0;
 
+static ACTIVE_RECORDING_HUD: OnceLock<Mutex<Option<AnyWindowHandle>>> = OnceLock::new();
+
+fn active_recording_slot() -> &'static Mutex<Option<AnyWindowHandle>> {
+    ACTIVE_RECORDING_HUD.get_or_init(|| Mutex::new(None))
+}
+
+fn register_active_recording_hud(handle: AnyWindowHandle) {
+    if let Ok(mut guard) = active_recording_slot().lock() {
+        *guard = Some(handle);
+    }
+}
+
+fn clear_active_recording_hud() {
+    if let Ok(mut guard) = active_recording_slot().lock() {
+        *guard = None;
+    }
+}
+
+/// If a screen recording session is currently active, stops it and opens the
+/// post-recording Preview modal, returning `true`.
+///
+/// Used to enforce single-session recording and provide a reliable global
+/// stop shortcut (`⌘⇧R` or tray "Record Screen") even while another app holds
+/// keyboard focus.
+pub fn stop_active_recording(cx: &mut App) -> bool {
+    let handle = active_recording_slot().lock().ok().and_then(|guard| *guard);
+    let Some(handle) = handle else {
+        return false;
+    };
+    let stopped = handle
+        .update(cx, |root, window, cx| {
+            if let Ok(hud) = root.downcast::<RecordingHudView>() {
+                hud.update(cx, |view, cx| view.stop_and_save(window, cx));
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false);
+    if !stopped {
+        clear_active_recording_hud();
+    }
+    stopped
+}
+
 struct RecordingGuideView;
 
 impl Render for RecordingGuideView {
@@ -43,6 +91,224 @@ impl Render for RecordingGuideView {
             .border_2()
             .border_color(rgba(0xEF4444FF))
             .rounded(px(2.0))
+    }
+}
+
+struct ClickRipple {
+    local_x: f32,
+    local_y: f32,
+    is_right: bool,
+    created_at: Instant,
+}
+
+const RIPPLE_DURATION_MS: u128 = 420;
+const KEYSTROKE_DURATION_MS: u128 = 1_450;
+
+/// Click-through transparent overlay aligned to the recording region that
+/// renders animated click highlight ripples and a floating Keystroke HUD pill.
+/// Intentionally **included** in `SCStream` capture via
+/// [`OverlayWindowMode::RecordingEffects`].
+struct RecordingEffectsView {
+    region_origin: LogicalPoint,
+    region_size: (f32, f32),
+    ripples: Vec<ClickRipple>,
+    keystrokes: Vec<(String, Instant)>,
+    animating: bool,
+    _monitor: Option<Box<dyn InputMonitorGuard>>,
+}
+
+impl RecordingEffectsView {
+    fn new(
+        region_bounds: LogicalRect,
+        capture_clicks: bool,
+        capture_keys: bool,
+        services: &PlatformServices,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (tx, rx) = async_channel::unbounded::<InputActivityEvent>();
+        let monitor = services
+            .input_monitor
+            .start(
+                capture_clicks,
+                capture_keys,
+                Arc::new(move |ev| {
+                    let _ = tx.try_send(ev);
+                }),
+            )
+            .ok();
+
+        cx.spawn(async move |this, cx| {
+            while let Ok(ev) = rx.recv().await {
+                let alive = this
+                    .update(cx, |view, cx| {
+                        let now = Instant::now();
+                        match ev {
+                            InputActivityEvent::MouseDown {
+                                global_x,
+                                global_y,
+                                is_right,
+                            } => {
+                                let lx = (global_x - view.region_origin.x) as f32;
+                                let ly = (global_y - view.region_origin.y) as f32;
+                                if lx >= 0.0
+                                    && ly >= 0.0
+                                    && lx <= view.region_size.0
+                                    && ly <= view.region_size.1
+                                {
+                                    view.ripples.push(ClickRipple {
+                                        local_x: lx,
+                                        local_y: ly,
+                                        is_right,
+                                        created_at: now,
+                                    });
+                                }
+                            }
+                            InputActivityEvent::KeyDown { label } => {
+                                view.keystrokes.push((label, now));
+                                if view.keystrokes.len() > 3 {
+                                    let drain = view.keystrokes.len() - 3;
+                                    view.keystrokes.drain(..drain);
+                                }
+                            }
+                        }
+                        view.ensure_animation_loop(cx);
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        Self {
+            region_origin: LogicalPoint::new(region_bounds.x, region_bounds.y),
+            region_size: (region_bounds.width as f32, region_bounds.height as f32),
+            ripples: Vec::new(),
+            keystrokes: Vec::new(),
+            animating: false,
+            _monitor: monitor,
+        }
+    }
+
+    fn ensure_animation_loop(&mut self, cx: &mut Context<Self>) {
+        if self.animating {
+            return;
+        }
+        self.animating = true;
+        let tick_ms = if crate::tokens::reduced_motion_enabled() {
+            150
+        } else {
+            16
+        };
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(tick_ms))
+                    .await;
+                let keep_going = this
+                    .update(cx, |view, cx| {
+                        let now = Instant::now();
+                        view.ripples.retain(|r| {
+                            now.duration_since(r.created_at).as_millis() < RIPPLE_DURATION_MS
+                        });
+                        view.keystrokes.retain(|(_, t)| {
+                            now.duration_since(*t).as_millis() < KEYSTROKE_DURATION_MS
+                        });
+                        cx.notify();
+                        let active = !view.ripples.is_empty() || !view.keystrokes.is_empty();
+                        if !active {
+                            view.animating = false;
+                        }
+                        active
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+}
+
+impl Render for RecordingEffectsView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let now = Instant::now();
+        let reduced_motion = crate::tokens::reduced_motion_enabled();
+        let mut root = div().relative().size_full().overflow_hidden();
+
+        for ripple in &self.ripples {
+            let elapsed = now.duration_since(ripple.created_at).as_millis() as f32;
+            let t = (elapsed / RIPPLE_DURATION_MS as f32).clamp(0.0, 1.0);
+            let (radius, alpha, fill_alpha) = if reduced_motion {
+                (24.0, 210u32, 48u32)
+            } else {
+                let eased = 1.0 - (1.0 - t).powi(3);
+                (
+                    10.0 + eased * 32.0,
+                    ((1.0 - t) * 235.0) as u32,
+                    ((1.0 - t) * 70.0) as u32,
+                )
+            };
+            let rgb_base: u32 = if ripple.is_right { 0xF43F5E } else { 0x38BDF8 };
+            let ring_color = (rgb_base << 8) | alpha;
+            let fill_color = (rgb_base << 8) | fill_alpha;
+            let diameter = radius * 2.0;
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(px(ripple.local_x - radius))
+                    .top(px(ripple.local_y - radius))
+                    .w(px(diameter))
+                    .h(px(diameter))
+                    .rounded(px(radius))
+                    .border_2()
+                    .border_color(rgba(ring_color))
+                    .bg(rgba(fill_color)),
+            );
+        }
+
+        if !self.keystrokes.is_empty() {
+            let mut pill = div()
+                .px(px(14.0))
+                .py(px(7.0))
+                .rounded(px(10.0))
+                .bg(rgba(0x18181BE8))
+                .border_1()
+                .border_color(rgba(0xFFFFFF2E))
+                .flex()
+                .items_center()
+                .gap(px(8.0));
+
+            for (label, ts) in &self.keystrokes {
+                let elapsed = now.duration_since(*ts).as_millis() as f32;
+                let fade_t = ((elapsed - 1_050.0) / 400.0).clamp(0.0, 1.0);
+                let ink_alpha = ((1.0 - fade_t) * 255.0) as u32;
+                let ink = 0xFAFAFA00 | ink_alpha;
+                pill = pill.child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(rgba(ink))
+                        .child(label.clone()),
+                );
+            }
+
+            root = root.child(
+                div()
+                    .absolute()
+                    .bottom(px(22.0))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(pill),
+            );
+        }
+
+        root
     }
 }
 
@@ -60,11 +326,14 @@ pub struct RecordingHudView {
     surface_theme: SurfaceTheme,
     focus_handle: FocusHandle,
     guide_window: Option<AnyWindowHandle>,
+    effects_window: Option<AnyWindowHandle>,
     active: Arc<AtomicBool>,
+    startup_done: Arc<AtomicBool>,
 }
 
 impl Drop for RecordingHudView {
     fn drop(&mut self) {
+        clear_active_recording_hud();
         self.active.store(false, Ordering::SeqCst);
         if let Ok(mut guard) = self.active_recording.lock()
             && let Some(rec) = guard.take()
@@ -86,6 +355,7 @@ impl RecordingHudView {
         settings: SharedSettings,
         lang: ResolvedLanguage,
         guide_window: Option<AnyWindowHandle>,
+        effects_window: Option<AnyWindowHandle>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -95,6 +365,7 @@ impl RecordingHudView {
 
         let active_recording = Arc::new(Mutex::new(None));
         let active = Arc::new(AtomicBool::new(true));
+        let startup_done = Arc::new(AtomicBool::new(false));
 
         let view = Self {
             active_recording: Arc::clone(&active_recording),
@@ -109,7 +380,9 @@ impl RecordingHudView {
             surface_theme,
             focus_handle,
             guide_window,
+            effects_window,
             active: Arc::clone(&active),
+            startup_done: Arc::clone(&startup_done),
         };
 
         // Start native recording off the main thread right after HUD + guide exist
@@ -117,6 +390,7 @@ impl RecordingHudView {
         let recorder = Arc::clone(&services.recorder);
         let rec_slot = Arc::clone(&active_recording);
         let active_bg = Arc::clone(&active);
+        let startup_done_bg = Arc::clone(&startup_done);
         let request = RecordingRequest {
             display_id,
             phys_rect,
@@ -149,6 +423,7 @@ impl RecordingHudView {
                     });
                 }
             }
+            startup_done_bg.store(true, Ordering::Release);
         })
         .detach();
 
@@ -182,6 +457,9 @@ impl RecordingHudView {
         if let Some(guide) = self.guide_window.take() {
             let _ = guide.update(cx, |_, win, _| win.remove_window());
         }
+        if let Some(effects) = self.effects_window.take() {
+            let _ = effects.update(cx, |_, win, _| win.remove_window());
+        }
         window.remove_window();
     }
 
@@ -190,23 +468,36 @@ impl RecordingHudView {
             return;
         }
         self.finalizing = true;
-        self.active.store(false, Ordering::SeqCst);
         if let Some(guide) = self.guide_window.take() {
             let _ = guide.update(cx, |_, win, _| win.remove_window());
+        }
+        if let Some(effects) = self.effects_window.take() {
+            let _ = effects.update(cx, |_, win, _| win.remove_window());
         }
         cx.notify();
 
         let rec_slot = Arc::clone(&self.active_recording);
+        let startup_done = Arc::clone(&self.startup_done);
+        let active_flag = Arc::clone(&self.active);
         let hud_window = Window::window_handle(window);
         let format = self.options.format;
         let duration_secs = self.started_at.elapsed().as_secs().max(1);
         let services = self.services.clone();
         let settings = self.settings.clone();
         let lang = self.lang;
-        cx.spawn(async move |_, cx| {
+        cx.spawn(async move |weak, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    // Wait briefly if the user pressed Stop while `start_recording`
+                    // was still completing async ScreenCaptureKit setup.
+                    let wait_start = Instant::now();
+                    while !startup_done.load(Ordering::Acquire)
+                        && wait_start.elapsed() < Duration::from_secs(3)
+                    {
+                        std::thread::sleep(Duration::from_millis(40));
+                    }
+                    active_flag.store(false, Ordering::SeqCst);
                     let handle = rec_slot.lock().ok().and_then(|mut g| g.take());
                     match handle {
                         Some(rec) => rec.stop(),
@@ -214,15 +505,25 @@ impl RecordingHudView {
                     }
                 })
                 .await;
-            let _ = hud_window.update(cx, |_, win, _| win.remove_window());
             match result {
                 Ok(path) if !path.as_os_str().is_empty() => {
+                    clear_active_recording_hud();
+                    let _ = hud_window.update(cx, |_, win, _| win.remove_window());
                     tracing::info!(path = %path.display(), "screen recording finalized, opening preview");
                     open_recording_preview(path, format, duration_secs, services, settings, lang, cx);
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    clear_active_recording_hud();
+                    let _ = hud_window.update(cx, |_, win, _| win.remove_window());
+                }
                 Err(err) => {
                     tracing::error!(error = %err, "failed to finalize screen recording");
+                    let msg = err.to_string();
+                    let _ = weak.update(cx, |hud, cx| {
+                        hud.finalizing = false;
+                        hud.error_message = Some(msg);
+                        cx.notify();
+                    });
                 }
             }
         })
@@ -484,6 +785,64 @@ pub fn spawn_recording_hud(
         );
     }
 
+    let effects_window: Option<AnyWindowHandle> =
+        if options.show_click_highlight || options.show_keystrokes {
+            let region_bounds = LogicalRect::new(
+                global_origin.x,
+                global_origin.y,
+                f64::from(phys_rect.width) / scale,
+                f64::from(phys_rect.height) / scale,
+            );
+            let effects_opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(gpui_kit::Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    size(
+                        px(region_bounds.width as f32),
+                        px(region_bounds.height as f32),
+                    ),
+                ))),
+                titlebar: None,
+                focus: false,
+                show: false,
+                kind: WindowKind::PopUp,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                ..WindowOptions::default()
+            };
+            let mut effects_raw: Option<RawWindowHandle> = None;
+            let svc_ref = services.clone();
+            let win: Option<AnyWindowHandle> = cx
+                .open_window(effects_opts, |window, cx| {
+                    if let Ok(handle) = HasWindowHandle::window_handle(window) {
+                        effects_raw = Some(handle.as_raw());
+                    }
+                    cx.new(|cx| {
+                        RecordingEffectsView::new(
+                            region_bounds,
+                            options.show_click_highlight,
+                            options.show_keystrokes,
+                            &svc_ref,
+                            cx,
+                        )
+                    })
+                })
+                .ok()
+                .map(Into::into);
+            if let Some(raw) = effects_raw {
+                let _ = overlay_ext.configure_window(
+                    raw,
+                    OverlayWindowMode::RecordingEffects {
+                        bounds: region_bounds,
+                    },
+                );
+            }
+            win
+        } else {
+            None
+        };
+
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -508,7 +867,7 @@ pub fn spawn_recording_hud(
         ..WindowOptions::default()
     };
     let mut hud_raw: Option<RawWindowHandle> = None;
-    let _ = cx.open_window(hud_opts, |window, cx| {
+    if let Ok(hud_handle) = cx.open_window(hud_opts, |window, cx| {
         if let Ok(handle) = HasWindowHandle::window_handle(window) {
             hud_raw = Some(handle.as_raw());
         }
@@ -523,11 +882,14 @@ pub fn spawn_recording_hud(
                 settings,
                 lang,
                 guide_window,
+                effects_window,
                 window,
                 cx,
             )
         })
-    });
+    }) {
+        register_active_recording_hud(hud_handle.into());
+    }
     if let Some(raw) = hud_raw {
         let _ = overlay_ext.configure_window(
             raw,

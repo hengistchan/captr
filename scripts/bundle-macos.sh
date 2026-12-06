@@ -2,8 +2,9 @@
 set -euo pipefail
 
 # Builds a release macOS .app bundle for Captr (menu-bar-only LSUIElement app)
-# at target/bundle/Captr.app and applies ad-hoc codesigning so macOS privacy
-# permissions (Screen Recording / Accessibility) persist cleanly across launches.
+# at target/bundle/Captr.app. Signs with `CAPTR_SIGN_IDENTITY` when provided
+# (e.g. a Developer ID Application or local self-signed Code Signing identity so
+# macOS TCC permissions persist across upgrades), or falls back to ad-hoc `-`.
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Captr"
@@ -31,6 +32,9 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 cp "$BIN_PATH" "$MACOS_DIR/$APP_NAME"
 chmod +x "$MACOS_DIR/$APP_NAME"
+if [ -f "$ROOT_DIR/assets/AppIcon.icns" ]; then
+    cp "$ROOT_DIR/assets/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
+fi
 
 cat > "$CONTENTS_DIR/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -41,6 +45,8 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     <string>en</string>
     <key>CFBundleExecutable</key>
     <string>${APP_NAME}</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>${BUNDLE_ID}</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -72,8 +78,14 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
 EOF
 
 if command -v codesign >/dev/null 2>&1; then
-    echo "==> Ad-hoc signing ${APP_DIR}..."
-    codesign --force --deep --sign - "$APP_DIR"
+    SIGN_IDENTITY="${CAPTR_SIGN_IDENTITY:--}"
+    if [ "$SIGN_IDENTITY" = "-" ]; then
+        echo "==> Ad-hoc signing ${APP_DIR}..."
+        codesign --force --deep --sign - "$APP_DIR"
+    else
+        echo "==> Signing ${APP_DIR} with identity: ${SIGN_IDENTITY}..."
+        codesign --force --deep --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP_DIR"
+    fi
 fi
 
 echo "==> Done! Bundle created at:"
