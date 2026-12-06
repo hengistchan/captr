@@ -1,7 +1,9 @@
 //! Pure-Rust application settings model, hotkey presets, and resilient
 //! config serialization.
 
-use crate::annotation::{AnnotationStyle, MosaicDrawMode, MosaicStyle, ShapeFillMode};
+use crate::annotation::{
+    AnnotationStyle, AnnotationTool, MosaicDrawMode, MosaicStyle, ShapeFillMode,
+};
 use crate::beautify::{BeautifyConfig, BeautifyPreset};
 use crate::image::RgbaColor;
 
@@ -267,6 +269,194 @@ pub struct AppSettings {
     pub annotation_style: AnnotationStyle,
     /// Persisted inline Beautify backdrop, padding, and shadow preferences.
     pub beautify: BeautifyConfig,
+    /// Ordered list of visible annotation tools in the inline capture toolbar.
+    pub toolbar: ToolbarConfig,
+}
+
+/// Customizable annotation tool slot in the inline capture toolbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ToolbarToolId {
+    Rectangle,
+    Ellipse,
+    Line,
+    Arrow,
+    Pen,
+    Highlighter,
+    Mosaic,
+    Spotlight,
+    Numbered,
+    Text,
+}
+
+impl ToolbarToolId {
+    /// Returns all customizable annotation tools in default toolbar order.
+    #[must_use]
+    pub const fn all() -> [Self; 10] {
+        [
+            Self::Rectangle,
+            Self::Ellipse,
+            Self::Line,
+            Self::Arrow,
+            Self::Pen,
+            Self::Highlighter,
+            Self::Mosaic,
+            Self::Spotlight,
+            Self::Numbered,
+            Self::Text,
+        ]
+    }
+
+    /// Returns the stable config identifier for this tool.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Rectangle => "rect",
+            Self::Ellipse => "ellipse",
+            Self::Line => "line",
+            Self::Arrow => "arrow",
+            Self::Pen => "pen",
+            Self::Highlighter => "highlighter",
+            Self::Mosaic => "mosaic",
+            Self::Spotlight => "spotlight",
+            Self::Numbered => "numbered",
+            Self::Text => "text",
+        }
+    }
+
+    /// Parses a tool identifier from persisted configuration.
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "rect" | "rectangle" => Some(Self::Rectangle),
+            "ellipse" => Some(Self::Ellipse),
+            "line" => Some(Self::Line),
+            "arrow" => Some(Self::Arrow),
+            "pen" => Some(Self::Pen),
+            "highlighter" => Some(Self::Highlighter),
+            "mosaic" => Some(Self::Mosaic),
+            "spotlight" => Some(Self::Spotlight),
+            "numbered" => Some(Self::Numbered),
+            "text" => Some(Self::Text),
+            _ => None,
+        }
+    }
+
+    /// Maps this toolbar slot to its [`AnnotationTool`].
+    #[must_use]
+    pub const fn to_annotation_tool(self) -> AnnotationTool {
+        match self {
+            Self::Rectangle => AnnotationTool::Rectangle,
+            Self::Ellipse => AnnotationTool::Ellipse,
+            Self::Line => AnnotationTool::Line,
+            Self::Arrow => AnnotationTool::Arrow,
+            Self::Pen => AnnotationTool::Pen,
+            Self::Highlighter => AnnotationTool::Highlighter,
+            Self::Mosaic => AnnotationTool::Mosaic,
+            Self::Spotlight => AnnotationTool::Spotlight,
+            Self::Numbered => AnnotationTool::Numbered,
+            Self::Text => AnnotationTool::Text,
+        }
+    }
+}
+
+/// Ordered visibility configuration for the inline capture toolbar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolbarConfig {
+    /// Ordered list of visible annotation tools.
+    pub visible_tools: Vec<ToolbarToolId>,
+}
+
+impl Default for ToolbarConfig {
+    fn default() -> Self {
+        Self {
+            visible_tools: ToolbarToolId::all().to_vec(),
+        }
+    }
+}
+
+impl ToolbarConfig {
+    /// Returns `true` if `tool` is currently shown in the inline toolbar.
+    #[must_use]
+    pub fn is_visible(&self, tool: ToolbarToolId) -> bool {
+        self.visible_tools.contains(&tool)
+    }
+
+    /// Toggles visibility of `tool` (appends to the end when re-enabled).
+    pub fn toggle(&mut self, tool: ToolbarToolId) {
+        if let Some(pos) = self.visible_tools.iter().position(|&t| t == tool) {
+            self.visible_tools.remove(pos);
+        } else {
+            self.visible_tools.push(tool);
+        }
+    }
+
+    /// Moves a visible `tool` one slot earlier in the toolbar.
+    pub fn move_up(&mut self, tool: ToolbarToolId) -> bool {
+        let Some(pos) = self.visible_tools.iter().position(|&t| t == tool) else {
+            return false;
+        };
+        if pos == 0 {
+            return false;
+        }
+        self.visible_tools.swap(pos - 1, pos);
+        true
+    }
+
+    /// Moves a visible `tool` one slot later in the toolbar.
+    pub fn move_down(&mut self, tool: ToolbarToolId) -> bool {
+        let Some(pos) = self.visible_tools.iter().position(|&t| t == tool) else {
+            return false;
+        };
+        if pos + 1 >= self.visible_tools.len() {
+            return false;
+        }
+        self.visible_tools.swap(pos, pos + 1);
+        true
+    }
+
+    /// Restores all default tools in their canonical order.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Serializes `visible_tools` as a comma-separated string (`"none"` if empty).
+    #[must_use]
+    pub fn to_config_value(&self) -> String {
+        if self.visible_tools.is_empty() {
+            return "none".to_string();
+        }
+        self.visible_tools
+            .iter()
+            .map(|t| t.id())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// Parses `visible_tools` from a comma-separated config string, deduplicating entries.
+    #[must_use]
+    pub fn from_config_value(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("none") {
+            return Self {
+                visible_tools: Vec::new(),
+            };
+        }
+        let mut visible = Vec::new();
+        for part in trimmed.split(',') {
+            if let Some(id) = ToolbarToolId::from_id(part)
+                && !visible.contains(&id)
+            {
+                visible.push(id);
+            }
+        }
+        if visible.is_empty() {
+            Self::default()
+        } else {
+            Self {
+                visible_tools: visible,
+            }
+        }
+    }
 }
 
 impl AppSettings {
@@ -274,7 +464,7 @@ impl AppSettings {
     #[must_use]
     pub fn to_config_string(&self) -> String {
         let mut out = format!(
-            "# Captr user settings\ncapture_hotkey={}\nsave_location={}\ntheme={}\nlanguage={}\nui_element_snap={}\nannotation_color={}\nannotation_stroke_width={}\nannotation_fill_mode={}\nhighlighter_width={}\nannotation_font_size={}\nmosaic_style={}\nmosaic_draw_mode={}\nmosaic_block_size={}\nmosaic_brush_radius={}\nspotlight_dim={}\nbeautify_preset={}\nbeautify_padding={}\nbeautify_shadow={}\n",
+            "# Captr user settings\ncapture_hotkey={}\nsave_location={}\ntheme={}\nlanguage={}\nui_element_snap={}\nannotation_color={}\nannotation_stroke_width={}\nannotation_fill_mode={}\nhighlighter_width={}\nannotation_font_size={}\nmosaic_style={}\nmosaic_draw_mode={}\nmosaic_block_size={}\nmosaic_brush_radius={}\nspotlight_dim={}\nbeautify_preset={}\nbeautify_padding={}\nbeautify_shadow={}\ntoolbar_tools={}\n",
             self.capture_hotkey.id(),
             self.save_location.id(),
             self.theme.id(),
@@ -293,6 +483,7 @@ impl AppSettings {
             self.beautify.preset.id(),
             self.beautify.padding,
             self.beautify.shadow,
+            self.toolbar.to_config_value(),
         );
         if let Some(dir) = &self.custom_save_dir
             && !dir.trim().is_empty()
@@ -434,6 +625,9 @@ impl AppSettings {
                         settings.beautify.shadow = parsed;
                     }
                 }
+                "toolbar_tools" => {
+                    settings.toolbar = ToolbarConfig::from_config_value(value);
+                }
                 _ => {}
             }
         }
@@ -473,6 +667,13 @@ mod tests {
                 corner_radius: 12,
                 shadow: false,
             },
+            toolbar: ToolbarConfig {
+                visible_tools: vec![
+                    ToolbarToolId::Arrow,
+                    ToolbarToolId::Rectangle,
+                    ToolbarToolId::Text,
+                ],
+            },
         };
         let encoded = original.to_config_string();
         let decoded = AppSettings::from_config_string(&encoded);
@@ -495,5 +696,24 @@ mod tests {
         assert_eq!(partial.save_location, SaveLocation::Desktop);
         assert!(partial.ui_element_snap);
         assert_eq!(partial.annotation_style, AnnotationStyle::default());
+    }
+
+    #[test]
+    fn toolbar_config_toggle_reorder_and_reset() {
+        let mut cfg = ToolbarConfig::default();
+        assert_eq!(cfg.visible_tools.len(), 10);
+        assert!(cfg.move_up(ToolbarToolId::Ellipse));
+        assert_eq!(cfg.visible_tools[0], ToolbarToolId::Ellipse);
+        assert!(cfg.move_down(ToolbarToolId::Ellipse));
+        assert_eq!(cfg.visible_tools[1], ToolbarToolId::Ellipse);
+
+        cfg.toggle(ToolbarToolId::Line);
+        assert!(!cfg.is_visible(ToolbarToolId::Line));
+        cfg.toggle(ToolbarToolId::Line);
+        assert!(cfg.is_visible(ToolbarToolId::Line));
+        assert_eq!(cfg.visible_tools.last(), Some(&ToolbarToolId::Line));
+
+        cfg.reset();
+        assert_eq!(cfg, ToolbarConfig::default());
     }
 }

@@ -17,7 +17,7 @@ use captr_core::annotation::{
 use captr_core::beautify::{BEAUTIFY_PADDING_PRESETS, BeautifyConfig, BeautifyPreset};
 use captr_core::coords::{LogicalRect, LogicalSize};
 use captr_core::image::RgbaColor;
-use captr_core::settings::ResolvedLanguage;
+use captr_core::settings::{ResolvedLanguage, ToolbarConfig, ToolbarToolId};
 use gpui_kit::{
     AnimationExt, App, ClickEvent, Context, InteractiveElement, IntoElement, MouseButton,
     ParentElement, StatefulInteractiveElement, Styled, Window, div, px, rgba, svg,
@@ -66,6 +66,7 @@ pub fn render_inline_toolbar(
     ocr_selected_count: usize,
     active_tooltip_id: Option<&'static str>,
     beautify: BeautifyConfig,
+    toolbar_config: &ToolbarConfig,
     lang: ResolvedLanguage,
     theme: SurfaceTheme,
     cx: &mut Context<CaptureOverlayView>,
@@ -113,7 +114,8 @@ pub fn render_inline_toolbar(
     };
 
     let toolbar_h = f64::from(metrics::CAPSULE_BTN_SIZE + metrics::CAPSULE_PAD * 2.0 + 2.0);
-    let primary_w = estimate_primary_toolbar_width(t.tb_ocr, &copy_label);
+    let primary_w =
+        estimate_primary_toolbar_width(toolbar_config.visible_tools.len(), t.tb_ocr, &copy_label);
     let secondary_w = if show_mosaic_subbar {
         estimate_mosaic_subbar_width(
             t.tb_mosaic_pixel,
@@ -176,7 +178,7 @@ pub fn render_inline_toolbar(
         theme,
     );
 
-    let main_capsule = div()
+    let mut main_capsule = div()
         .id("captr-inline-toolbar")
         .flex()
         .items_center()
@@ -189,129 +191,149 @@ pub fn render_inline_toolbar(
         .shadow(floating_capsule_shadow_for(theme.is_dark))
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
-        })
-        .child(toolbar_icon_btn(
-            "tool-rect",
-            "icons/square.svg",
-            active_tool == AnnotationTool::Rectangle,
-            true,
-            active_tip("tool-rect", t.tip_rect),
-            primary_tip_below,
-            theme,
-            cx.listener(|this, hovered, _, cx| {
-                this.on_toolbar_btn_hover("tool-rect", *hovered, cx);
-            }),
-            cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Rectangle, cx)),
-        ))
-        .child(toolbar_icon_btn(
-            "tool-ellipse",
-            "icons/circle.svg",
-            active_tool == AnnotationTool::Ellipse,
-            true,
-            active_tip("tool-ellipse", t.tip_ellipse),
-            primary_tip_below,
-            theme,
-            cx.listener(|this, hovered, _, cx| {
-                this.on_toolbar_btn_hover("tool-ellipse", *hovered, cx);
-            }),
-            cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Ellipse, cx)),
-        ))
-        .child(toolbar_icon_btn(
-            "tool-line",
-            "icons/slash.svg",
-            active_tool == AnnotationTool::Line,
-            true,
-            active_tip("tool-line", t.tip_line),
-            primary_tip_below,
-            theme,
-            cx.listener(|this, hovered, _, cx| {
-                this.on_toolbar_btn_hover("tool-line", *hovered, cx);
-            }),
-            cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Line, cx)),
-        ))
-        .child(toolbar_icon_btn(
-            "tool-arrow",
-            "icons/arrow-up-right.svg",
-            active_tool == AnnotationTool::Arrow,
-            true,
-            active_tip("tool-arrow", t.tip_arrow),
-            primary_tip_below,
-            theme,
-            cx.listener(|this, hovered, _, cx| {
-                this.on_toolbar_btn_hover("tool-arrow", *hovered, cx);
-            }),
-            cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Arrow, cx)),
-        ))
-        .child(toolbar_icon_btn(
-            "tool-pen",
-            "icons/pencil.svg",
-            active_tool == AnnotationTool::Pen,
-            true,
-            active_tip("tool-pen", t.tip_pen),
-            primary_tip_below,
-            theme,
-            cx.listener(|this, hovered, _, cx| {
-                this.on_toolbar_btn_hover("tool-pen", *hovered, cx);
-            }),
-            cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Pen, cx)),
-        ))
-        .child(toolbar_icon_btn(
-            "tool-highlighter",
-            "icons/highlighter.svg",
-            active_tool == AnnotationTool::Highlighter,
-            true,
-            active_tip("tool-highlighter", t.tip_highlighter),
-            primary_tip_below,
-            theme,
-            cx.listener(|this, hovered, _, cx| {
-                this.on_toolbar_btn_hover("tool-highlighter", *hovered, cx);
-            }),
-            cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Highlighter, cx)),
-        ))
-        .child(toolbar_mosaic_btn(
-            active_tool == AnnotationTool::Mosaic,
-            active_tip("tool-mosaic", t.tip_mosaic),
-            primary_tip_below,
-            theme,
-            cx.listener(|this, hovered, _, cx| {
-                this.on_toolbar_btn_hover("tool-mosaic", *hovered, cx);
-            }),
-            cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Mosaic, cx)),
-        ))
-        .child(toolbar_spotlight_btn(
-            active_tool == AnnotationTool::Spotlight,
-            active_tip("tool-spotlight", t.tip_spotlight),
-            primary_tip_below,
-            theme,
-            cx.listener(|this, hovered, _, cx| {
-                this.on_toolbar_btn_hover("tool-spotlight", *hovered, cx);
-            }),
-            cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Spotlight, cx)),
-        ))
-        .child(toolbar_numbered_btn(
-            active_tool == AnnotationTool::Numbered,
-            active_tip("tool-numbered", t.tip_numbered),
-            primary_tip_below,
-            theme,
-            cx.listener(|this, hovered, _, cx| {
-                this.on_toolbar_btn_hover("tool-numbered", *hovered, cx);
-            }),
-            cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Numbered, cx)),
-        ))
-        .child(toolbar_icon_btn(
-            "tool-text",
-            "icons/type.svg",
-            active_tool == AnnotationTool::Text,
-            true,
-            active_tip("tool-text", t.tip_text),
-            primary_tip_below,
-            theme,
-            cx.listener(|this, hovered, _, cx| {
-                this.on_toolbar_btn_hover("tool-text", *hovered, cx);
-            }),
-            cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Text, cx)),
-        ))
-        .child(toolbar_divider(theme))
+        });
+
+    for &tool_id in &toolbar_config.visible_tools {
+        main_capsule = main_capsule.child(match tool_id {
+            ToolbarToolId::Rectangle => toolbar_icon_btn(
+                "tool-rect",
+                "icons/square.svg",
+                active_tool == AnnotationTool::Rectangle,
+                true,
+                active_tip("tool-rect", t.tip_rect),
+                primary_tip_below,
+                theme,
+                cx.listener(|this, hovered, _, cx| {
+                    this.on_toolbar_btn_hover("tool-rect", *hovered, cx);
+                }),
+                cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Rectangle, cx)),
+            )
+            .into_any_element(),
+            ToolbarToolId::Ellipse => toolbar_icon_btn(
+                "tool-ellipse",
+                "icons/circle.svg",
+                active_tool == AnnotationTool::Ellipse,
+                true,
+                active_tip("tool-ellipse", t.tip_ellipse),
+                primary_tip_below,
+                theme,
+                cx.listener(|this, hovered, _, cx| {
+                    this.on_toolbar_btn_hover("tool-ellipse", *hovered, cx);
+                }),
+                cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Ellipse, cx)),
+            )
+            .into_any_element(),
+            ToolbarToolId::Line => toolbar_icon_btn(
+                "tool-line",
+                "icons/slash.svg",
+                active_tool == AnnotationTool::Line,
+                true,
+                active_tip("tool-line", t.tip_line),
+                primary_tip_below,
+                theme,
+                cx.listener(|this, hovered, _, cx| {
+                    this.on_toolbar_btn_hover("tool-line", *hovered, cx);
+                }),
+                cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Line, cx)),
+            )
+            .into_any_element(),
+            ToolbarToolId::Arrow => toolbar_icon_btn(
+                "tool-arrow",
+                "icons/arrow-up-right.svg",
+                active_tool == AnnotationTool::Arrow,
+                true,
+                active_tip("tool-arrow", t.tip_arrow),
+                primary_tip_below,
+                theme,
+                cx.listener(|this, hovered, _, cx| {
+                    this.on_toolbar_btn_hover("tool-arrow", *hovered, cx);
+                }),
+                cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Arrow, cx)),
+            )
+            .into_any_element(),
+            ToolbarToolId::Pen => toolbar_icon_btn(
+                "tool-pen",
+                "icons/pencil.svg",
+                active_tool == AnnotationTool::Pen,
+                true,
+                active_tip("tool-pen", t.tip_pen),
+                primary_tip_below,
+                theme,
+                cx.listener(|this, hovered, _, cx| {
+                    this.on_toolbar_btn_hover("tool-pen", *hovered, cx);
+                }),
+                cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Pen, cx)),
+            )
+            .into_any_element(),
+            ToolbarToolId::Highlighter => toolbar_icon_btn(
+                "tool-highlighter",
+                "icons/highlighter.svg",
+                active_tool == AnnotationTool::Highlighter,
+                true,
+                active_tip("tool-highlighter", t.tip_highlighter),
+                primary_tip_below,
+                theme,
+                cx.listener(|this, hovered, _, cx| {
+                    this.on_toolbar_btn_hover("tool-highlighter", *hovered, cx);
+                }),
+                cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Highlighter, cx)),
+            )
+            .into_any_element(),
+            ToolbarToolId::Mosaic => toolbar_mosaic_btn(
+                active_tool == AnnotationTool::Mosaic,
+                active_tip("tool-mosaic", t.tip_mosaic),
+                primary_tip_below,
+                theme,
+                cx.listener(|this, hovered, _, cx| {
+                    this.on_toolbar_btn_hover("tool-mosaic", *hovered, cx);
+                }),
+                cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Mosaic, cx)),
+            )
+            .into_any_element(),
+            ToolbarToolId::Spotlight => toolbar_spotlight_btn(
+                active_tool == AnnotationTool::Spotlight,
+                active_tip("tool-spotlight", t.tip_spotlight),
+                primary_tip_below,
+                theme,
+                cx.listener(|this, hovered, _, cx| {
+                    this.on_toolbar_btn_hover("tool-spotlight", *hovered, cx);
+                }),
+                cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Spotlight, cx)),
+            )
+            .into_any_element(),
+            ToolbarToolId::Numbered => toolbar_numbered_btn(
+                active_tool == AnnotationTool::Numbered,
+                active_tip("tool-numbered", t.tip_numbered),
+                primary_tip_below,
+                theme,
+                cx.listener(|this, hovered, _, cx| {
+                    this.on_toolbar_btn_hover("tool-numbered", *hovered, cx);
+                }),
+                cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Numbered, cx)),
+            )
+            .into_any_element(),
+            ToolbarToolId::Text => toolbar_icon_btn(
+                "tool-text",
+                "icons/type.svg",
+                active_tool == AnnotationTool::Text,
+                true,
+                active_tip("tool-text", t.tip_text),
+                primary_tip_below,
+                theme,
+                cx.listener(|this, hovered, _, cx| {
+                    this.on_toolbar_btn_hover("tool-text", *hovered, cx);
+                }),
+                cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Text, cx)),
+            )
+            .into_any_element(),
+        });
+    }
+
+    if !toolbar_config.visible_tools.is_empty() {
+        main_capsule = main_capsule.child(toolbar_divider(theme));
+    }
+
+    let main_capsule = main_capsule
         .child(toolbar_icon_btn(
             "action-undo",
             "icons/undo-2.svg",
@@ -785,20 +807,18 @@ fn estimate_capsule_width(item_widths: &[f64]) -> f64 {
     (outer_chrome + gaps + items).ceil()
 }
 
-fn estimate_primary_toolbar_width(ocr_label: &str, copy_label: &str) -> f64 {
+fn estimate_primary_toolbar_width(
+    visible_tool_count: usize,
+    ocr_label: &str,
+    copy_label: &str,
+) -> f64 {
     let icon = f64::from(metrics::CAPSULE_BTN_SIZE);
-    estimate_capsule_width(&[
-        icon, // rect
-        icon, // ellipse
-        icon, // line
-        icon, // arrow
-        icon, // pen
-        icon, // highlighter
-        icon, // mosaic
-        icon, // spotlight
-        icon, // numbered
-        icon, // text
-        DIVIDER_OUTER_WIDTH,
+    let mut items = Vec::with_capacity(visible_tool_count + 9);
+    items.resize(visible_tool_count, icon);
+    if visible_tool_count > 0 {
+        items.push(DIVIDER_OUTER_WIDTH);
+    }
+    items.extend([
         icon, // undo
         icon, // redo
         DIVIDER_OUTER_WIDTH,
@@ -807,7 +827,8 @@ fn estimate_primary_toolbar_width(ocr_label: &str, copy_label: &str) -> f64 {
         icon, // pin
         icon, // save
         estimate_icon_label_btn_width(copy_label),
-    ])
+    ]);
+    estimate_capsule_width(&items)
 }
 
 fn estimate_style_subbar_width(show_fill_modes: bool) -> f64 {

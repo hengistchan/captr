@@ -3,7 +3,9 @@
 
 use std::sync::OnceLock;
 
-use captr_core::settings::{LanguagePreference, ResolvedLanguage, SaveLocation, ThemePreference};
+use captr_core::settings::{
+    LanguagePreference, ResolvedLanguage, SaveLocation, ThemePreference, ToolbarToolId,
+};
 
 static SYSTEM_LOCALE: OnceLock<Option<String>> = OnceLock::new();
 
@@ -22,11 +24,14 @@ pub struct Strings {
     pub prefs_window_title: &'static str,
     pub prefs_subtitle: &'static str,
     pub nav_general: &'static str,
+    pub nav_toolbar: &'static str,
     pub nav_permissions: &'static str,
     pub nav_shortcuts: &'static str,
     pub nav_general_desc: &'static str,
+    pub nav_toolbar_desc: &'static str,
     pub nav_permissions_desc: &'static str,
     pub nav_shortcuts_desc: &'static str,
+    pub btn_reset_default: &'static str,
     pub capture_shortcut: &'static str,
     pub capture_shortcut_desc: &'static str,
     pub save_location: &'static str,
@@ -130,11 +135,14 @@ const EN: Strings = Strings {
     prefs_window_title: "Captr Preferences",
     prefs_subtitle: "Fast desktop screenshot & OCR",
     nav_general: "General",
+    nav_toolbar: "Toolbar",
     nav_permissions: "Permissions",
     nav_shortcuts: "Shortcuts",
     nav_general_desc: "Capture shortcut, save destination, theme, and language",
+    nav_toolbar_desc: "Show, hide, and reorder inline annotation tools",
     nav_permissions_desc: "Progressive macOS privacy permissions & Smart Snap",
     nav_shortcuts_desc: "Keyboard and mouse gestures for Overlay and Smart Pin",
+    btn_reset_default: "Reset Default",
     capture_shortcut: "Capture Shortcut",
     capture_shortcut_desc: "Global hotkey to freeze all active displays",
     save_location: "Save Location",
@@ -236,11 +244,14 @@ const ZH_CN: Strings = Strings {
     prefs_window_title: "Captr 偏好设置",
     prefs_subtitle: "极速原生截图、OCR 与悬浮贴图",
     nav_general: "通用",
+    nav_toolbar: "工具栏",
     nav_permissions: "权限与吸附",
     nav_shortcuts: "快捷键",
     nav_general_desc: "全局截图快捷键、保存路径、外观主题与语言",
+    nav_toolbar_desc: "自定义内联标注工具栏的显示、隐藏与排列顺序",
     nav_permissions_desc: "渐进式 macOS 隐私权限与智能吸附配置",
     nav_shortcuts_desc: "截图遮罩层与悬浮贴图的快捷操作一览",
+    btn_reset_default: "恢复默认",
     capture_shortcut: "截图快捷键",
     capture_shortcut_desc: "全局触发并冻结当前所有显示器画面",
     save_location: "保存位置",
@@ -457,5 +468,24 @@ pub fn fmt_save_updated(lang: ResolvedLanguage, display_path: &str) -> String {
     match lang {
         ResolvedLanguage::En => format!("Screenshots will save to {display_path}"),
         ResolvedLanguage::ZhCn => format!("截图将保存至 {display_path}"),
+    }
+}
+
+impl Strings {
+    /// Returns the localized tool name (with shortcut) for a [`ToolbarToolId`].
+    #[must_use]
+    pub const fn toolbar_tool_label(&self, tool: ToolbarToolId) -> &'static str {
+        match tool {
+            ToolbarToolId::Rectangle => self.tip_rect,
+            ToolbarToolId::Ellipse => self.tip_ellipse,
+            ToolbarToolId::Line => self.tip_line,
+            ToolbarToolId::Arrow => self.tip_arrow,
+            ToolbarToolId::Pen => self.tip_pen,
+            ToolbarToolId::Highlighter => self.tip_highlighter,
+            ToolbarToolId::Mosaic => self.tip_mosaic,
+            ToolbarToolId::Spotlight => self.tip_spotlight,
+            ToolbarToolId::Numbered => self.tip_numbered,
+            ToolbarToolId::Text => self.tip_text,
+        }
     }
 }

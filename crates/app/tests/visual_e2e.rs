@@ -819,4 +819,42 @@ fn e2e_stage_c_spotlight_and_adaptive_theme() {
         .expect("beautified selection copied to clipboard");
     assert_eq!(b_size.width, 480);
     assert_eq!(b_size.height, 380);
+
+    // Verify custom ToolbarConfig (only 3 tools) renders compactly without panics.
+    let (srv3, _) = mock_services();
+    let custom_settings = SharedSettings::in_memory(AppSettings {
+        toolbar: captr_core::settings::ToolbarConfig {
+            visible_tools: vec![
+                captr_core::settings::ToolbarToolId::Arrow,
+                captr_core::settings::ToolbarToolId::Rectangle,
+                captr_core::settings::ToolbarToolId::Text,
+            ],
+        },
+        ..AppSettings::default()
+    });
+    let win3: gpui_kit::AnyWindowHandle = cx
+        .open_offscreen_window(size(px(1280.0), px(800.0)), |window, cx| {
+            let (f3, s3) = synthetic_desktop_frame();
+            let r3 = build_render_image(&f3.pixels, f3.size);
+            let reg3 = OverlayWindowRegistry::default();
+            cx.new(|cx| {
+                CaptureOverlayView::new(
+                    f3.display,
+                    f3.size,
+                    r3,
+                    Arc::new(s3),
+                    srv3,
+                    reg3,
+                    PinWindowRegistry::default(),
+                    custom_settings,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("open custom-toolbar overlay window")
+        .into();
+    cx.run_until_parked();
+    send_drag(&mut cx, win3, 100.0, 80.0, 500.0, 380.0);
+    maybe_save_snapshot(&mut cx, win3, "13_custom_toolbar.png");
 }

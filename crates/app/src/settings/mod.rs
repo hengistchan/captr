@@ -6,11 +6,14 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use captr_core::settings::{
     AppSettings, CaptureHotkeyPreset, LanguagePreference, ResolvedLanguage, SaveLocation,
-    ThemePreference,
+    ThemePreference, ToolbarToolId,
 };
 use captr_platform::{PermissionStatus, PlatformServices};
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::theme::{ActiveTheme, Theme, ThemeMode};
+use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Bounds, ClickEvent, Context, FocusHandle, Focusable, Hsla,
@@ -29,6 +32,8 @@ pub enum PreferencesTab {
     /// Capture shortcut, save location, appearance, and language.
     #[default]
     General,
+    /// Inline capture toolbar tool visibility and order.
+    Toolbar,
     /// Progressive macOS Screen Recording and Accessibility permissions.
     Permissions,
     /// Visual keycap reference for Overlay and Smart Pin shortcuts.
@@ -372,6 +377,30 @@ impl PreferencesView {
                 .to_string(),
             );
         }
+        cx.notify();
+    }
+
+    fn toggle_toolbar_tool(&mut self, tool: ToolbarToolId, cx: &mut Context<Self>) {
+        self.settings.update(|s| s.toolbar.toggle(tool));
+        cx.notify();
+    }
+
+    fn move_toolbar_tool_up(&mut self, tool: ToolbarToolId, cx: &mut Context<Self>) {
+        self.settings.update(|s| {
+            s.toolbar.move_up(tool);
+        });
+        cx.notify();
+    }
+
+    fn move_toolbar_tool_down(&mut self, tool: ToolbarToolId, cx: &mut Context<Self>) {
+        self.settings.update(|s| {
+            s.toolbar.move_down(tool);
+        });
+        cx.notify();
+    }
+
+    fn reset_toolbar_tools(&mut self, cx: &mut Context<Self>) {
+        self.settings.update(|s| s.toolbar.reset());
         cx.notify();
     }
 
@@ -724,6 +753,142 @@ impl PreferencesView {
         col
     }
 
+    fn render_toolbar_tab(
+        &self,
+        current: &AppSettings,
+        t: &'static Strings,
+        p: NativePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let visible = &current.toolbar.visible_tools;
+        let hidden: Vec<ToolbarToolId> = ToolbarToolId::all()
+            .into_iter()
+            .filter(|id| !visible.contains(id))
+            .collect();
+
+        let mut list = div().flex().flex_col().gap(px(6.0));
+        for (idx, &tool) in visible.iter().enumerate() {
+            let can_up = idx > 0;
+            let can_down = idx + 1 < visible.len();
+            let tool_key = tool as usize;
+            list = list.child(
+                div()
+                    .id(("tb-row-vis", tool_key))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(p.track_bg)
+                    .border_1()
+                    .border_color(p.top_divider)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                Switch::new(("tb-switch-vis", tool_key))
+                                    .checked(true)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_toolbar_tool(tool, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(p.fg)
+                                    .child(t.toolbar_tool_label(tool)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                Button::new(("tb-up", tool_key))
+                                    .xsmall()
+                                    .ghost()
+                                    .disabled(!can_up)
+                                    .label("↑")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.move_toolbar_tool_up(tool, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(("tb-down", tool_key))
+                                    .xsmall()
+                                    .ghost()
+                                    .disabled(!can_down)
+                                    .label("↓")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.move_toolbar_tool_down(tool, cx);
+                                    })),
+                            ),
+                    ),
+            );
+        }
+
+        for tool in hidden {
+            let tool_key = tool as usize;
+            list = list.child(
+                div()
+                    .id(("tb-row-hid", tool_key))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(p.track_bg)
+                    .border_1()
+                    .border_color(p.top_divider)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                Switch::new(("tb-switch-hid", tool_key))
+                                    .checked(false)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_toolbar_tool(tool, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(p.caption)
+                                    .child(t.toolbar_tool_label(tool)),
+                            ),
+                    ),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(caption_text(t.nav_toolbar_desc, p))
+                    .child(mac_blue_tint_button(
+                        "tb-reset-default",
+                        t.btn_reset_default,
+                        p,
+                        cx.listener(|this, _, _, cx| {
+                            this.reset_toolbar_tools(cx);
+                        }),
+                    )),
+            )
+            .child(list)
+    }
+
     fn render_shortcuts_tab(&self, t: &'static Strings, p: NativePalette) -> impl IntoElement {
         div()
             .flex()
@@ -916,6 +1081,16 @@ impl Render for PreferencesView {
                         }),
                     ))
                     .child(toolbar_tab(
+                        "tab-toolbar",
+                        "icons/paintbrush.svg",
+                        t.nav_toolbar,
+                        self.active_tab == PreferencesTab::Toolbar,
+                        p,
+                        cx.listener(|this, _, _, cx| {
+                            this.select_tab(PreferencesTab::Toolbar, cx);
+                        }),
+                    ))
+                    .child(toolbar_tab(
                         "tab-permissions",
                         "icons/shield-check.svg",
                         t.nav_permissions,
@@ -941,6 +1116,7 @@ impl Render for PreferencesView {
             PreferencesTab::General => {
                 div().child(self.render_general_tab(&current, lang, t, p, cx))
             }
+            PreferencesTab::Toolbar => div().child(self.render_toolbar_tab(&current, t, p, cx)),
             PreferencesTab::Permissions => {
                 div().child(self.render_permissions_tab(&current, t, p, cx))
             }

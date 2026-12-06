@@ -37,7 +37,7 @@ use captr_core::image::{
 };
 use captr_core::ocr::{NormalizedTextBlock, OcrLayerState};
 use captr_core::selection::{ResizeHandle, SelectionHit};
-use captr_core::settings::ResolvedLanguage;
+use captr_core::settings::{ResolvedLanguage, ToolbarConfig};
 use captr_core::window::WindowSnapshot;
 use captr_platform::{PlatformServices, save_rgba_as_png};
 use gpui_kit::{
@@ -241,6 +241,7 @@ pub struct CaptureOverlayView {
     /// acquisition and `AppSettings` cloning on 120Hz mouse moves / renders).
     session_lang: ResolvedLanguage,
     surface_theme: SurfaceTheme,
+    toolbar_config: ToolbarConfig,
     ui_element_snap_enabled: bool,
     last_ui_probe: Option<Instant>,
     cached_ui_rect: Option<LogicalRect>,
@@ -316,6 +317,7 @@ impl CaptureOverlayView {
             settings,
             session_lang: resolve_language(cfg.language),
             surface_theme: SurfaceTheme::resolve(cfg.theme),
+            toolbar_config: cfg.toolbar,
             ui_element_snap_enabled: cfg.ui_element_snap,
             last_ui_probe: None,
             cached_ui_rect: None,
@@ -344,6 +346,7 @@ impl CaptureOverlayView {
 
         let cfg = self.settings.get();
         self.surface_theme = SurfaceTheme::resolve(cfg.theme);
+        self.toolbar_config = cfg.toolbar.clone();
         self.beautify = BeautifyConfig {
             enabled: false,
             ..cfg.beautify
@@ -2520,6 +2523,7 @@ impl Render for CaptureOverlayView {
                 ocr_selected_count,
                 active_tooltip_id,
                 self.beautify,
+                &self.toolbar_config,
                 self.session_lang,
                 surface_theme,
                 cx,
