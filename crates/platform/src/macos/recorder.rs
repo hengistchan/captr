@@ -620,7 +620,10 @@ fn decode_gif_preview_stream(
         let delay_ms = (u64::from(frame.delay) * 10).max(20);
         total_ms = total_ms.saturating_add(delay_ms);
 
-        if !consumer_alive || count >= max_frames {
+        if !consumer_alive {
+            break;
+        }
+        if count >= max_frames {
             continue;
         }
         let fw = usize::from(frame.width);

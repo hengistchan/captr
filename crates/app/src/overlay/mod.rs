@@ -225,6 +225,8 @@ pub struct CaptureOverlayView {
     ui_element_snap_enabled: bool,
     last_ui_probe: Option<Instant>,
     cached_ui_rect: Option<LogicalRect>,
+    ui_probe_in_flight: bool,
+    ui_probe_seq: u64,
     pointer_seen: bool,
     hovered_selection_hit: SelectionHit,
     last_draft_cursor: Option<LogicalPoint>,
@@ -314,6 +316,8 @@ impl CaptureOverlayView {
             ui_element_snap_enabled: cfg.ui_element_snap,
             last_ui_probe: None,
             cached_ui_rect: None,
+            ui_probe_in_flight: false,
+            ui_probe_seq: 0,
             pointer_seen: false,
             hovered_selection_hit: SelectionHit::Outside,
             last_draft_cursor: None,
@@ -429,6 +433,8 @@ impl CaptureOverlayView {
         self.ocr_layer = None;
         self.last_ui_probe = None;
         self.cached_ui_rect = None;
+        self.ui_probe_in_flight = false;
+        self.ui_probe_seq = self.ui_probe_seq.wrapping_add(1);
         self.pointer_seen = false;
         self.hovered_selection_hit = SelectionHit::Outside;
         self.last_draft_cursor = None;
@@ -1493,36 +1499,69 @@ impl CaptureOverlayView {
         let prev_snap = self.session.hovered_snap();
         let prev_sel = self.session.selection();
 
-        let ui_element_rect = if self.session.phase() == CapturePhase::HoverSnap
-            && self.ui_element_snap_enabled
-        {
-            let now = Instant::now();
-            let should_probe = self
-                .last_ui_probe
-                .is_none_or(|prev| now.duration_since(prev) >= UI_ELEMENT_PROBE_INTERVAL);
-            if should_probe {
-                self.last_ui_probe = Some(now);
-                let global_pt =
-                    LogicalPoint::new(self.display.bounds.x + pos.x, self.display.bounds.y + pos.y);
-                self.cached_ui_rect = self
-                    .services
-                    .ui_elements
-                    .hit_test_element(global_pt)
-                    .ok()
-                    .flatten()
-                    .map(|rect| {
-                        LogicalRect::new(
-                            rect.x - self.display.bounds.x,
-                            rect.y - self.display.bounds.y,
-                            rect.width,
-                            rect.height,
-                        )
-                    });
-            }
-            self.cached_ui_rect
-        } else {
-            None
-        };
+        let ui_element_rect =
+            if self.session.phase() == CapturePhase::HoverSnap && self.ui_element_snap_enabled {
+                let now = Instant::now();
+                let should_probe = !self.ui_probe_in_flight
+                    && self
+                        .last_ui_probe
+                        .is_none_or(|prev| now.duration_since(prev) >= UI_ELEMENT_PROBE_INTERVAL);
+                if should_probe {
+                    self.last_ui_probe = Some(now);
+                    self.ui_probe_in_flight = true;
+                    self.ui_probe_seq = self.ui_probe_seq.wrapping_add(1);
+                    let seq = self.ui_probe_seq;
+                    let ui_elements = Arc::clone(&self.services.ui_elements);
+                    let disp_x = self.display.bounds.x;
+                    let disp_y = self.display.bounds.y;
+                    let global_pt = LogicalPoint::new(disp_x + pos.x, disp_y + pos.y);
+                    // Run AXUIElement Mach IPC off the main thread so 120Hz cursor
+                    // tracking and loupe updates never stall behind slow Electron/browser apps.
+                    cx.spawn(async move |weak, cx| {
+                        let local_rect =
+                            cx.background_executor()
+                                .spawn(async move {
+                                    ui_elements.hit_test_element(global_pt).ok().flatten().map(
+                                        |rect| {
+                                            LogicalRect::new(
+                                                rect.x - disp_x,
+                                                rect.y - disp_y,
+                                                rect.width,
+                                                rect.height,
+                                            )
+                                        },
+                                    )
+                                })
+                                .await;
+                        let _ = weak.update(cx, |view, cx| {
+                            view.ui_probe_in_flight = false;
+                            if view.ui_probe_seq != seq
+                                || view.session.phase() != CapturePhase::HoverSnap
+                            {
+                                return;
+                            }
+                            if view.cached_ui_rect != local_rect {
+                                view.cached_ui_rect = local_rect;
+                                let prev_snap = view.session.hovered_snap();
+                                let cursor = view.session.cursor();
+                                view.session.on_pointer_move(
+                                    cursor,
+                                    &view.window_snapshot,
+                                    Some(view.own_pid),
+                                    local_rect,
+                                );
+                                if view.session.hovered_snap() != prev_snap {
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                self.cached_ui_rect
+            } else {
+                None
+            };
 
         self.session.on_pointer_move(
             pos,

@@ -2,7 +2,7 @@
 //! the underlying scrolling app and stitches them via `captr_core::scroll`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use captr_core::coords::{LogicalPoint, LogicalRect, PhysicalRect, PhysicalSize};
@@ -55,8 +55,42 @@ pub struct ScrollHudView {
     last_mismatch: bool,
 }
 
+static ACTIVE_SCROLL_HUD: OnceLock<Mutex<Option<AnyWindowHandle>>> = OnceLock::new();
+
+fn active_scroll_slot() -> &'static Mutex<Option<AnyWindowHandle>> {
+    ACTIVE_SCROLL_HUD.get_or_init(|| Mutex::new(None))
+}
+
+fn register_active_scroll_hud(handle: AnyWindowHandle) {
+    if let Ok(mut guard) = active_scroll_slot().lock() {
+        *guard = Some(handle);
+    }
+}
+
+fn clear_active_scroll_hud() {
+    if let Ok(mut guard) = active_scroll_slot().lock() {
+        *guard = None;
+    }
+}
+
+/// Closes any currently active Scroll Capture HUD + guide border so at most
+/// one scroll capture session can run at a time.
+pub fn cancel_active_scroll_capture(cx: &mut AsyncApp) {
+    let prev = active_scroll_slot().lock().ok().and_then(|mut g| g.take());
+    if let Some(handle) = prev {
+        let _ = handle.update(cx, |root, window, cx| {
+            if let Ok(hud) = root.downcast::<ScrollHudView>() {
+                hud.update(cx, |view, cx| view.close_guide_and_hud(window, cx));
+            } else {
+                window.remove_window();
+            }
+        });
+    }
+}
+
 impl Drop for ScrollHudView {
     fn drop(&mut self) {
+        clear_active_scroll_hud();
         self.active.store(false, Ordering::SeqCst);
     }
 }
@@ -240,8 +274,10 @@ impl ScrollHudView {
                     .ok()
                     .and_then(|mut g| g.take())
                     .map(ScrollStitcher::into_image);
-                if let Some(image) = image {
-                    let _ = clipboard.write_image_rgba(&image.rgba, image.size);
+                if let Some(image) = image
+                    && let Err(err) = clipboard.write_image_rgba(&image.rgba, image.size)
+                {
+                    tracing::error!(error = %err, "failed to copy scroll capture to clipboard");
                 }
             })
             .detach();
@@ -258,8 +294,14 @@ impl ScrollHudView {
                     .ok()
                     .and_then(|mut g| g.take())
                     .map(ScrollStitcher::into_image);
-                if let Some(image) = image {
-                    let _ = save_rgba_as_png(&image.rgba, image.size, &path);
+                if let Some(image) = image
+                    && let Err(err) = save_rgba_as_png(&image.rgba, image.size, &path)
+                {
+                    tracing::error!(
+                        error = %err,
+                        path = %path.display(),
+                        "failed to save scroll capture PNG"
+                    );
                 }
             })
             .detach();
@@ -502,6 +544,7 @@ pub fn spawn_scroll_hud(
     cx: &mut AsyncApp,
 ) {
     let scale = scale_factor.max(1.0);
+    cancel_active_scroll_capture(cx);
     let guide_bounds = LogicalRect::new(
         global_origin.x - 2.0,
         global_origin.y - 2.0,
@@ -563,7 +606,7 @@ pub fn spawn_scroll_hud(
 
     let overlay_ext = Arc::clone(&services.overlay);
     let mut hud_raw: Option<RawWindowHandle> = None;
-    let _ = cx.open_window(options, |window, cx| {
+    if let Ok(hud_handle) = cx.open_window(options, |window, cx| {
         if let Ok(handle) = HasWindowHandle::window_handle(window) {
             hud_raw = Some(handle.as_raw());
         }
@@ -583,7 +626,9 @@ pub fn spawn_scroll_hud(
                 cx,
             )
         })
-    });
+    }) {
+        register_active_scroll_hud(hud_handle.into());
+    }
     if let Some(raw) = hud_raw {
         let _ = overlay_ext.configure_window(
             raw,

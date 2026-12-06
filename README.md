@@ -36,7 +36,8 @@ Press `⌘⇧R` (or pick **Record Screen** from the menu bar) to select any wind
 - **MP4 (H.264 / HEVC) at 30 / 60 FPS**: Uses macOS 15+ `ScreenCaptureKit` (`SCStream` + `SCRecordingOutput`) for zero-copy hardware Media Engine encoding. Switch between universal **H.264** and compact high-clarity **HEVC** right in the setup bar.
 - **Crisp, Compact GIFs at 10 / 15 FPS**: GPU-side hardware downscaling with cursor capture, frame-delta dirty-rectangle compression, and NeuQuant palette optimization keep GIFs sharp and lightweight.
 - **System Audio & Microphone**: Capture system audio (with automatic self-audio exclusion to prevent feedback loops) and toggle microphone input with progressive permission prompting.
-- **Floating Recording HUD & Instant Preview Modal**: A minimal floating pill shows live elapsed time and Stop (`■`) outside your capture region. Stopping opens a clean native preview modal with instant streaming Frame 0 playback, click-to-scrub progress bar, **Open in Player**, **Save to Disk (`⌘S`)**, **Copy to Clipboard (`⌘C`)**, or **Discard (`Esc`)**.
+- **Presentation Overlays (Clicks & Keystrokes)**: Optional live animated click highlight ripples and floating Keystroke HUD pill recorded right into your MP4/GIF (honoring macOS Reduce Motion).
+- **Floating Recording HUD, Timeline Trim & Instant Preview**: A minimal floating pill shows live elapsed time and Stop (`■`) outside your capture region (press `⌘⇧R` again anytime to stop globally). Stopping opens a native preview modal with instant streaming Frame 0 playback, interactive **In/Out timeline Trim handles** (lossless MP4 Passthrough + GIF frame trimming), **Open in Player**, **Save to Disk (`⌘S`)**, **Copy to Clipboard (`⌘C`)**, or **Discard (`Esc`)**.
 
 ### 🎯 Instant Multi-Monitor Capture & Smart Snap
 - **Per-Display Retina Freeze**: Captures all connected displays in parallel via `ScreenCaptureKit` at each screen's native `backingScaleFactor` — no blurry scaling on mixed 1x/2x setups, no stale cursor baked in.
@@ -75,7 +76,7 @@ Press `P` to float any capture as a borderless, always-on-top reference window:
 - **Clean Chrome**: Right-click or hover the minimal `⋯` pill for quick actions; double-click or press `Esc` to dismiss.
 
 ### ⚙️ Native macOS Preferences
-A clean, bilingual (English / 简体中文, auto-following macOS locale) Preferences window with dark & light modes, live global hotkey switching, toolbar customization, custom save directory picker, and progressive privacy permission controls.
+A clean, bilingual (English / 简体中文, auto-following macOS locale) Preferences window with dark & light modes, live global hotkey switching, toolbar customization, custom save directory picker, **Launch at Login (`SMAppService`)**, **in-app Update Check**, and progressive privacy permission controls.
 
 <div align="center">
   <img src="./docs/assets/preferences-general.png" alt="Captr General Preferences" width="405" />
