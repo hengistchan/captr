@@ -17,6 +17,7 @@ use objc2_app_kit::{
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGColorSpace, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo,
+    kCGColorSpaceSRGB,
 };
 use objc2_foundation::{NSAttributedStringKey, NSDictionary, NSString};
 
@@ -56,9 +57,11 @@ impl TextRasterizer for MacTextRasterizer {
             ));
         }
 
-        let color_space = CGColorSpace::new_device_rgb().ok_or_else(|| {
-            PlatformError::Backend("failed to create RGB CGColorSpace".to_string())
-        })?;
+        // SAFETY: `kCGColorSpaceSRGB` is an immutable CoreGraphics global string constant.
+        let color_space =
+            CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })).ok_or_else(|| {
+                PlatformError::Backend("failed to create sRGB CGColorSpace".to_string())
+            })?;
         let bitmap_info =
             CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
 

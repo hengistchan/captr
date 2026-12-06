@@ -117,6 +117,11 @@ pub const BEAUTIFY_PADDING_PRESETS: [u32; 3] = [24, 40, 64];
 /// Corner-radius presets in logical points (`Sharp`, `Rounded`, `Soft`).
 pub const BEAUTIFY_RADIUS_PRESETS: [u32; 3] = [0, 12, 20];
 
+/// 4x4 Bayer threshold matrix (values `0..16`).
+const BAYER_4X4: [f64; 16] = [
+    0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0,
+];
+
 /// Composites `image` onto a beautified canvas with backdrop, padding,
 /// analytical SDF rounded corners, and soft drop shadow.
 #[must_use]
@@ -185,10 +190,12 @@ pub fn apply_beautify(
             let (mut br, mut bg, mut bb, mut ba) = if let Some((c0, c1)) = gradient {
                 let t = (tx * 0.55 + ty * 0.45).clamp(0.0, 1.0);
                 let inv = 1.0 - t;
+                // 4x4 ordered dither (+-0.5 LSB) hides 8-bit gradient banding.
+                let dither = (BAYER_4X4[(y as usize & 3) * 4 + (x as usize & 3)] - 7.5) / 16.0;
                 (
-                    f64::from(c0.r) * inv + f64::from(c1.r) * t,
-                    f64::from(c0.g) * inv + f64::from(c1.g) * t,
-                    f64::from(c0.b) * inv + f64::from(c1.b) * t,
+                    f64::from(c0.r) * inv + f64::from(c1.r) * t + dither,
+                    f64::from(c0.g) * inv + f64::from(c1.g) * t + dither,
+                    f64::from(c0.b) * inv + f64::from(c1.b) * t + dither,
                     255.0,
                 )
             } else {
@@ -222,19 +229,17 @@ pub fn apply_beautify(
                 let s_idx = (sy * image.size.width as usize + sx) * 4;
                 let fg_a = (f64::from(image.rgba[s_idx + 3]) / 255.0) * cov;
                 let inv_a = 1.0 - fg_a;
-                let out_a = fg_a * 255.0 + ba * inv_a;
+                let back_a = ba / 255.0;
+                let out_a = fg_a + back_a * inv_a;
                 if out_a > 0.0 {
-                    if ba > 0.0 {
-                        br = f64::from(image.rgba[s_idx]) * fg_a + br * inv_a;
-                        bg = f64::from(image.rgba[s_idx + 1]) * fg_a + bg * inv_a;
-                        bb = f64::from(image.rgba[s_idx + 2]) * fg_a + bb * inv_a;
-                        ba = out_a;
-                    } else {
-                        br = f64::from(image.rgba[s_idx]);
-                        bg = f64::from(image.rgba[s_idx + 1]);
-                        bb = f64::from(image.rgba[s_idx + 2]);
-                        ba = out_a;
-                    }
+                    // Straight-alpha "over" operator: weight each color by its
+                    // own coverage, then un-premultiply (no dark fringes where
+                    // the rounded corner meets a transparent shadow).
+                    let back_w = back_a * inv_a;
+                    br = (f64::from(image.rgba[s_idx]) * fg_a + br * back_w) / out_a;
+                    bg = (f64::from(image.rgba[s_idx + 1]) * fg_a + bg * back_w) / out_a;
+                    bb = (f64::from(image.rgba[s_idx + 2]) * fg_a + bb * back_w) / out_a;
+                    ba = out_a * 255.0;
                 }
             }
 

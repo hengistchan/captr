@@ -32,10 +32,11 @@ use captr_core::beautify::{
 };
 use captr_core::capture::{CapturePhase, CaptureSessionState, HANDLE_HIT_RADIUS};
 use captr_core::coords::{
-    DisplayInfo, LogicalPoint, LogicalRect, LogicalSize, PhysicalPoint, PhysicalSize,
+    DisplayInfo, LogicalPoint, LogicalRect, LogicalSize, PhysicalPoint, PhysicalRect, PhysicalSize,
 };
 use captr_core::image::{
     PixelFormat, RgbaColor, crop_to_rgba, extract_loupe_grid_with_format, sample_pixel_with_format,
+    swap_red_blue_in_place,
 };
 use captr_core::ocr::{NormalizedTextBlock, OcrLayerState};
 use captr_core::selection::{ResizeHandle, SelectionHit};
@@ -51,8 +52,8 @@ use gpui_kit::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use self::canvas::{
-    build_loupe_render_image, build_render_image, pack_rgba, paint_annotations,
-    paint_beautify_frame, paint_dimmed_mask_and_guides, paint_ocr_layer,
+    build_loupe_render_image, build_render_image, build_render_image_owned_bgra, pack_rgba,
+    paint_annotations, paint_beautify_frame, paint_dimmed_mask_and_guides, paint_ocr_layer,
     paint_selected_annotation_overlay, paint_spotlight_cutouts,
 };
 use self::registry::OverlayWindowRegistry;
@@ -68,6 +69,73 @@ const TOAST_AUTO_DISMISS_MS: u64 = 1_800;
 const TOOLTIP_HOVER_DELAY_MS: u64 = 320;
 const UI_ELEMENT_PROBE_INTERVAL: Duration = Duration::from_millis(32);
 const BLUR_PREVIEW_THROTTLE: Duration = Duration::from_millis(16);
+/// Preview jobs slower than this are logged at `warn` (one 60 Hz frame).
+const BLUR_PREVIEW_SLOW: Duration = Duration::from_millis(16);
+
+/// Main-thread pointer handlers slower than this are logged at `warn`.
+const SLOW_MOUSE_MOVE: Duration = Duration::from_millis(4);
+
+/// Drop guard that logs a `warn` (target `captr::blur`) when a scope runs long.
+struct SlowScope {
+    name: &'static str,
+    limit: Duration,
+    started: Instant,
+}
+
+impl SlowScope {
+    fn new(name: &'static str, limit: Duration) -> Self {
+        Self {
+            name,
+            limit,
+            started: Instant::now(),
+        }
+    }
+}
+
+impl Drop for SlowScope {
+    fn drop(&mut self) {
+        let elapsed = self.started.elapsed();
+        if elapsed >= self.limit {
+            tracing::warn!(
+                target: "captr::blur",
+                scope = self.name,
+                elapsed_ms = elapsed.as_secs_f64() * 1000.0,
+                "slow main-thread handler"
+            );
+        }
+    }
+}
+
+/// Counters and timers for diagnosing live Mosaic / Blur preview stalls.
+///
+/// Enable with `RUST_LOG=captr::blur=debug` (per-job lines + 1s summaries);
+/// slow jobs (>16 ms) always log at `warn` under the same target.
+struct BlurPreviewStats {
+    window_start: Instant,
+    last_request_at: Option<Instant>,
+    requested: u32,
+    throttled: u32,
+    spawned: u32,
+    applied: u32,
+    stale: u32,
+    /// Background preview jobs currently running or queued.
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Default for BlurPreviewStats {
+    fn default() -> Self {
+        Self {
+            window_start: Instant::now(),
+            last_request_at: None,
+            requested: 0,
+            throttled: 0,
+            spawned: 0,
+            applied: 0,
+            stale: 0,
+            in_flight: Arc::default(),
+        }
+    }
+}
 const ANNOTATION_HIT_TOLERANCE: f64 = 7.0;
 
 /// Active drag state when moving a selected annotation or one of its endpoints.
@@ -226,6 +294,11 @@ pub struct CaptureOverlayView {
     blur_preview: Option<(LogicalRect, Arc<RenderImage>)>,
     blur_preview_seq: u64,
     last_blur_preview_at: Option<Instant>,
+    blur_preview_running: bool,
+    blur_preview_pending: bool,
+    blur_preview_pending_force: bool,
+    /// Diagnostics for live Mosaic / Blur preview (see `captr::blur` log target).
+    blur_stats: BlurPreviewStats,
     /// Cached circular loupe texture keyed by `cursor_physical` so identical
     /// pixel positions reuse the texture, and replaced textures are explicitly
     /// evicted via `window.drop_image` (zero Metal Texture Atlas growth).
@@ -309,6 +382,10 @@ impl CaptureOverlayView {
             blur_preview: None,
             blur_preview_seq: 0,
             last_blur_preview_at: None,
+            blur_preview_running: false,
+            blur_preview_pending: false,
+            blur_preview_pending_force: false,
+            blur_stats: BlurPreviewStats::default(),
             cached_loupe: None,
             retired_images: Vec::new(),
             ocr_active: false,
@@ -394,6 +471,8 @@ impl CaptureOverlayView {
         self.exit_text_input_mode(false);
         self.blur_preview_seq = self.blur_preview_seq.wrapping_add(1);
         self.last_blur_preview_at = None;
+        self.blur_preview_pending = false;
+        self.blur_preview_pending_force = false;
         self.ocr_active = false;
         self.ocr_loading = false;
         self.ocr_layer = None;
@@ -414,6 +493,8 @@ impl CaptureOverlayView {
 
     fn retire_blur_preview(&mut self) {
         self.blur_preview_seq = self.blur_preview_seq.wrapping_add(1);
+        self.blur_preview_pending = false;
+        self.blur_preview_pending_force = false;
         if let Some((_, old_img)) = self.blur_preview.take() {
             self.retired_images.push(old_img);
         }
@@ -609,6 +690,76 @@ impl CaptureOverlayView {
         cx.notify();
     }
 
+    /// Computes the tightest dirty `(logical, physical)` sub-rectangle covering all
+    /// Mosaic/Blur `shapes` within `sel_rect` / `sel_phys`, padded for blur kernels
+    /// and snapped to any `MosaicBrush` grid so preview pixels match final export.
+    fn blur_preview_dirty_rect(
+        sel_rect: LogicalRect,
+        sel_phys: PhysicalRect,
+        scale_factor: f64,
+        shapes: &[AnnotationShape],
+    ) -> Option<(LogicalRect, PhysicalRect)> {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut grid_align_phys = 1_i32;
+
+        for shape in shapes {
+            if let Some(bb) = shape.bounding_box() {
+                min_x = min_x.min(bb.x);
+                min_y = min_y.min(bb.y);
+                max_x = max_x.max(bb.max_x());
+                max_y = max_y.max(bb.max_y());
+            }
+            if let AnnotationShape::MosaicBrush { block_size, .. } = shape {
+                let phys_block = ((f64::from(*block_size) * scale_factor).round() as i32).max(2);
+                grid_align_phys = grid_align_phys.max(phys_block);
+            }
+        }
+        if !min_x.is_finite() {
+            return None;
+        }
+
+        // Pad generously for 3-pass Gaussian blur (`max_blur = 28` -> 3*28 = 84px)
+        // and brush stroke radius.
+        let pad_logical = (90.0 / scale_factor.max(1.0)).max(24.0);
+        let lx1 = (min_x - pad_logical).max(sel_rect.x);
+        let ly1 = (min_y - pad_logical).max(sel_rect.y);
+        let lx2 = (max_x + pad_logical).min(sel_rect.max_x());
+        let ly2 = (max_y + pad_logical).min(sel_rect.max_y());
+        if lx2 <= lx1 || ly2 <= ly1 {
+            return None;
+        }
+
+        let sel_x_end = sel_phys.x + sel_phys.width as i32;
+        let sel_y_end = sel_phys.y + sel_phys.height as i32;
+        let mut dx1 = (((lx1 - sel_rect.x) * scale_factor).floor() as i32).max(0);
+        let mut dy1 = (((ly1 - sel_rect.y) * scale_factor).floor() as i32).max(0);
+        if grid_align_phys > 1 {
+            dx1 = (dx1 / grid_align_phys) * grid_align_phys;
+            dy1 = (dy1 / grid_align_phys) * grid_align_phys;
+        }
+        let px1 = (sel_phys.x + dx1).clamp(sel_phys.x, sel_x_end);
+        let py1 = (sel_phys.y + dy1).clamp(sel_phys.y, sel_y_end);
+        let px2 =
+            (sel_phys.x + ((lx2 - sel_rect.x) * scale_factor).ceil() as i32).clamp(px1, sel_x_end);
+        let py2 =
+            (sel_phys.y + ((ly2 - sel_rect.y) * scale_factor).ceil() as i32).clamp(py1, sel_y_end);
+        if px2 <= px1 || py2 <= py1 {
+            return None;
+        }
+
+        let dirty_phys = PhysicalRect::new(px1, py1, (px2 - px1) as u32, (py2 - py1) as u32);
+        let dirty_logical = LogicalRect::new(
+            sel_rect.x + f64::from(px1 - sel_phys.x) / scale_factor,
+            sel_rect.y + f64::from(py1 - sel_phys.y) / scale_factor,
+            f64::from(dirty_phys.width) / scale_factor,
+            f64::from(dirty_phys.height) / scale_factor,
+        );
+        Some((dirty_logical, dirty_phys))
+    }
+
     fn is_mosaic_or_blur(shape: &AnnotationShape) -> bool {
         matches!(
             shape,
@@ -654,53 +805,183 @@ impl CaptureOverlayView {
             return;
         }
 
+        let frame_size = self.frame_size;
+        let sel_rect = sel.rect();
+        let scale_factor = self.display.scale_factor;
+        let Some((dirty_rect, dirty_phys)) =
+            Self::blur_preview_dirty_rect(sel_rect, phys_rect, scale_factor, &shapes)
+        else {
+            self.blur_preview_running = false;
+            self.retire_blur_preview();
+            return;
+        };
+
         let now = Instant::now();
+        let since_last_request_ms = self
+            .blur_stats
+            .last_request_at
+            .map(|prev| now.duration_since(prev).as_secs_f64() * 1000.0);
+        self.blur_stats.last_request_at = Some(now);
+        self.blur_stats.requested += 1;
+        if self.blur_preview_running {
+            // Coalesce while a job is in flight; `force` upgrades the pending
+            // request so mouse-up always gets an up-to-date frame.
+            self.blur_preview_pending = true;
+            self.blur_preview_pending_force |= force;
+            self.blur_stats.throttled += 1;
+            return;
+        }
         if !force
             && self
                 .last_blur_preview_at
                 .is_some_and(|prev| now.duration_since(prev) < BLUR_PREVIEW_THROTTLE)
         {
+            self.blur_stats.throttled += 1;
             return;
         }
+        self.blur_preview_running = true;
+        self.blur_preview_pending = false;
+        self.blur_preview_pending_force = false;
         self.last_blur_preview_at = Some(now);
+        self.blur_stats.spawned += 1;
+        let in_flight_now = self
+            .blur_stats
+            .in_flight
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let in_flight = Arc::clone(&self.blur_stats.in_flight);
+        let shape_count = shapes.len();
+        let draft_points = self.draft_brush_points.len();
+        let phys_w = dirty_phys.width;
+        let phys_h = dirty_phys.height;
+        if tracing::enabled!(target: "captr::blur", tracing::Level::DEBUG) {
+            tracing::debug!(
+                target: "captr::blur",
+                seq = self.blur_preview_seq.wrapping_add(1),
+                force,
+                shapes = shape_count,
+                draft_points,
+                sel_phys = %format!("{phys_w}x{phys_h}"),
+                in_flight = in_flight_now,
+                since_last_request_ms = since_last_request_ms.unwrap_or(0.0),
+                "blur preview job queued"
+            );
+        }
+        if now.duration_since(self.blur_stats.window_start) >= Duration::from_secs(1) {
+            let st = &self.blur_stats;
+            tracing::debug!(
+                target: "captr::blur",
+                requested = st.requested,
+                throttled = st.throttled,
+                spawned = st.spawned,
+                applied = st.applied,
+                stale = st.stale,
+                in_flight = in_flight_now,
+                "blur preview 1s summary"
+            );
+            let in_flight_keep = Arc::clone(&self.blur_stats.in_flight);
+            self.blur_stats = BlurPreviewStats {
+                in_flight: in_flight_keep,
+                ..BlurPreviewStats::default()
+            };
+        }
         self.blur_preview_seq = self.blur_preview_seq.wrapping_add(1);
         let seq = self.blur_preview_seq;
 
-        let frame_size = self.frame_size;
-        let sel_rect = sel.rect();
-        let scale_factor = self.display.scale_factor;
-
+        let queued_at = Instant::now();
         cx.spawn(async move |this, cx| {
             let built = cx
                 .background_executor()
                 .spawn(async move {
+                    let started = Instant::now();
+                    let queue_ms = started.duration_since(queued_at).as_secs_f64() * 1000.0;
                     let bgra = source_image.as_bytes(0)?;
                     let mut cropped =
-                        crop_to_rgba(bgra, frame_size, PixelFormat::Bgra8, phys_rect)?;
+                        crop_to_rgba(bgra, frame_size, PixelFormat::Bgra8, dirty_phys)?;
+                    let crop_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    let composite_started = Instant::now();
                     composite_annotations(
                         &mut cropped,
-                        LogicalPoint::new(sel_rect.x, sel_rect.y),
+                        LogicalPoint::new(dirty_rect.x, dirty_rect.y),
                         scale_factor,
                         &shapes,
                     );
-                    Some(build_render_image(&cropped.rgba, cropped.size))
+                    let composite_ms = composite_started.elapsed().as_secs_f64() * 1000.0;
+                    let image_started = Instant::now();
+                    swap_red_blue_in_place(&mut cropped.rgba);
+                    let image = build_render_image_owned_bgra(cropped.rgba, cropped.size);
+                    let image_ms = image_started.elapsed().as_secs_f64() * 1000.0;
+                    let total = started.elapsed();
+                    if total >= BLUR_PREVIEW_SLOW {
+                        tracing::warn!(
+                            target: "captr::blur",
+                            seq,
+                            queue_ms,
+                            crop_ms,
+                            composite_ms,
+                            image_ms,
+                            total_ms = total.as_secs_f64() * 1000.0,
+                            shapes = shape_count,
+                            draft_points,
+                            sel_phys = %format!("{phys_w}x{phys_h}"),
+                            "slow blur preview job"
+                        );
+                    } else {
+                        tracing::debug!(
+                            target: "captr::blur",
+                            seq,
+                            queue_ms,
+                            crop_ms,
+                            composite_ms,
+                            image_ms,
+                            total_ms = total.as_secs_f64() * 1000.0,
+                            "blur preview job done"
+                        );
+                    }
+                    Some(image)
                 })
                 .await;
+            in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
 
             let _ = this.update(cx, |overlay, cx| {
+                overlay.blur_preview_running = false;
+                let apply_latency_ms = queued_at.elapsed().as_secs_f64() * 1000.0;
                 if overlay.blur_preview_seq != seq {
+                    overlay.blur_stats.stale += 1;
+                    tracing::debug!(
+                        target: "captr::blur",
+                        seq,
+                        latest_seq = overlay.blur_preview_seq,
+                        apply_latency_ms,
+                        "discarded stale blur preview"
+                    );
                     if let Some(stale) = built {
                         overlay.retired_images.push(stale);
                     }
-                    return;
+                } else {
+                    if let Some((_, old_img)) = overlay.blur_preview.take() {
+                        overlay.retired_images.push(old_img);
+                    }
+                    if let Some(next_img) = built {
+                        overlay.blur_preview = Some((dirty_rect, next_img));
+                    }
+                    overlay.blur_stats.applied += 1;
+                    tracing::debug!(
+                        target: "captr::blur",
+                        seq,
+                        apply_latency_ms,
+                        retired_images = overlay.retired_images.len(),
+                        "applied blur preview"
+                    );
+                    cx.notify();
                 }
-                if let Some((_, old_img)) = overlay.blur_preview.take() {
-                    overlay.retired_images.push(old_img);
+
+                if overlay.blur_preview_pending {
+                    let pending_force = overlay.blur_preview_pending_force;
+                    overlay.blur_preview_pending = false;
+                    overlay.blur_preview_pending_force = false;
+                    overlay.rebuild_blur_preview(pending_force, cx);
                 }
-                if let Some(next_img) = built {
-                    overlay.blur_preview = Some((sel_rect, next_img));
-                }
-                cx.notify();
             });
         })
         .detach();
@@ -1291,6 +1572,7 @@ impl CaptureOverlayView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let _slow_guard = SlowScope::new("on_mouse_move", SLOW_MOUSE_MOVE);
         let pos = LogicalPoint::new(
             f64::from(f32::from(event.position.x)),
             f64::from(f32::from(event.position.y)),

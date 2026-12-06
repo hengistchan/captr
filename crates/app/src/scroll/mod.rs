@@ -25,7 +25,7 @@ use crate::pin::spawn_smart_pin;
 use crate::settings::SharedSettings;
 use crate::tokens::{SurfaceTheme, floating_capsule_shadow_for, metrics};
 
-const SCROLL_POLL_INTERVAL_MS: u64 = 180;
+const SCROLL_POLL_INTERVAL_MS: u64 = 90;
 const HUD_WIDTH: f64 = 380.0;
 const HUD_HEIGHT: f64 = 42.0;
 
@@ -44,6 +44,8 @@ pub struct ScrollHudView {
     focus_handle: FocusHandle,
     guide_window: Option<AnyWindowHandle>,
     active: bool,
+    /// `true` while the most recent frame could not be aligned.
+    last_mismatch: bool,
 }
 
 struct ScrollGuideView;
@@ -92,6 +94,7 @@ impl ScrollHudView {
             focus_handle,
             guide_window,
             active: true,
+            last_mismatch: false,
         };
         view.start_sampling_loop(cx);
         view
@@ -124,10 +127,12 @@ impl ScrollHudView {
                         if !hud.active {
                             return;
                         }
-                        if matches!(
-                            hud.stitcher.append_frame(&frame),
-                            ScrollAppendOutcome::Stitched { .. }
-                        ) {
+                        let outcome = hud.stitcher.append_frame(&frame);
+                        let mismatch = outcome == ScrollAppendOutcome::Mismatch;
+                        let changed = mismatch != hud.last_mismatch
+                            || matches!(outcome, ScrollAppendOutcome::Stitched { .. });
+                        hud.last_mismatch = mismatch;
+                        if changed {
                             cx.notify();
                         }
                     });
@@ -233,12 +238,16 @@ impl Render for ScrollHudView {
         let t = strings(self.lang);
         let theme = self.surface_theme;
         let sz = self.stitcher.size();
-        let status = format!(
+        let mut status = format!(
             "{} × {} px · {}",
             sz.width,
             sz.height,
             self.stitcher.frame_count()
         );
+        if self.last_mismatch {
+            status.push_str(" · ");
+            status.push_str(t.scroll_too_fast);
+        }
 
         div()
             .id("captr-scroll-hud")
@@ -401,28 +410,32 @@ pub fn spawn_scroll_hud(
         titlebar: None,
         window_background: WindowBackgroundAppearance::Transparent,
         focus: false,
-        show: true,
+        show: false,
         kind: WindowKind::PopUp,
         is_movable: false,
         is_resizable: false,
         ..Default::default()
     };
-    let overlay_ext = Arc::clone(&services.overlay);
+    let mut guide_raw: Option<RawWindowHandle> = None;
     let guide_window: Option<AnyWindowHandle> = cx
         .open_window(guide_options, |window, cx| {
             if let Ok(handle) = HasWindowHandle::window_handle(window) {
-                let raw: RawWindowHandle = handle.as_raw();
-                let _ = overlay_ext.configure_window(
-                    raw,
-                    OverlayWindowMode::ScrollGuide {
-                        bounds: guide_bounds,
-                    },
-                );
+                guide_raw = Some(handle.as_raw());
             }
             cx.new(|_| ScrollGuideView)
         })
         .ok()
         .map(Into::into);
+    // Configure native NSWindow OUTSIDE `cx.open_window` so synchronous AppKit
+    // resize/display callbacks never collide with GPUI's `App` RefCell borrow.
+    if let Some(raw) = guide_raw {
+        let _ = services.overlay.configure_window(
+            raw,
+            OverlayWindowMode::ScrollGuide {
+                bounds: guide_bounds,
+            },
+        );
+    }
 
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(gpui_kit::Bounds::new(
@@ -432,7 +445,7 @@ pub fn spawn_scroll_hud(
         titlebar: None,
         window_background: WindowBackgroundAppearance::Transparent,
         focus: true,
-        show: true,
+        show: false,
         kind: WindowKind::PopUp,
         is_movable: true,
         is_resizable: false,
@@ -440,17 +453,10 @@ pub fn spawn_scroll_hud(
     };
 
     let overlay_ext = Arc::clone(&services.overlay);
+    let mut hud_raw: Option<RawWindowHandle> = None;
     let _ = cx.open_window(options, |window, cx| {
         if let Ok(handle) = HasWindowHandle::window_handle(window) {
-            let raw: RawWindowHandle = handle.as_raw();
-            let _ = overlay_ext.configure_window(
-                raw,
-                OverlayWindowMode::SmartPin {
-                    bounds: Some(hud_bounds),
-                    opacity: 1.0,
-                    make_key: true,
-                },
-            );
+            hud_raw = Some(handle.as_raw());
         }
         cx.new(|cx| {
             ScrollHudView::new(
@@ -469,4 +475,14 @@ pub fn spawn_scroll_hud(
             )
         })
     });
+    if let Some(raw) = hud_raw {
+        let _ = overlay_ext.configure_window(
+            raw,
+            OverlayWindowMode::SmartPin {
+                bounds: Some(hud_bounds),
+                opacity: 1.0,
+                make_key: true,
+            },
+        );
+    }
 }

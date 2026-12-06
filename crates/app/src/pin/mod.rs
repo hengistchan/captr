@@ -10,6 +10,10 @@ pub mod registry;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Window after the last pinch/scroll zoom during which native window size
+/// changes are treated as our own and not synced back into `PinState`.
+const ZOOM_SYNC_GRACE: Duration = Duration::from_millis(250);
+
 use captr_core::coords::{LogicalPoint, LogicalRect, LogicalSize, PhysicalSize};
 use captr_core::ocr::{NormalizedTextBlock, OcrLayerState};
 use captr_core::pin::PinState;
@@ -48,6 +52,12 @@ pub struct SmartPinView {
     ocr_loading: bool,
     drag_pending_origin: Option<LogicalPoint>,
     last_viewport_size: Option<LogicalSize>,
+    /// While a programmatic zoom (pinch / scroll) is resizing the native window
+    /// asynchronously, the live viewport lags behind `state`; syncing the scale
+    /// back from it would discard queued zoom increments.
+    zoom_in_flight_until: Option<Instant>,
+    zoom_resize_seq: u64,
+    zoom_resize_armed: bool,
     hovered: bool,
     menu_open: bool,
     focus_handle: FocusHandle,
@@ -95,6 +105,9 @@ impl SmartPinView {
             ocr_loading: false,
             drag_pending_origin: None,
             last_viewport_size: None,
+            zoom_in_flight_until: None,
+            zoom_resize_seq: 0,
+            zoom_resize_armed: false,
             hovered: false,
             menu_open: false,
             focus_handle,
@@ -172,35 +185,94 @@ impl SmartPinView {
     fn apply_zoom(
         &mut self,
         zoom_fn: impl FnOnce(&mut PinState) -> LogicalSize,
+        window: Option<&Window>,
         cx: &mut Context<Self>,
     ) {
         let new_size = zoom_fn(&mut self.state);
+        self.zoom_in_flight_until = Some(Instant::now() + ZOOM_SYNC_GRACE);
+        self.zoom_resize_seq = self.zoom_resize_seq.wrapping_add(1);
         if let Some(layer) = &mut self.ocr_layer {
             layer.reproject(LogicalRect::new(0.0, 0.0, new_size.width, new_size.height));
         }
         self.show_toast(format!("{}%", self.state.scale_percent()), cx);
-
-        if let Some(raw) = self.raw_handle {
-            let overlay = Arc::clone(&self.services.overlay);
-            let state_copy = self.state;
-            cx.spawn(async move |_, _cx| {
-                let target_bounds = overlay
-                    .window_bounds(raw)
-                    .ok()
-                    .flatten()
-                    .map(|prev| state_copy.centered_bounds_from(prev));
-                let _ = overlay.configure_window(
-                    raw,
-                    OverlayWindowMode::SmartPin {
-                        bounds: target_bounds,
-                        opacity: state_copy.opacity(),
-                        make_key: false,
-                    },
-                );
-            })
-            .detach();
+        if self.raw_handle.is_some() {
+            // `resize_pin_window` triggers `bounds_changed` -> single render at
+            // the new size, avoiding a duplicate intermediate render at the old size.
+            self.schedule_zoom_resize(window, cx);
+        } else {
+            cx.notify();
         }
-        cx.notify();
+    }
+
+    fn schedule_zoom_resize(&mut self, window: Option<&Window>, cx: &mut Context<Self>) {
+        if self.raw_handle.is_none() {
+            return;
+        }
+        if let Some(win) = window {
+            // Coalesce to the display's VSync (`CVDisplayLink`) so rapid 120Hz
+            // trackpad events align cleanly instead of beating against a timer.
+            if self.zoom_resize_armed {
+                return;
+            }
+            self.zoom_resize_armed = true;
+            let view = cx.entity().downgrade();
+            win.on_next_frame(move |_, cx| {
+                let _ = view.update(cx, |pin, cx| {
+                    pin.zoom_resize_armed = false;
+                    pin.dispatch_zoom_resize(cx);
+                });
+            });
+        } else {
+            self.dispatch_zoom_resize(cx);
+        }
+    }
+
+    fn dispatch_zoom_resize(&mut self, cx: &mut Context<Self>) {
+        let Some(raw) = self.raw_handle else {
+            return;
+        };
+        let seq = self.zoom_resize_seq;
+        let overlay = Arc::clone(&self.services.overlay);
+        let state_copy = self.state;
+        cx.spawn(async move |this, cx| {
+            let is_latest = this
+                .read_with(cx, |pin, _| pin.zoom_resize_seq == seq)
+                .unwrap_or(false);
+            if !is_latest {
+                return;
+            }
+            let t0 = Instant::now();
+            if let Ok(Some(prev)) = overlay.window_bounds(raw) {
+                let bounds_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let target_bounds = state_copy.centered_bounds_from(prev);
+                let size_unchanged = (target_bounds.width - prev.width).abs() < 0.5
+                    && (target_bounds.height - prev.height).abs() < 0.5;
+                if !size_unchanged {
+                    let t1 = Instant::now();
+                    let _ = overlay.resize_pin_window(raw, target_bounds);
+                    let resize_ms = t1.elapsed().as_secs_f64() * 1000.0;
+                    tracing::debug!(
+                        target: "captr::pin",
+                        seq,
+                        bounds_ms,
+                        resize_ms,
+                        scale_pct = state_copy.scale_percent(),
+                        "zoom resize applied"
+                    );
+                }
+            }
+            // Restore native drop shadow once zooming settles (180ms idle).
+            cx.background_executor()
+                .timer(Duration::from_millis(180))
+                .await;
+            let settled = this
+                .read_with(cx, |pin, _| pin.zoom_resize_seq == seq)
+                .unwrap_or(false);
+            if settled {
+                let _ = overlay.restore_pin_shadow(raw);
+            }
+        })
+        .detach();
     }
 
     fn adjust_opacity(&mut self, delta: f64, cx: &mut Context<Self>) {
@@ -448,7 +520,7 @@ impl SmartPinView {
         }
     }
 
-    fn on_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let delta_y = f64::from(f32::from(event.delta.pixel_delta(px(20.0)).y));
         if delta_y.abs() < 1e-4 {
             return;
@@ -457,16 +529,22 @@ impl SmartPinView {
             let opacity_delta = (delta_y * 0.002).clamp(-0.15, 0.15);
             self.adjust_opacity(opacity_delta, cx);
         } else {
-            self.apply_zoom(|pin| pin.zoom_by_scroll(delta_y), cx);
+            self.apply_zoom(|pin| pin.zoom_by_scroll(delta_y), Some(window), cx);
         }
     }
 
-    fn on_pinch(&mut self, event: &PinchEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_pinch(&mut self, event: &PinchEvent, window: &mut Window, cx: &mut Context<Self>) {
         let delta = f64::from(event.delta);
+        tracing::debug!(
+            target: "captr::pin",
+            delta,
+            phase = ?event.phase,
+            "smart pin pinch event"
+        );
         if delta.abs() < 1e-4 {
             return;
         }
-        self.apply_zoom(|pin| pin.zoom_by_pinch(delta), cx);
+        self.apply_zoom(|pin| pin.zoom_by_pinch(delta), Some(window), cx);
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -494,13 +572,13 @@ impl SmartPinView {
             }
             "o" => self.toggle_ocr(cx),
             "0" => {
-                self.apply_zoom(PinState::reset_transform, cx);
+                self.apply_zoom(PinState::reset_transform, None, cx);
                 self.apply_native_pin_config(None, false, cx);
             }
             "[" => self.adjust_opacity(-0.1, cx),
             "]" => self.adjust_opacity(0.1, cx),
-            "-" => self.apply_zoom(|pin| pin.zoom_by_factor(0.85), cx),
-            "=" | "+" => self.apply_zoom(|pin| pin.zoom_by_factor(1.15), cx),
+            "-" => self.apply_zoom(|pin| pin.zoom_by_factor(0.85), None, cx),
+            "=" | "+" => self.apply_zoom(|pin| pin.zoom_by_factor(1.15), None, cx),
             _ => {}
         }
     }
@@ -514,6 +592,7 @@ impl Focusable for SmartPinView {
 
 impl Render for SmartPinView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let render_t0 = Instant::now();
         let viewport = window.viewport_size();
         let viewport_w = f64::from(f32::from(viewport.width));
         let viewport_h = f64::from(f32::from(viewport.height));
@@ -523,7 +602,10 @@ impl Render for SmartPinView {
                 (prev.width - live.width).abs() > 0.5 || (prev.height - live.height).abs() > 0.5
             });
             self.last_viewport_size = Some(live);
-            if viewport_changed {
+            let zoom_in_flight = self
+                .zoom_in_flight_until
+                .is_some_and(|until| Instant::now() < until);
+            if viewport_changed && !zoom_in_flight {
                 self.state.sync_scale_from_size(live);
                 if let Some(layer) = &mut self.ocr_layer {
                     layer.reproject(LogicalRect::new(0.0, 0.0, live.width, live.height));
@@ -651,7 +733,7 @@ impl Render for SmartPinView {
                     theme,
                     cx.listener(|this, _, _, cx| {
                         this.menu_open = false;
-                        this.apply_zoom(PinState::reset_transform, cx);
+                        this.apply_zoom(PinState::reset_transform, None, cx);
                         this.apply_native_pin_config(None, false, cx);
                     }),
                 ));
@@ -728,6 +810,12 @@ impl Render for SmartPinView {
             );
         }
 
+        let render_ms = render_t0.elapsed().as_secs_f64() * 1000.0;
+        if render_ms >= 4.0 {
+            tracing::warn!(target: "captr::pin", render_ms, w, h, "slow SmartPinView::render");
+        } else {
+            tracing::debug!(target: "captr::pin", render_ms, w, h, "SmartPinView::render");
+        }
         root
     }
 }
@@ -797,7 +885,7 @@ pub fn spawn_smart_pin(
         titlebar: None,
         focus: false,
         show: false,
-        kind: WindowKind::PopUp,
+        kind: WindowKind::Floating,
         is_movable: true,
         is_resizable: true,
         is_minimizable: false,

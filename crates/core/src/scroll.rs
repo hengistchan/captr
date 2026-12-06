@@ -19,6 +19,11 @@ pub enum ScrollAppendOutcome {
     Mismatch,
 }
 
+/// Largest mean absolute channel difference accepted as a valid alignment.
+const MAX_ACCEPT_MAD: f64 = 14.0;
+/// Candidates within this MAD of the best are treated as equally good.
+const AMBIGUITY_MARGIN: f64 = 0.75;
+
 /// Incrementally stitches overlapping vertical scroll frames (both downward and
 /// upward) into one tall [`RgbaImageData`].
 #[derive(Debug, Clone)]
@@ -30,6 +35,7 @@ pub struct ScrollStitcher {
     top_frame: Vec<u8>,
     bottom_frame: Vec<u8>,
     frame_count: usize,
+    mismatch_count: usize,
 }
 
 impl ScrollStitcher {
@@ -44,6 +50,7 @@ impl ScrollStitcher {
             top_frame: first_frame.rgba.clone(),
             bottom_frame: first_frame.rgba.clone(),
             frame_count: 1,
+            mismatch_count: 0,
         }
     }
 
@@ -51,6 +58,12 @@ impl ScrollStitcher {
     #[must_use]
     pub const fn frame_count(&self) -> usize {
         self.frame_count
+    }
+
+    /// Returns how many frames could not be aligned (e.g. scrolled too fast).
+    #[must_use]
+    pub const fn mismatch_count(&self) -> usize {
+        self.mismatch_count
     }
 
     /// Returns the current total stitched dimensions in physical pixels.
@@ -109,43 +122,17 @@ impl ScrollStitcher {
 
         let max_dy = (self.frame_height * 4) / 5;
         let min_dy = 4.min(max_dy);
+        let (w, h) = (self.width, self.frame_height);
 
-        // 1. Search downward scroll: `bottom_frame[y + dy] == next[y]`.
-        let mut best_down_dy = 0_u32;
-        let mut best_down_mad = f64::INFINITY;
-        for dy in min_dy..=max_dy {
-            let mad = row_band_mad(
-                &self.bottom_frame,
-                &next.rgba,
-                self.width,
-                self.frame_height,
-                dy,
-            );
-            if mad < best_down_mad {
-                best_down_mad = mad;
-                best_down_dy = dy;
-            }
-        }
-
-        // 2. Search upward scroll: `next[y + dy] == top_frame[y]`.
-        let mut best_up_dy = 0_u32;
-        let mut best_up_mad = f64::INFINITY;
-        for dy in min_dy..=max_dy {
-            let mad = row_band_mad(
-                &next.rgba,
-                &self.top_frame,
-                self.width,
-                self.frame_height,
-                dy,
-            );
-            if mad < best_up_mad {
-                best_up_mad = mad;
-                best_up_dy = dy;
-            }
-        }
+        // 1. Downward scroll: `bottom_frame[y + dy] == next[y]`.
+        let (best_down_dy, best_down_mad) =
+            best_alignment(&self.bottom_frame, &next.rgba, w, h, min_dy, max_dy);
+        // 2. Upward scroll: `next[y + dy] == top_frame[y]`.
+        let (best_up_dy, best_up_mad) =
+            best_alignment(&next.rgba, &self.top_frame, w, h, min_dy, max_dy);
 
         let row_bytes = self.width as usize * 4;
-        if best_down_dy > 0 && best_down_mad <= 18.0 && best_down_mad <= best_up_mad {
+        if best_down_dy > 0 && best_down_mad <= MAX_ACCEPT_MAD && best_down_mad <= best_up_mad {
             let src_start = (self.frame_height - best_down_dy) as usize * row_bytes;
             self.rgba.extend_from_slice(&next.rgba[src_start..]);
             self.total_height += best_down_dy;
@@ -156,7 +143,7 @@ impl ScrollStitcher {
                 added_rows: best_down_dy,
                 total_height: self.total_height,
             }
-        } else if best_up_dy > 0 && best_up_mad <= 18.0 {
+        } else if best_up_dy > 0 && best_up_mad <= MAX_ACCEPT_MAD {
             let new_top_bytes = best_up_dy as usize * row_bytes;
             let mut combined = Vec::with_capacity(new_top_bytes + self.rgba.len());
             combined.extend_from_slice(&next.rgba[..new_top_bytes]);
@@ -171,9 +158,38 @@ impl ScrollStitcher {
                 total_height: self.total_height,
             }
         } else {
+            self.mismatch_count += 1;
             ScrollAppendOutcome::Mismatch
         }
     }
+}
+
+/// Finds the vertical offset in `min_dy..=max_dy` that best aligns `prev` with
+/// `next`, returning `(dy, mad)`; `dy == 0` means no candidate was usable.
+///
+/// Repeating content (tables, lists) yields several near-equal minima. Frames
+/// are polled quickly, so the smallest offset within [`AMBIGUITY_MARGIN`] of the
+/// best score wins.
+fn best_alignment(
+    prev: &[u8],
+    next: &[u8],
+    width: u32,
+    frame_h: u32,
+    min_dy: u32,
+    max_dy: u32,
+) -> (u32, f64) {
+    let mads: Vec<f64> = (min_dy..=max_dy)
+        .map(|dy| row_band_mad(prev, next, width, frame_h, dy))
+        .collect();
+    let best = mads.iter().copied().fold(f64::INFINITY, f64::min);
+    if !best.is_finite() {
+        return (0, f64::INFINITY);
+    }
+    let idx = mads
+        .iter()
+        .position(|&m| m <= best + AMBIGUITY_MARGIN)
+        .unwrap_or(0);
+    (min_dy + idx as u32, mads[idx])
 }
 
 /// Computes the mean absolute channel difference between `prev[y + dy]` and

@@ -1352,7 +1352,7 @@ pub fn composite_annotations(
                 let x2 = ((rect.max_x() - selection_origin.x) * scale_factor).round() as i32;
                 let y2 = ((rect.max_y() - selection_origin.y) * scale_factor).round() as i32;
                 let phys_blur =
-                    ((f64::from(*blur_radius) * scale_factor).round() as i32).clamp(4, 28);
+                    ((f64::from(*blur_radius) * scale_factor).round() as i32).clamp(10, 28);
                 apply_blur_rect(image, x1, y1, x2, y2, phys_blur);
             }
             AnnotationShape::BlurBrush { points, radius } => {
@@ -1567,7 +1567,9 @@ fn apply_blur_rect(image: &mut RgbaImageData, x1: i32, y1: i32, x2: i32, y2: i32
         return;
     }
 
-    let pad = blur_k + 2;
+    // Three H+V box passes spread up to `3 * blur_k` pixels, so pad the ROI by
+    // that much; otherwise edge-clamping tints the blurred rectangle borders.
+    let pad = blur_k * 3 + 2;
     let rx1 = (cx1 - pad).clamp(0, img_w);
     let ry1 = (cy1 - pad).clamp(0, img_h);
     let rx2 = (cx2 + pad).clamp(0, img_w);
@@ -1773,6 +1775,19 @@ fn min_distance_to_polyline(px: f64, py: f64, points: &[(f64, f64)]) -> f64 {
     best_sq.sqrt()
 }
 
+/// Fixed-point reciprocal for dividing by `win` (`u32`) in `box_blur_*`:
+/// `((sum * inv + (1 << 23)) >> 24)` equals `(sum + win / 2) / win` for
+/// all `sum <= 255 * (2 * 28 + 1) = 14_535`.
+#[inline]
+const fn box_blur_inv(win: u32) -> u32 {
+    ((1_u64 << 24) / win as u64) as u32 + 1
+}
+
+#[inline]
+const fn div_win_fast(sum: u32, inv: u32) -> u8 {
+    ((sum.saturating_mul(inv) + (1 << 23)) >> 24) as u8
+}
+
 fn box_blur_horizontal(src: &[u8], dst: &mut [u8], w: usize, h: usize, radius: usize) {
     let k = radius.min(w.saturating_sub(1));
     if k == 0 {
@@ -1780,6 +1795,10 @@ fn box_blur_horizontal(src: &[u8], dst: &mut [u8], w: usize, h: usize, radius: u
         return;
     }
     let win = (2 * k + 1) as u32;
+    let inv = box_blur_inv(win);
+    let left_end = k.min(w);
+    let right_start = w.saturating_sub(k + 1).max(left_end);
+
     for y in 0..h {
         let row = y * w * 4;
         let mut sums = [0u32; 4];
@@ -1790,13 +1809,40 @@ fn box_blur_horizontal(src: &[u8], dst: &mut [u8], w: usize, h: usize, radius: u
                 sums[c] += u32::from(src[idx + c]);
             }
         }
-        for x in 0..w {
+        // Left edge (clamped remove_x = 0).
+        for x in 0..left_end {
             let out_idx = row + x * 4;
             for c in 0..4 {
-                dst[out_idx + c] = (sums[c] / win) as u8;
+                dst[out_idx + c] = div_win_fast(sums[c], inv);
+            }
+            let remove_x = (x as isize - k as isize).max(0) as usize;
+            let add_x = (x + k + 1).min(w - 1);
+            let r_idx = row + remove_x * 4;
+            let a_idx = row + add_x * 4;
+            for c in 0..4 {
+                sums[c] = sums[c] + u32::from(src[a_idx + c]) - u32::from(src[r_idx + c]);
+            }
+        }
+        // Interior (zero bounds clamping).
+        for x in left_end..right_start {
+            let out_idx = row + x * 4;
+            for c in 0..4 {
+                dst[out_idx + c] = div_win_fast(sums[c], inv);
+            }
+            let r_idx = row + (x - k) * 4;
+            let a_idx = row + (x + k + 1) * 4;
+            for c in 0..4 {
+                sums[c] = sums[c] + u32::from(src[a_idx + c]) - u32::from(src[r_idx + c]);
+            }
+        }
+        // Right edge (clamped add_x = w - 1).
+        for x in right_start..w {
+            let out_idx = row + x * 4;
+            for c in 0..4 {
+                dst[out_idx + c] = div_win_fast(sums[c], inv);
             }
             let remove_x = (x as isize - k as isize).clamp(0, (w - 1) as isize) as usize;
-            let add_x = (x as isize + k as isize + 1).clamp(0, (w - 1) as isize) as usize;
+            let add_x = (x + k + 1).min(w - 1);
             let r_idx = row + remove_x * 4;
             let a_idx = row + add_x * 4;
             for c in 0..4 {
@@ -1813,27 +1859,31 @@ fn box_blur_vertical(src: &[u8], dst: &mut [u8], w: usize, h: usize, radius: usi
         return;
     }
     let win = (2 * k + 1) as u32;
-    for x in 0..w {
-        let mut sums = [0u32; 4];
-        for i in -(k as isize)..=(k as isize) {
-            let sy = i.clamp(0, (h - 1) as isize) as usize;
-            let idx = (sy * w + x) * 4;
-            for c in 0..4 {
-                sums[c] += u32::from(src[idx + c]);
-            }
+    let inv = box_blur_inv(win);
+    let row_bytes = w * 4;
+
+    // Row-major traversal with a 1-row accumulator keeps all reads and writes
+    // sequential in L1 cache instead of striding by `w * 4` per pixel.
+    let mut sums = vec![0u32; row_bytes];
+    for i in -(k as isize)..=(k as isize) {
+        let sy = i.clamp(0, (h - 1) as isize) as usize;
+        let src_row = &src[sy * row_bytes..(sy + 1) * row_bytes];
+        for (sum, &px) in sums.iter_mut().zip(src_row.iter()) {
+            *sum += u32::from(px);
         }
-        for y in 0..h {
-            let out_idx = (y * w + x) * 4;
-            for c in 0..4 {
-                dst[out_idx + c] = (sums[c] / win) as u8;
-            }
-            let remove_y = (y as isize - k as isize).clamp(0, (h - 1) as isize) as usize;
-            let add_y = (y as isize + k as isize + 1).clamp(0, (h - 1) as isize) as usize;
-            let r_idx = (remove_y * w + x) * 4;
-            let a_idx = (add_y * w + x) * 4;
-            for c in 0..4 {
-                sums[c] = sums[c] + u32::from(src[a_idx + c]) - u32::from(src[r_idx + c]);
-            }
+    }
+
+    for y in 0..h {
+        let dst_row = &mut dst[y * row_bytes..(y + 1) * row_bytes];
+        for (out, &sum) in dst_row.iter_mut().zip(sums.iter()) {
+            *out = div_win_fast(sum, inv);
+        }
+        let remove_y = (y as isize - k as isize).clamp(0, (h - 1) as isize) as usize;
+        let add_y = (y + k + 1).min(h - 1);
+        let rem_row = &src[remove_y * row_bytes..(remove_y + 1) * row_bytes];
+        let add_row = &src[add_y * row_bytes..(add_y + 1) * row_bytes];
+        for ((sum, &add), &rem) in sums.iter_mut().zip(add_row.iter()).zip(rem_row.iter()) {
+            *sum = *sum + u32::from(add) - u32::from(rem);
         }
     }
 }

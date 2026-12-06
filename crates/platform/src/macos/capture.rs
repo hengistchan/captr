@@ -21,7 +21,7 @@ use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGColorSpace, CGContext, CGDataProvider, CGDirectDisplayID,
     CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayIsMain, CGDisplayMode,
-    CGGetActiveDisplayList, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
+    CGGetActiveDisplayList, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
 };
 use objc2_foundation::{NSArray, NSError};
 use objc2_screen_capture_kit::{
@@ -375,6 +375,10 @@ fn dispatch_display_capture(
         config.setScalesToFit(false);
         config.setCaptureResolution(SCCaptureResolutionType::Best);
         config.setShowsCursor(false);
+        // Request sRGB-converted pixels so the frozen backdrop matches the
+        // live screen and exported PNGs (tagged sRGB) render with correct colors
+        // on wide-gamut (Display P3) panels instead of looking washed out.
+        config.setColorSpaceName(kCGColorSpaceSRGB);
         (filter, config)
     };
 
@@ -436,8 +440,9 @@ fn cg_image_to_bgra(image: &CGImage, size: PhysicalSize) -> Result<(Vec<u8>, boo
     // Fallback for non-BGRA8 / 10-bit / mismatched-size images: render directly
     // into a native BGRA8 CGBitmapContext (still avoids a second RGBA->BGRA pass).
     let mut bgra = vec![0u8; total_bytes];
-    let color_space = CGColorSpace::new_device_rgb()
-        .ok_or_else(|| PlatformError::Backend("failed to create RGB CGColorSpace".to_string()))?;
+    // SAFETY: `kCGColorSpaceSRGB` is an immutable CoreGraphics global string constant.
+    let color_space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
+        .ok_or_else(|| PlatformError::Backend("failed to create sRGB CGColorSpace".to_string()))?;
     let bitmap_info =
         CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
 

@@ -222,6 +222,21 @@ pub trait WindowOverlayExt: Send + Sync {
         mode: OverlayWindowMode,
     ) -> Result<(), PlatformError>;
 
+    /// Fast-path resize for a Smart Pin window during live zoom (skips
+    /// shadow invalidation and synchronous redraws).
+    fn resize_pin_window(
+        &self,
+        _handle: RawWindowHandle,
+        _bounds: LogicalRect,
+    ) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    /// Restores the Smart Pin window's native drop shadow after live zoom settles.
+    fn restore_pin_shadow(&self, _handle: RawWindowHandle) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
     /// Returns the native window's current frame in global top-left logical
     /// coordinates, if supported on the host OS.
     fn window_bounds(

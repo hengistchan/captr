@@ -46,9 +46,9 @@ impl WindowOverlayExt for MacWindowOverlayExt {
             OverlayWindowMode::SmartPin { .. } => {
                 // Include `Resizable` so users can drag any edge or corner of a
                 // borderless Smart Pin to resize it smoothly while keeping aspect ratio.
-                NSWindowStyleMask::Borderless
-                    | NSWindowStyleMask::Resizable
-                    | NSWindowStyleMask::NonactivatingPanel
+                // Omit `NonactivatingPanel` so macOS delivers trackpad `Magnify`
+                // (two-finger pinch) events to the focused Smart Pin.
+                NSWindowStyleMask::Borderless | NSWindowStyleMask::Resizable
             }
         };
         if window.styleMask() != desired_mask {
@@ -150,6 +150,7 @@ impl WindowOverlayExt for MacWindowOverlayExt {
 
                 window.makeFirstResponder(Some(ns_view));
                 if make_key {
+                    NSApplication::sharedApplication(mtm).activate();
                     window.makeKeyAndOrderFront(None);
                 } else {
                     window.orderFrontRegardless();
@@ -180,6 +181,71 @@ impl WindowOverlayExt for MacWindowOverlayExt {
             }
         }
 
+        Ok(())
+    }
+
+    fn resize_pin_window(
+        &self,
+        handle: RawWindowHandle,
+        bounds: LogicalRect,
+    ) -> Result<(), PlatformError> {
+        let mtm = MainThreadMarker::new().ok_or(PlatformError::NotMainThread)?;
+        let RawWindowHandle::AppKit(appkit) = handle else {
+            return Err(PlatformError::InvalidWindowHandle);
+        };
+        // SAFETY: `ns_view` is a valid live `NSView` on the main thread.
+        let ns_view = unsafe { &*appkit.ns_view.as_ptr().cast::<NSView>() };
+        let Some(window) = ns_view.window() else {
+            return Ok(());
+        };
+        let screens = NSScreen::screens(mtm);
+        if let Some(primary) = screens.firstObject() {
+            let primary_height = primary.frame().size.height;
+            let appkit_rect = top_left_rect_to_appkit(bounds, primary_height);
+            let ns_frame = NSRect::new(
+                NSPoint::new(appkit_rect.x, appkit_rect.y),
+                NSSize::new(appkit_rect.width, appkit_rect.height),
+            );
+            // Temporarily disable native shadow during live zoom so WindowServer
+            // does not re-rasterize the transparent-window shadow on every tick.
+            if window.hasShadow() {
+                window.setHasShadow(false);
+            }
+            let t0 = std::time::Instant::now();
+            window.setFrame_display(ns_frame, false);
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if elapsed_ms >= 8.0 {
+                tracing::warn!(
+                    target: "captr::pin",
+                    elapsed_ms,
+                    w = bounds.width,
+                    h = bounds.height,
+                    "slow NSWindow setFrame_display during pin zoom"
+                );
+            } else {
+                tracing::debug!(
+                    target: "captr::pin",
+                    elapsed_ms,
+                    w = bounds.width,
+                    h = bounds.height,
+                    "pin setFrame_display"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_pin_shadow(&self, handle: RawWindowHandle) -> Result<(), PlatformError> {
+        let _mtm = MainThreadMarker::new().ok_or(PlatformError::NotMainThread)?;
+        let RawWindowHandle::AppKit(appkit) = handle else {
+            return Err(PlatformError::InvalidWindowHandle);
+        };
+        // SAFETY: `ns_view` is a valid live `NSView` on the main thread.
+        let ns_view = unsafe { &*appkit.ns_view.as_ptr().cast::<NSView>() };
+        if let Some(window) = ns_view.window() {
+            window.setHasShadow(true);
+            window.invalidateShadow();
+        }
         Ok(())
     }
 
