@@ -24,8 +24,8 @@ pub use services::{
 };
 pub use traits::{
     CapturedFrame, ClipboardProvider, GlobalHotkeyManager, HotkeySpec, OcrBlock, OcrEngine,
-    OverlayWindowMode, PermissionChecker, PermissionStatus, ScreenCapturer, TextRasterizer,
-    TrayAction, TrayManager, UiElementDetector, WindowDetector, WindowOverlayExt,
+    OverlayWindowMode, PermissionChecker, PermissionStatus, RegionFrameStream, ScreenCapturer,
+    TextRasterizer, TrayAction, TrayManager, UiElementDetector, WindowDetector, WindowOverlayExt,
 };
 
 /// Returns `true` when the user enabled the system "Reduce motion" preference.
@@ -37,6 +37,19 @@ pub fn prefers_reduced_motion() -> bool {
     #[cfg(target_os = "macos")]
     {
         macos::prefers_reduced_motion()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Returns `true` if registering the initial global capture hotkey failed at startup.
+#[must_use]
+pub fn startup_hotkey_failed() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::startup_hotkey_failed()
     }
     #[cfg(not(target_os = "macos"))]
     {

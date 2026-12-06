@@ -251,11 +251,17 @@ pub fn fast_out_ease(t: f32) -> f32 {
     1.0 - inv * inv * inv * inv
 }
 
+/// Returns `true` when the system "Reduce motion" accessibility preference is enabled.
+#[must_use]
+pub fn reduced_motion_enabled() -> bool {
+    captr_platform::prefers_reduced_motion()
+}
+
 /// Creates a oneshot fast-out GPUI [`Animation`] with the specified millisecond duration.
 #[must_use]
 pub fn fast_out_animation(duration_ms: u64) -> Animation {
     // Honour the system "Reduce motion" setting: finish the transition at once.
-    let duration_ms = if captr_platform::prefers_reduced_motion() {
+    let duration_ms = if reduced_motion_enabled() {
         1
     } else {
         duration_ms

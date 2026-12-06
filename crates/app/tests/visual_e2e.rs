@@ -304,6 +304,7 @@ fn main() {
         e2e_multimonitor_loupe_exclusivity_and_fullscreen_toolbar();
         e2e_stage4_ocr_and_smart_pin_flows();
         e2e_stage_c_spotlight_and_adaptive_theme();
+        e2e_stage_d_performance_regressions();
     }
 }
 
@@ -816,4 +817,236 @@ fn e2e_stage_c_spotlight_and_adaptive_theme() {
     cx.run_until_parked();
     send_drag(&mut cx, win3, 100.0, 80.0, 500.0, 380.0);
     maybe_save_snapshot(&mut cx, win3, "13_custom_toolbar.png");
+}
+
+#[cfg(target_os = "macos")]
+fn e2e_stage_d_performance_regressions() {
+    use std::time::Instant;
+
+    use captr_core::annotation::{AnnotationShape, composite_annotations};
+    use captr_core::coords::PhysicalRect;
+    use captr_core::image::{PixelFormat, RgbaImageData, crop_to_bgra};
+    use captr_core::scroll::{ScrollAppendOutcome, ScrollStitcher};
+
+    let platform = gpui_kit::platform::current_platform(false);
+    let mut cx = VisualTestAppContext::new(platform);
+    cx.update(gpui_kit::init);
+
+    // 1. Real GPUI Overlay drawing & hover frame-time regression check.
+    let (frame, snapshot) = synthetic_desktop_frame();
+    let render_image = build_render_image(&frame.pixels, frame.size);
+    let (services, _) = mock_services();
+    let registry = OverlayWindowRegistry::default();
+    let settings = SharedSettings::in_memory(AppSettings::default());
+    let display_id = frame.display.id;
+
+    let win: gpui_kit::AnyWindowHandle = cx
+        .open_offscreen_window(size(px(1280.0), px(800.0)), |window, cx| {
+            cx.new(|cx| {
+                CaptureOverlayView::new(
+                    frame.display,
+                    frame.size,
+                    render_image,
+                    Arc::new(snapshot),
+                    services.clone(),
+                    registry.clone(),
+                    PinWindowRegistry::default(),
+                    settings.clone(),
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("open perf overlay window")
+        .into();
+    registry.register(display_id, win, None);
+    cx.run_until_parked();
+
+    // Lock selection (80, 60) -> (1120, 720).
+    send_drag(&mut cx, win, 80.0, 60.0, 1120.0, 720.0);
+
+    // Commit 12 mixed annotations (Rectangles, Arrows, Ellipses, Spotlight).
+    for i in 0..4 {
+        let off = i as f32 * 45.0;
+        cx.dispatch_keystroke(win, Keystroke::parse("r").unwrap());
+        send_drag(&mut cx, win, 120.0 + off, 100.0, 220.0 + off, 180.0);
+        cx.dispatch_keystroke(win, Keystroke::parse("a").unwrap());
+        send_drag(&mut cx, win, 120.0 + off, 220.0, 260.0 + off, 300.0);
+        cx.dispatch_keystroke(win, Keystroke::parse("e").unwrap());
+        send_drag(&mut cx, win, 120.0 + off, 340.0, 220.0 + off, 420.0);
+    }
+
+    // Drive a 60-step continuous freehand pen stroke (must stay O(1) w.r.t.
+    // committed annotations and avoid rebuilding the inline toolbar).
+    cx.dispatch_keystroke(win, Keystroke::parse("d").unwrap());
+    cx.run_until_parked();
+
+    let drag_steps = 60usize;
+    let t_drag = Instant::now();
+    cx.simulate_mouse_down(
+        win,
+        point(px(150.0), px(150.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    for step in 1..=drag_steps {
+        let x = 150.0 + (step as f32) * 12.0;
+        let y = 150.0 + ((step as f32) * 0.25).sin() * 60.0;
+        cx.simulate_mouse_move(
+            win,
+            point(px(x), px(y)),
+            Some(MouseButton::Left),
+            Modifiers::none(),
+        );
+        cx.run_until_parked();
+    }
+    cx.simulate_mouse_up(
+        win,
+        point(px(870.0), px(150.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    let drag_avg_ms = t_drag.elapsed().as_secs_f64() * 1000.0 / drag_steps as f64;
+    eprintln!(
+        "[E2E Perf] Overlay 60-step freehand draw with 12 committed shapes: avg {drag_avg_ms:.2} ms/step"
+    );
+    assert!(
+        drag_avg_ms < 25.0,
+        "overlay freehand draw regressed: {drag_avg_ms:.2} ms/step (budget < 25.0 ms)"
+    );
+
+    // 2. Smart Pin rapid zoom & background Lanczos-3 mipmap E2E check.
+    let pin_w = 512u32;
+    let pin_h = 384u32;
+    let pin_rgba = vec![128u8; (pin_w * pin_h * 4) as usize];
+    let pin_img = build_render_image(&pin_rgba, PhysicalSize::new(pin_w, pin_h));
+    let mut pin_entity = None;
+    let pin_win: gpui_kit::AnyWindowHandle = cx
+        .open_offscreen_window(size(px(256.0), px(192.0)), |window, cx| {
+            let v = cx.new(|cx| {
+                SmartPinView::new(
+                    99,
+                    Arc::new(pin_rgba),
+                    PhysicalSize::new(pin_w, pin_h),
+                    pin_img,
+                    LogicalSize::new(256.0, 192.0),
+                    services.clone(),
+                    PinWindowRegistry::default(),
+                    ResolvedLanguage::En,
+                    None,
+                    window,
+                    cx,
+                )
+            });
+            pin_entity = Some(v.clone());
+            v
+        })
+        .expect("open perf SmartPinView")
+        .into();
+    cx.run_until_parked();
+
+    let t_pin = Instant::now();
+    for _ in 0..10 {
+        cx.dispatch_keystroke(pin_win, Keystroke::parse("-").unwrap());
+        cx.run_until_parked();
+    }
+    for _ in 0..10 {
+        cx.dispatch_keystroke(pin_win, Keystroke::parse("=").unwrap());
+        cx.run_until_parked();
+    }
+    let pin_avg_ms = t_pin.elapsed().as_secs_f64() * 1000.0 / 20.0;
+    eprintln!("[E2E Perf] Smart Pin 20 rapid zoom steps: avg {pin_avg_ms:.2} ms/step");
+    assert!(
+        pin_avg_ms < 20.0,
+        "Smart Pin zoom regressed: {pin_avg_ms:.2} ms/step (budget < 20.0 ms)"
+    );
+    let pin = pin_entity.expect("pin entity created");
+    cx.dispatch_keystroke(pin_win, Keystroke::parse("0").unwrap());
+    cx.run_until_parked();
+    let reset_pct = cx.read_entity(&pin, |p, _| p.state().scale_percent());
+    assert_eq!(reset_pct, 100);
+
+    // 3. Retina BlurBrush SDF + zero-swap BGRA8 pipeline regression check.
+    let bgra_src = vec![96u8; 800 * 600 * 4];
+    let points: Vec<LogicalPoint> = (0..200)
+        .map(|i| LogicalPoint::new(20.0 + f64::from(i) * 1.8, 20.0 + f64::from(i) * 1.3))
+        .collect();
+    let blur_shapes = [AnnotationShape::BlurBrush {
+        points,
+        radius: 18.0,
+    }];
+    let t_blur = Instant::now();
+    let mut cropped = crop_to_bgra(
+        &bgra_src,
+        PhysicalSize::new(800, 600),
+        PixelFormat::Bgra8,
+        PhysicalRect::new(0, 0, 800, 600),
+    )
+    .expect("crop_to_bgra");
+    composite_annotations(&mut cropped, LogicalPoint::new(0.0, 0.0), 2.0, &blur_shapes);
+    let blur_ms = t_blur.elapsed().as_secs_f64() * 1000.0;
+    eprintln!(
+        "[E2E Perf] 2x Retina BlurBrush (800x600, 200-pt stroke, zero-swap BGRA8): {blur_ms:.2} ms"
+    );
+    assert!(
+        blur_ms < 120.0,
+        "BlurBrush SDF regressed: {blur_ms:.2} ms (budget < 120.0 ms)"
+    );
+
+    // 4. Chunked ScrollStitcher bidirectional (20 down + 20 up) throughput check.
+    let sw = 1200u32;
+    let fh = 600u32;
+    let total_src_h = fh + 40 * 80;
+    let mut page = vec![0u8; (sw as usize) * (total_src_h as usize) * 4];
+    for y in 0..total_src_h {
+        let row_off = (y as usize) * (sw as usize) * 4;
+        let r = ((y * 7) % 251) as u8;
+        let g = ((y * 13 + 40) % 241) as u8;
+        let b = ((y * 19 + 90) % 239) as u8;
+        for x in 0..sw {
+            let idx = row_off + (x as usize) * 4;
+            page[idx] = r.wrapping_add((x % 29) as u8);
+            page[idx + 1] = g.wrapping_add((x % 37) as u8);
+            page[idx + 2] = b;
+            page[idx + 3] = 255;
+        }
+    }
+    let slice_frame = |top_y: u32| -> RgbaImageData {
+        let start = (top_y as usize) * (sw as usize) * 4;
+        let len = (fh as usize) * (sw as usize) * 4;
+        RgbaImageData {
+            size: PhysicalSize::new(sw, fh),
+            rgba: page[start..start + len].to_vec(),
+        }
+    };
+    let mid_y = 20 * 80;
+    let mut stitcher = ScrollStitcher::new(&slice_frame(mid_y));
+    let t_scroll = Instant::now();
+    for step in 1..=20 {
+        let res = stitcher.append_frame(&slice_frame(mid_y + step * 80));
+        assert!(matches!(
+            res,
+            ScrollAppendOutcome::Stitched { added_rows: 80, .. }
+        ));
+    }
+    for step in 1..=20 {
+        let res = stitcher.append_frame(&slice_frame(mid_y - step * 80));
+        assert!(matches!(
+            res,
+            ScrollAppendOutcome::Stitched { added_rows: 80, .. }
+        ));
+    }
+    let stitch_avg_ms = t_scroll.elapsed().as_secs_f64() * 1000.0 / 40.0;
+    let t_fin = Instant::now();
+    let final_img = stitcher.into_image();
+    let fin_ms = t_fin.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(final_img.size, PhysicalSize::new(sw, total_src_h));
+    eprintln!(
+        "[E2E Perf] ScrollStitcher 40 frames (20 down + 20 up, 1200x600 -> 1200x{total_src_h}): avg {stitch_avg_ms:.2} ms/frame, finalize {fin_ms:.2} ms"
+    );
+    assert!(
+        stitch_avg_ms < 25.0,
+        "ScrollStitcher regressed: {stitch_avg_ms:.2} ms/frame (budget < 25.0 ms)"
+    );
 }

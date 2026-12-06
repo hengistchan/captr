@@ -57,6 +57,16 @@ impl CapturedFrame {
     }
 }
 
+/// Push-based live frame stream for a cropped display region (used by Scroll Capture).
+pub trait RegionFrameStream: Send {
+    /// Blocks up to `timeout` waiting for the next newly captured RGBA8 frame,
+    /// returning `None` on timeout or after the stream has stopped.
+    fn recv_timeout(&self, timeout: std::time::Duration) -> Option<RgbaImageData>;
+
+    /// Stops the underlying OS capture stream and releases system resources.
+    fn stop(&self);
+}
+
 /// Captures frozen display frames at each display's native physical resolution.
 pub trait ScreenCapturer: Send + Sync {
     /// Enumerates all currently active displays in top-left logical coordinates.
@@ -72,7 +82,7 @@ pub trait ScreenCapturer: Send + Sync {
 
     /// Captures a single display's live region cropped to `phys_rect` in RGBA8.
     ///
-    /// Used by Scroll Capture to sample incremental frames while the user scrolls.
+    /// Used by Scroll Capture as a single-shot fallback when streaming is unavailable.
     fn capture_display_region(
         &self,
         display_id: u32,
@@ -85,6 +95,18 @@ pub trait ScreenCapturer: Send + Sync {
             .ok_or_else(|| PlatformError::Backend(format!("display {display_id} not found")))?;
         crop_to_rgba(&frame.pixels, frame.size, frame.format, phys_rect)
             .ok_or_else(|| PlatformError::Backend("scroll capture region was empty".to_string()))
+    }
+
+    /// Starts a push-based live frame stream (e.g. `SCStream` on macOS 15+)
+    /// scoped to `phys_rect` on `display_id`, optionally excluding windows owned
+    /// by `exclude_pid` (such as Captr's own Scroll HUD and guide border).
+    fn start_region_stream(
+        &self,
+        _display_id: u32,
+        _phys_rect: PhysicalRect,
+        _exclude_pid: Option<i32>,
+    ) -> Result<Box<dyn RegionFrameStream>, PlatformError> {
+        Err(PlatformError::Unimplemented("region streaming"))
     }
 }
 
@@ -298,6 +320,13 @@ pub trait WindowOverlayExt: Send + Sync {
     /// the user changes the display language.
     fn set_shell_language(&self, _lang: ResolvedLanguage) -> Result<(), PlatformError> {
         Ok(())
+    }
+
+    /// Queries the top hardware safe-area inset (e.g. MacBook camera notch height
+    /// in logical points) for the display hosting `handle`. Must be called on
+    /// the main thread; returns `0.0` when unavailable or on non-notched displays.
+    fn window_safe_area_top(&self, _handle: RawWindowHandle) -> f64 {
+        0.0
     }
 }
 

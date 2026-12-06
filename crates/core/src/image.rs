@@ -156,6 +156,62 @@ pub fn crop_to_rgba(
     })
 }
 
+/// Crops `rect` out of a tightly packed buffer of any [`PixelFormat`] and
+/// returns tightly packed **BGRA8** pixels (`size.width * size.height * 4`)
+/// without channel swapping when `format == PixelFormat::Bgra8`.
+///
+/// Ideal for channel-order-invariant preview passes (box blur, mosaic) that
+/// upload directly into GPUI's Metal `RenderImage`.
+#[must_use]
+pub fn crop_to_bgra(
+    pixels: &[u8],
+    size: PhysicalSize,
+    format: PixelFormat,
+    rect: PhysicalRect,
+) -> Option<RgbaImageData> {
+    let expected_len = (size.width as usize)
+        .checked_mul(size.height as usize)?
+        .checked_mul(4)?;
+    if pixels.len() < expected_len {
+        return None;
+    }
+
+    let x1 = rect.x.clamp(0, size.width as i32) as u32;
+    let y1 = rect.y.clamp(0, size.height as i32) as u32;
+    let x2 = rect
+        .x
+        .saturating_add(rect.width as i32)
+        .clamp(0, size.width as i32) as u32;
+    let y2 = rect
+        .y
+        .saturating_add(rect.height as i32)
+        .clamp(0, size.height as i32) as u32;
+
+    if x2 <= x1 || y2 <= y1 {
+        return None;
+    }
+
+    let out_w = x2 - x1;
+    let out_h = y2 - y1;
+    let mut out = Vec::with_capacity((out_w as usize) * (out_h as usize) * 4);
+    let src_stride = (size.width as usize) * 4;
+    let row_bytes = (out_w as usize) * 4;
+
+    for row in y1..y2 {
+        let start = (row as usize) * src_stride + (x1 as usize) * 4;
+        out.extend_from_slice(&pixels[start..start + row_bytes]);
+    }
+
+    if format == PixelFormat::Rgba8 {
+        swap_red_blue_in_place(&mut out);
+    }
+
+    Some(RgbaImageData {
+        size: PhysicalSize::new(out_w, out_h),
+        rgba: out,
+    })
+}
+
 /// Crops `rect` out of an RGBA8 frame buffer, clamping cleanly to `[0, size]`.
 ///
 /// Returns `None` if the clamped region has zero width or height, or if `rgba`
@@ -230,6 +286,145 @@ pub fn rgba_to_bgra(rgba: &[u8]) -> Vec<u8> {
 #[must_use]
 pub fn bgra_to_rgba(bgra: &[u8]) -> Vec<u8> {
     rgba_to_bgra(bgra)
+}
+
+/// High-quality separable Lanczos-3 downsampler for RGBA8 buffers (used to
+/// produce crisp 0.5x mipmaps for downscaled Smart Pin windows without GPU
+/// bilinear aliasing).
+#[must_use]
+pub fn downsample_rgba_lanczos3(
+    rgba: &[u8],
+    src: PhysicalSize,
+    dst: PhysicalSize,
+) -> Option<RgbaImageData> {
+    if src.width == 0 || src.height == 0 || dst.width == 0 || dst.height == 0 {
+        return None;
+    }
+    let expected = (src.width as usize)
+        .checked_mul(src.height as usize)?
+        .checked_mul(4)?;
+    if rgba.len() < expected {
+        return None;
+    }
+
+    let sw = src.width as usize;
+    let sh = src.height as usize;
+    let dw = dst.width as usize;
+    let dh = dst.height as usize;
+
+    let lanczos3 = |x: f64| -> f64 {
+        let ax = x.abs();
+        if ax < 1e-9 {
+            1.0
+        } else if ax >= 3.0 {
+            0.0
+        } else {
+            let pi_x = std::f64::consts::PI * ax;
+            let pi_x3 = pi_x / 3.0;
+            (pi_x.sin() / pi_x) * (pi_x3.sin() / pi_x3)
+        }
+    };
+
+    // Precompute horizontal tap tables.
+    let scale_x = sw as f64 / dw as f64;
+    let support_x = 3.0 * scale_x.max(1.0);
+    let mut x_taps: Vec<(usize, Vec<(usize, f32)>)> = Vec::with_capacity(dw);
+    for dx in 0..dw {
+        let center = (dx as f64 + 0.5) * scale_x - 0.5;
+        let left = (center - support_x).floor().max(0.0) as usize;
+        let right = (center + support_x).ceil().min((sw - 1) as f64) as usize;
+        let mut weights = Vec::with_capacity(right - left + 1);
+        let mut sum = 0.0;
+        for sx in left..=right {
+            let w = lanczos3((sx as f64 - center) / scale_x.max(1.0));
+            if w.abs() > 1e-6 {
+                weights.push((sx, w as f32));
+                sum += w;
+            }
+        }
+        let inv = if sum.abs() > 1e-9 {
+            (1.0 / sum) as f32
+        } else {
+            1.0
+        };
+        for (_, w) in &mut weights {
+            *w *= inv;
+        }
+        x_taps.push((dx, weights));
+    }
+
+    // Horizontal pass: sw x sh -> dw x sh (f32 intermediate).
+    let mut horiz = vec![0.0_f32; dw * sh * 4];
+    for sy in 0..sh {
+        let src_row = sy * sw * 4;
+        let dst_row = sy * dw * 4;
+        for (dx, weights) in &x_taps {
+            let mut acc = [0.0_f32; 4];
+            for &(sx, w) in weights {
+                let off = src_row + sx * 4;
+                acc[0] += f32::from(rgba[off]) * w;
+                acc[1] += f32::from(rgba[off + 1]) * w;
+                acc[2] += f32::from(rgba[off + 2]) * w;
+                acc[3] += f32::from(rgba[off + 3]) * w;
+            }
+            let out_off = dst_row + *dx * 4;
+            horiz[out_off..out_off + 4].copy_from_slice(&acc);
+        }
+    }
+
+    // Precompute vertical tap tables.
+    let scale_y = sh as f64 / dh as f64;
+    let support_y = 3.0 * scale_y.max(1.0);
+    let mut y_taps: Vec<(usize, Vec<(usize, f32)>)> = Vec::with_capacity(dh);
+    for dy in 0..dh {
+        let center = (dy as f64 + 0.5) * scale_y - 0.5;
+        let top = (center - support_y).floor().max(0.0) as usize;
+        let bottom = (center + support_y).ceil().min((sh - 1) as f64) as usize;
+        let mut weights = Vec::with_capacity(bottom - top + 1);
+        let mut sum = 0.0;
+        for sy in top..=bottom {
+            let w = lanczos3((sy as f64 - center) / scale_y.max(1.0));
+            if w.abs() > 1e-6 {
+                weights.push((sy, w as f32));
+                sum += w;
+            }
+        }
+        let inv = if sum.abs() > 1e-9 {
+            (1.0 / sum) as f32
+        } else {
+            1.0
+        };
+        for (_, w) in &mut weights {
+            *w *= inv;
+        }
+        y_taps.push((dy, weights));
+    }
+
+    // Vertical pass: dw x sh -> dw x dh (u8 output).
+    let mut out = vec![0u8; dw * dh * 4];
+    for (dy, weights) in &y_taps {
+        let dst_row = *dy * dw * 4;
+        for dx in 0..dw {
+            let mut acc = [0.0_f32; 4];
+            for &(sy, w) in weights {
+                let off = (sy * dw + dx) * 4;
+                acc[0] += horiz[off] * w;
+                acc[1] += horiz[off + 1] * w;
+                acc[2] += horiz[off + 2] * w;
+                acc[3] += horiz[off + 3] * w;
+            }
+            let out_off = dst_row + dx * 4;
+            out[out_off] = acc[0].round().clamp(0.0, 255.0) as u8;
+            out[out_off + 1] = acc[1].round().clamp(0.0, 255.0) as u8;
+            out[out_off + 2] = acc[2].round().clamp(0.0, 255.0) as u8;
+            out[out_off + 3] = acc[3].round().clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    Some(RgbaImageData {
+        size: dst,
+        rgba: out,
+    })
 }
 
 /// Precomputed per-pixel lookup entry for fast, zero-float circular loupe

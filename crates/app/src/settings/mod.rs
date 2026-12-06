@@ -292,6 +292,16 @@ impl PreferencesView {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+        let initial_note = if captr_platform::startup_hotkey_failed() {
+            let current = settings.get();
+            let lang = resolve_language(current.language);
+            Some(fmt_hotkey_failed(
+                lang,
+                current.capture_hotkey.display_label(),
+            ))
+        } else {
+            None
+        };
         Self {
             settings,
             services,
@@ -299,7 +309,7 @@ impl PreferencesView {
             active_tab: PreferencesTab::General,
             save_menu_open: false,
             focus_handle,
-            status_note: None,
+            status_note: initial_note,
         }
     }
 
@@ -438,6 +448,7 @@ impl PreferencesView {
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let cmd = event.keystroke.modifiers.platform;
+        let shift = event.keystroke.modifiers.shift;
         if key == "escape" && self.save_menu_open {
             self.save_menu_open = false;
             cx.notify();
@@ -445,6 +456,32 @@ impl PreferencesView {
         }
         if key == "escape" || (cmd && key == "w") {
             window.remove_window();
+            return;
+        }
+        if cmd {
+            match key {
+                "1" => self.select_tab(PreferencesTab::General, cx),
+                "2" => self.select_tab(PreferencesTab::Toolbar, cx),
+                "3" => self.select_tab(PreferencesTab::Permissions, cx),
+                "4" => self.select_tab(PreferencesTab::Shortcuts, cx),
+                _ => {}
+            }
+            return;
+        }
+        if key == "tab" {
+            let tabs = [
+                PreferencesTab::General,
+                PreferencesTab::Toolbar,
+                PreferencesTab::Permissions,
+                PreferencesTab::Shortcuts,
+            ];
+            let idx = tabs.iter().position(|&t| t == self.active_tab).unwrap_or(0);
+            let next = if shift {
+                (idx + tabs.len() - 1) % tabs.len()
+            } else {
+                (idx + 1) % tabs.len()
+            };
+            self.select_tab(tabs[next], cx);
         }
     }
 
@@ -940,11 +977,12 @@ impl PreferencesView {
                     )
                     .child(shortcut_item(t.sc_ocr, &["O"], p))
                     .child(shortcut_item(t.sc_pin, &["P"], p))
+                    .child(shortcut_item(t.tip_scroll, &["G"], p))
                     .child(shortcut_item(t.sc_color, &["C"], p))
                     .child(shortcut_item(t.sc_copy, &["⌘", "C"], p))
                     .child(shortcut_item(t.sc_save, &["⌘", "S"], p))
-                    .child(shortcut_item(t.sc_tools, &["R/E/L/A", "D/H/M/N/T"], p))
-                    .child(shortcut_item(t.sc_undo, &["⌘", "Z"], p))
+                    .child(shortcut_item(t.sc_tools, &["V/R/E/L/A", "D/H/M/S/N/T"], p))
+                    .child(shortcut_item(t.sc_undo, &["⌘", "Z / ⇧⌘Z"], p))
                     .child(shortcut_item(t.sc_exit, &["Esc"], p)),
             )
             .child(
@@ -961,9 +999,10 @@ impl PreferencesView {
                             .pb(px(2.0))
                             .child(t.shortcuts_pin_group),
                     )
-                    .child(shortcut_item(t.sc_pin_zoom, &["Scroll"], p))
-                    .child(shortcut_item(t.sc_pin_opacity, &["⌘", "Scroll"], p))
+                    .child(shortcut_item(t.sc_pin_zoom, &["Scroll / - +"], p))
+                    .child(shortcut_item(t.sc_pin_opacity, &["⌘Scroll / [ ]"], p))
                     .child(shortcut_item(t.sc_pin_reset, &["0"], p))
+                    .child(shortcut_item(t.sc_save, &["⌘", "S"], p))
                     .child(shortcut_item(t.sc_pin_menu, &["Right-Click"], p))
                     .child(shortcut_item(t.sc_exit, &["Esc"], p)),
             )
@@ -1024,8 +1063,8 @@ impl Render for PreferencesView {
                 tab_inactive_fg: rgba(0xFFFFFF73).into(), // rgba(255,255,255,0.45)
                 active_fg: rgba(0xFFFFFFFF).into(),     // pure white
                 fg: rgba(0xF4F4F5EB).into(),            // crisp neutral primary
-                muted: rgba(0xFFFFFF99).into(),         // secondary label
-                caption: rgba(0xFFFFFF66).into(),       // rgba(255,255,255,0.40)
+                muted: rgba(0xFFFFFFAD).into(),         // secondary label (AA)
+                caption: rgba(0xFFFFFF9E).into(),       // rgba(255,255,255,0.62, >= 5.5:1 AA)
                 top_divider: rgba(0xFFFFFF0D).into(),   // rgba(255,255,255,0.05)
                 footer_divider: rgba(0xFFFFFF0F).into(), // rgba(255,255,255,0.06)
                 track_bg: rgba(0xFFFFFF0A).into(),      // rgba(255,255,255,0.04)
@@ -1057,7 +1096,7 @@ impl Render for PreferencesView {
                 active_fg: rgba(0x18181BFF).into(),
                 fg: rgba(0x18181BFF).into(),
                 muted: rgba(0x52525BFF).into(),
-                caption: rgba(0x18181B66).into(),
+                caption: rgba(0x18181BA6).into(), // >= 5.2:1 WCAG AA contrast on #FAFAFA
                 top_divider: rgba(0x18181B0F).into(),
                 footer_divider: rgba(0x18181B12).into(),
                 track_bg: rgba(0x18181B0B).into(),

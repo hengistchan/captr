@@ -43,13 +43,17 @@ pub struct SmartPinView {
     rgba: Arc<Vec<u8>>,
     phys_size: PhysicalSize,
     render_image: Arc<RenderImage>,
+    /// Pre-downsampled 0.5x Lanczos-3 mip texture used when `scale <= 0.6` so
+    /// small Smart Pin windows stay crisp without GPU bilinear shimmer.
+    half_render_image: Option<Arc<RenderImage>>,
     services: PlatformServices,
     pin_registry: PinWindowRegistry,
     lang: ResolvedLanguage,
     raw_handle: Option<RawWindowHandle>,
     state: PinState,
-    ocr_layer: Option<OcrLayerState>,
+    ocr_layer: Option<Arc<OcrLayerState>>,
     ocr_loading: bool,
+    ocr_seq: u64,
     drag_pending_origin: Option<LogicalPoint>,
     last_viewport_size: Option<LogicalSize>,
     /// While a programmatic zoom (pinch / scroll) is resizing the native window
@@ -58,6 +62,9 @@ pub struct SmartPinView {
     zoom_in_flight_until: Option<Instant>,
     zoom_resize_seq: u64,
     zoom_resize_armed: bool,
+    /// Latest window-local cursor anchor captured from scroll/pinch events so
+    /// zooming keeps the point under the pointer stationary.
+    pending_zoom_anchor: Option<LogicalPoint>,
     hovered: bool,
     menu_open: bool,
     focus_handle: FocusHandle,
@@ -91,11 +98,39 @@ impl SmartPinView {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
+        if phys_size.width >= 256 && phys_size.height >= 256 {
+            let rgba_bg = Arc::clone(&rgba);
+            let dst =
+                PhysicalSize::new((phys_size.width / 2).max(1), (phys_size.height / 2).max(1));
+            cx.spawn(async move |this, cx| {
+                let mip = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let down =
+                            captr_core::image::downsample_rgba_lanczos3(&rgba_bg, phys_size, dst)?;
+                        Some(crate::overlay::canvas::build_render_image(
+                            &down.rgba, down.size,
+                        ))
+                    })
+                    .await;
+                if let Some(mip_img) = mip {
+                    let _ = this.update(cx, |pin, cx| {
+                        pin.half_render_image = Some(mip_img);
+                        if pin.state.scale() <= 0.6 {
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
+
         Self {
             pin_id,
             rgba,
             phys_size,
             render_image,
+            half_render_image: None,
             services,
             pin_registry,
             lang,
@@ -103,11 +138,13 @@ impl SmartPinView {
             state: PinState::new(base_size),
             ocr_layer: None,
             ocr_loading: false,
+            ocr_seq: 0,
             drag_pending_origin: None,
             last_viewport_size: None,
             zoom_in_flight_until: None,
             zoom_resize_seq: 0,
             zoom_resize_armed: false,
+            pending_zoom_anchor: None,
             hovered: false,
             menu_open: false,
             focus_handle,
@@ -129,10 +166,25 @@ impl SmartPinView {
     }
 
     fn show_toast(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.set_toast_internal(message, true, cx);
+    }
+
+    fn set_toast_deferred(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.set_toast_internal(message, false, cx);
+    }
+
+    fn set_toast_internal(
+        &mut self,
+        message: impl Into<String>,
+        notify_now: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.toast_seq = self.toast_seq.wrapping_add(1);
         let seq = self.toast_seq;
         self.status_toast = Some(message.into());
-        cx.notify();
+        if notify_now {
+            cx.notify();
+        }
 
         cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -185,22 +237,33 @@ impl SmartPinView {
     fn apply_zoom(
         &mut self,
         zoom_fn: impl FnOnce(&mut PinState) -> LogicalSize,
+        anchor: Option<LogicalPoint>,
         window: Option<&Window>,
         cx: &mut Context<Self>,
     ) {
+        let prev_size = self.state.current_size();
         let new_size = zoom_fn(&mut self.state);
         self.zoom_in_flight_until = Some(Instant::now() + ZOOM_SYNC_GRACE);
         self.zoom_resize_seq = self.zoom_resize_seq.wrapping_add(1);
+        self.pending_zoom_anchor = anchor;
         if let Some(layer) = &mut self.ocr_layer {
-            layer.reproject(LogicalRect::new(0.0, 0.0, new_size.width, new_size.height));
+            Arc::make_mut(layer).reproject(LogicalRect::new(
+                0.0,
+                0.0,
+                new_size.width,
+                new_size.height,
+            ));
         }
-        self.show_toast(format!("{}%", self.state.scale_percent()), cx);
-        if self.raw_handle.is_some() {
-            // `resize_pin_window` triggers `bounds_changed` -> single render at
-            // the new size, avoiding a duplicate intermediate render at the old size.
+        let size_changed = (new_size.width - prev_size.width).abs() >= 0.5
+            || (new_size.height - prev_size.height).abs() >= 0.5;
+        if self.raw_handle.is_some() && size_changed {
+            // Defer `cx.notify()` so `resize_pin_window`'s `bounds_changed`
+            // triggers a single render at the new size (showing the updated
+            // zoom toast) instead of rendering twice per VSync tick.
+            self.set_toast_deferred(format!("{}%", self.state.scale_percent()), cx);
             self.schedule_zoom_resize(window, cx);
         } else {
-            cx.notify();
+            self.show_toast(format!("{}%", self.state.scale_percent()), cx);
         }
     }
 
@@ -234,6 +297,7 @@ impl SmartPinView {
         let seq = self.zoom_resize_seq;
         let overlay = Arc::clone(&self.services.overlay);
         let state_copy = self.state;
+        let anchor = self.pending_zoom_anchor;
         cx.spawn(async move |this, cx| {
             let is_latest = this
                 .read_with(cx, |pin, _| pin.zoom_resize_seq == seq)
@@ -244,7 +308,10 @@ impl SmartPinView {
             let t0 = Instant::now();
             if let Ok(Some(prev)) = overlay.window_bounds(raw) {
                 let bounds_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                let target_bounds = state_copy.centered_bounds_from(prev);
+                let target_bounds = match anchor {
+                    Some(pt) => state_copy.anchored_bounds_from(prev, pt),
+                    None => state_copy.centered_bounds_from(prev),
+                };
                 let size_unchanged = (target_bounds.width - prev.width).abs() < 0.5
                     && (target_bounds.height - prev.height).abs() < 0.5;
                 if !size_unchanged {
@@ -285,8 +352,10 @@ impl SmartPinView {
     pub fn toggle_ocr(&mut self, cx: &mut Context<Self>) {
         if self.state.is_ocr_active() {
             self.state.set_ocr_active(false);
+            self.ocr_loading = false;
+            self.ocr_seq = self.ocr_seq.wrapping_add(1);
             if let Some(layer) = &mut self.ocr_layer {
-                layer.clear_selection();
+                Arc::make_mut(layer).clear_selection();
             }
             self.clear_toast();
             cx.notify();
@@ -296,8 +365,9 @@ impl SmartPinView {
         // Reuse cached OCR results if already recognized for this pin.
         if let Some(layer) = &mut self.ocr_layer {
             let cur = self.state.current_size();
-            layer.reproject(LogicalRect::new(0.0, 0.0, cur.width, cur.height));
-            let count = layer.len();
+            let layer_mut = Arc::make_mut(layer);
+            layer_mut.reproject(LogicalRect::new(0.0, 0.0, cur.width, cur.height));
+            let count = layer_mut.len();
             self.state.set_ocr_active(true);
             self.show_toast(fmt_pin_ocr_ready(self.lang, count), cx);
             return;
@@ -308,6 +378,8 @@ impl SmartPinView {
         }
 
         self.ocr_loading = true;
+        self.ocr_seq = self.ocr_seq.wrapping_add(1);
+        let ocr_seq = self.ocr_seq;
         self.state.set_ocr_active(true);
         self.show_persistent_toast(strings(self.lang).pin_ocr_loading, cx);
 
@@ -323,6 +395,9 @@ impl SmartPinView {
                 .await;
 
             let _ = this.update(cx, |pin, cx| {
+                if pin.ocr_seq != ocr_seq || !pin.state.is_ocr_active() {
+                    return;
+                }
                 pin.ocr_loading = false;
                 let t = strings(pin.lang);
                 match result {
@@ -345,7 +420,7 @@ impl SmartPinView {
                             LogicalRect::new(0.0, 0.0, cur.width, cur.height),
                         );
                         let count = layer.len();
-                        pin.ocr_layer = Some(layer);
+                        pin.ocr_layer = Some(Arc::new(layer));
                         tracing::info!(
                             blocks = count,
                             elapsed_ms = started.elapsed().as_millis(),
@@ -402,6 +477,34 @@ impl SmartPinView {
             .detach();
     }
 
+    fn save_action(&mut self, cx: &mut Context<Self>) {
+        let rgba = Arc::clone(&self.rgba);
+        let phys_size = self.phys_size;
+        let save_dir = crate::settings::SharedSettings::load_default().save_directory();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let path = save_dir.join(format!("Captr-Pin-{ts}.png"));
+        let display_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Captr-Pin.png".to_owned());
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { captr_platform::save_rgba_as_png(&rgba, phys_size, &path) })
+                .await;
+            let _ = this.update(cx, |pin, cx| match res {
+                Ok(()) => pin.show_toast(display_name, cx),
+                Err(err) => {
+                    tracing::error!(error = %err, "failed to save Smart Pin PNG");
+                }
+            });
+        })
+        .detach();
+    }
+
     fn close_pin(&self, cx: &mut Context<Self>) {
         let pin_id = self.pin_id;
         let registry = self.pin_registry.clone();
@@ -445,7 +548,7 @@ impl SmartPinView {
                 f64::from(f32::from(event.position.x)),
                 f64::from(f32::from(event.position.y)),
             );
-            layer.on_pointer_down(pos);
+            Arc::make_mut(layer).on_pointer_down(pos);
             cx.notify();
             return;
         }
@@ -495,7 +598,7 @@ impl SmartPinView {
         let Some(layer) = &mut self.ocr_layer else {
             return;
         };
-        if layer.on_pointer_move(pos) {
+        if Arc::make_mut(layer).on_pointer_move(pos) {
             cx.notify();
         }
     }
@@ -515,7 +618,7 @@ impl SmartPinView {
             f64::from(f32::from(event.position.x)),
             f64::from(f32::from(event.position.y)),
         );
-        if layer.on_pointer_up(pos) {
+        if Arc::make_mut(layer).on_pointer_up(pos) {
             cx.notify();
         }
     }
@@ -529,7 +632,16 @@ impl SmartPinView {
             let opacity_delta = (delta_y * 0.002).clamp(-0.15, 0.15);
             self.adjust_opacity(opacity_delta, cx);
         } else {
-            self.apply_zoom(|pin| pin.zoom_by_scroll(delta_y), Some(window), cx);
+            let anchor = LogicalPoint::new(
+                f64::from(f32::from(event.position.x)),
+                f64::from(f32::from(event.position.y)),
+            );
+            self.apply_zoom(
+                |pin| pin.zoom_by_scroll(delta_y),
+                Some(anchor),
+                Some(window),
+                cx,
+            );
         }
     }
 
@@ -544,7 +656,16 @@ impl SmartPinView {
         if delta.abs() < 1e-4 {
             return;
         }
-        self.apply_zoom(|pin| pin.zoom_by_pinch(delta), Some(window), cx);
+        let anchor = LogicalPoint::new(
+            f64::from(f32::from(event.position.x)),
+            f64::from(f32::from(event.position.y)),
+        );
+        self.apply_zoom(
+            |pin| pin.zoom_by_pinch(delta),
+            Some(anchor),
+            Some(window),
+            cx,
+        );
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -564,21 +685,22 @@ impl SmartPinView {
             }
             "w" if cmd => self.close_pin(cx),
             "c" if cmd => self.copy_action(cx),
+            "s" if cmd => self.save_action(cx),
             "a" if cmd && self.state.is_ocr_active() => {
                 if let Some(layer) = &mut self.ocr_layer {
-                    layer.select_all();
+                    Arc::make_mut(layer).select_all();
                     cx.notify();
                 }
             }
             "o" => self.toggle_ocr(cx),
             "0" => {
-                self.apply_zoom(PinState::reset_transform, None, cx);
+                self.apply_zoom(PinState::reset_transform, None, None, cx);
                 self.apply_native_pin_config(None, false, cx);
             }
             "[" => self.adjust_opacity(-0.1, cx),
             "]" => self.adjust_opacity(0.1, cx),
-            "-" => self.apply_zoom(|pin| pin.zoom_by_factor(0.85), None, cx),
-            "=" | "+" => self.apply_zoom(|pin| pin.zoom_by_factor(1.15), None, cx),
+            "-" => self.apply_zoom(|pin| pin.zoom_by_factor(0.85), None, None, cx),
+            "=" | "+" => self.apply_zoom(|pin| pin.zoom_by_factor(1.15), None, None, cx),
             _ => {}
         }
     }
@@ -608,7 +730,12 @@ impl Render for SmartPinView {
             if viewport_changed && !zoom_in_flight {
                 self.state.sync_scale_from_size(live);
                 if let Some(layer) = &mut self.ocr_layer {
-                    layer.reproject(LogicalRect::new(0.0, 0.0, live.width, live.height));
+                    Arc::make_mut(layer).reproject(LogicalRect::new(
+                        0.0,
+                        0.0,
+                        live.width,
+                        live.height,
+                    ));
                 }
             }
             live
@@ -620,9 +747,16 @@ impl Render for SmartPinView {
         let h = cur_size.height as f32;
         let ocr_active = self.state.is_ocr_active();
         let ocr_snapshot = if ocr_active {
-            self.ocr_layer.clone()
+            self.ocr_layer.as_ref().map(Arc::clone)
         } else {
             None
+        };
+        let active_image = if self.state.scale() <= 0.6
+            && let Some(half) = &self.half_render_image
+        {
+            Arc::clone(half)
+        } else {
+            Arc::clone(&self.render_image)
         };
 
         let mut root = div()
@@ -659,7 +793,7 @@ impl Render for SmartPinView {
             .on_pinch(cx.listener(Self::on_pinch))
             .on_key_down(cx.listener(Self::on_key_down))
             .child(
-                img(self.render_image.clone())
+                img(active_image)
                     .absolute()
                     .inset_0()
                     .w(px(w))
@@ -733,7 +867,7 @@ impl Render for SmartPinView {
                     theme,
                     cx.listener(|this, _, _, cx| {
                         this.menu_open = false;
-                        this.apply_zoom(PinState::reset_transform, None, cx);
+                        this.apply_zoom(PinState::reset_transform, None, None, cx);
                         this.apply_native_pin_config(None, false, cx);
                     }),
                 ));
@@ -747,11 +881,18 @@ impl Render for SmartPinView {
                 cx.listener(|this, _, _, cx| this.close_pin(cx)),
             ));
 
+            let reduced = crate::tokens::reduced_motion_enabled();
             root = root.child(div().absolute().top(px(6.0)).right(px(6.0)).child(
                 bar.with_animation(
                     "captr-pin-menu-enter",
                     fast_out_animation(motion::PIN_MENU_ENTER_MS),
-                    |el, delta| el.opacity(0.2 + 0.8 * delta).mt(px((1.0 - delta) * 2.0)),
+                    move |el, delta| {
+                        if reduced {
+                            el
+                        } else {
+                            el.opacity(0.2 + 0.8 * delta).mt(px((1.0 - delta) * 2.0))
+                        }
+                    },
                 ),
             ));
         } else if self.hovered {

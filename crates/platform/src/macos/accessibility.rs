@@ -21,6 +21,7 @@ const AX_ERROR_SUCCESS: AXError = 0;
 const AX_VALUE_CGPOINT_TYPE: AXValueType = 1;
 const AX_VALUE_CGSIZE_TYPE: AXValueType = 2;
 
+// SAFETY: Standard ApplicationServices C ABI symbols for macOS AXUIElement inspection.
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXUIElementCreateSystemWide() -> *const c_void;
@@ -38,6 +39,7 @@ unsafe extern "C" {
     fn AXValueGetValue(value: *const c_void, value_type: AXValueType, out: *mut c_void) -> bool;
 }
 
+// SAFETY: Standard CoreFoundation C ABI symbol for releasing retained CFTypeRef handles.
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFRelease(cf: *const c_void);

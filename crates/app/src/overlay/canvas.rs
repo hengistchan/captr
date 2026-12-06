@@ -46,13 +46,14 @@ pub fn build_render_image(rgba: &[u8], phys_size: PhysicalSize) -> Arc<RenderIma
 pub fn paint_spotlight_cutouts(
     bounds: Bounds<Pixels>,
     selection: LogicalRect,
-    shapes: &[AnnotationShape],
+    shapes: &[Arc<AnnotationShape>],
+    draft: Option<&AnnotationShape>,
     active_spotlight_dim: Option<f64>,
     window: &mut Window,
 ) {
-    let mut cutouts: Vec<LogicalRect> = Vec::new();
+    let mut cutouts: SmallVec<[LogicalRect; 4]> = SmallVec::new();
     let mut shape_dim: Option<f64> = None;
-    for shape in shapes {
+    for shape in shapes.iter().map(Arc::as_ref).chain(draft) {
         if let AnnotationShape::Spotlight {
             rect,
             dim_opacity: d,
@@ -76,8 +77,12 @@ pub fn paint_spotlight_cutouts(
     let alpha = (dim_opacity * 255.0).round().clamp(0.0, 255.0) as u32;
     let dim_color = rgba(alpha);
 
-    let mut xs = vec![selection.x, selection.max_x()];
-    let mut ys = vec![selection.y, selection.max_y()];
+    let mut xs: SmallVec<[f64; 10]> = SmallVec::new();
+    let mut ys: SmallVec<[f64; 10]> = SmallVec::new();
+    xs.push(selection.x);
+    xs.push(selection.max_x());
+    ys.push(selection.y);
+    ys.push(selection.max_y());
     for c in &cutouts {
         xs.push(c.x);
         xs.push(c.max_x());
@@ -154,8 +159,13 @@ pub fn paint_spotlight_cutouts(
 /// Pixelate and Gaussian blur annotations are rendered directly through the
 /// real `captr-core` RGBA compositor (`blur_preview` `RenderImage`) so live
 /// previews match exported PNGs pixel-for-pixel.
-pub fn paint_annotations(bounds: Bounds<Pixels>, shapes: &[AnnotationShape], window: &mut Window) {
-    for shape in shapes {
+pub fn paint_annotations(
+    bounds: Bounds<Pixels>,
+    shapes: &[Arc<AnnotationShape>],
+    draft: Option<&AnnotationShape>,
+    window: &mut Window,
+) {
+    for shape in shapes.iter().map(Arc::as_ref).chain(draft) {
         match shape {
             AnnotationShape::Mosaic { .. }
             | AnnotationShape::MosaicBrush { .. }

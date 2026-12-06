@@ -10,6 +10,7 @@ use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCapture
 use crate::error::PlatformError;
 use crate::traits::{PermissionChecker, PermissionStatus};
 
+// SAFETY: Standard ApplicationServices C ABI symbol for macOS Accessibility trust check.
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;

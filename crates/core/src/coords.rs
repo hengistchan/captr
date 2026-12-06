@@ -186,6 +186,41 @@ impl PhysicalRect {
     }
 }
 
+/// Hardware safe-area insets for a display (e.g. MacBook Pro camera notch at
+/// the top center) in logical points.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SafeAreaInsets {
+    /// Obstructed inset along the top edge (e.g. ~32–38pt for MacBook camera notch).
+    pub top: f64,
+    /// Obstructed inset along the bottom edge.
+    pub bottom: f64,
+    /// Obstructed inset along the left edge.
+    pub left: f64,
+    /// Obstructed inset along the right edge.
+    pub right: f64,
+}
+
+impl SafeAreaInsets {
+    /// Zero insets on all four sides.
+    pub const ZERO: Self = Self {
+        top: 0.0,
+        bottom: 0.0,
+        left: 0.0,
+        right: 0.0,
+    };
+
+    /// Creates insets with only a top safe-area offset (e.g. display notch).
+    #[must_use]
+    pub const fn top_only(top: f64) -> Self {
+        Self {
+            top,
+            bottom: 0.0,
+            left: 0.0,
+            right: 0.0,
+        }
+    }
+}
+
 /// Metadata describing an active physical display.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DisplayInfo {

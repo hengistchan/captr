@@ -14,6 +14,7 @@ pub mod clipboard;
 pub mod ocr;
 pub mod overlay;
 pub mod permissions;
+pub mod stream;
 pub mod text;
 pub mod windows;
 
@@ -62,10 +63,17 @@ use crate::traits::{GlobalHotkeyManager, TrayAction, TrayManager};
 /// Keeps the macOS menu-bar tray icon and global hotkey manager alive.
 pub struct MacShellGuard {
     _tray: MacTrayManager,
-    _hotkeys: MacGlobalHotkeyManager,
 }
 
 static ACTIVE_CAPTURE_HOTKEY_ID: AtomicU32 = AtomicU32::new(0);
+static STARTUP_HOTKEY_FAILED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Returns `true` if registering the initial global capture hotkey failed at startup.
+#[must_use]
+pub fn startup_hotkey_failed() -> bool {
+    STARTUP_HOTKEY_FAILED.load(Ordering::Acquire)
+}
 
 struct LiveCaptureHotkey {
     manager: NativeHotKeyManager,
@@ -221,18 +229,19 @@ pub fn init_macos_shell(
     configure_menu_bar_only_app()?;
 
     let tray = MacTrayManager::new(initial_hotkey, initial_language)?;
-    let hotkeys = MacGlobalHotkeyManager::new()?;
 
     let live_manager =
         NativeHotKeyManager::new().map_err(|err| PlatformError::Hotkey(err.to_string()))?;
     let initial = preset_to_hotkey(initial_hotkey);
     if let Err(err) = live_manager.register(initial) {
+        STARTUP_HOTKEY_FAILED.store(true, Ordering::Release);
         tracing::warn!(
             error = %err,
             hotkey = initial_hotkey.display_label(),
             "failed to register initial global capture hotkey"
         );
     } else {
+        STARTUP_HOTKEY_FAILED.store(false, Ordering::Release);
         ACTIVE_CAPTURE_HOTKEY_ID.store(initial.id(), Ordering::Release);
         tracing::info!(
             hotkey = initial_hotkey.display_label(),
@@ -284,10 +293,7 @@ pub fn init_macos_shell(
         }
     })));
 
-    Ok(MacShellGuard {
-        _tray: tray,
-        _hotkeys: hotkeys,
-    })
+    Ok(MacShellGuard { _tray: tray })
 }
 
 /// Queries macOS `NSLocale::preferredLanguages` for the user's primary OS
@@ -378,6 +384,8 @@ struct StatusItemTargetIvars {
 }
 
 define_class!(
+    // SAFETY: `StatusItemClickTarget` is a main-thread-only `NSObject` subclass
+    // storing a retained `NSMenu` ivar for status-bar click anchoring.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
     #[ivars = StatusItemTargetIvars]
@@ -390,6 +398,7 @@ define_class!(
         ///
         /// This bypasses a known macOS 15+ / Tahoe bug where `NSStatusItem::setMenu`
         /// uses a stale cached X coordinate on the very first click after launch.
+        // SAFETY: Matches the Objective-C `NSControl` target-action selector ABI.
         #[unsafe(method(onStatusButtonClick:))]
         fn on_status_button_click(&self, sender: Option<&AnyObject>) {
             let Some(sender) = sender else {

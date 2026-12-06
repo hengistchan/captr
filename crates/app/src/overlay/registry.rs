@@ -156,7 +156,10 @@ impl OverlayWindowRegistry {
 
     /// Removes and tears down any inactive pooled windows that were not claimed
     /// by the current capture session (e.g. after monitor hot-plug or resize).
-    pub fn prune_inactive(&self, overlay_ext: &dyn WindowOverlayExt, cx: &mut App) {
+    ///
+    /// Returns the raw handles of pruned windows so the caller can invoke
+    /// `WindowOverlayExt::dismiss_window` **outside** any `App` RefCell borrow.
+    pub fn prune_inactive(&self, cx: &mut App) -> Vec<RawWindowHandle> {
         let stale: Vec<RegisteredOverlay> = match self.handles.lock() {
             Ok(mut list) => {
                 let mut removed = Vec::new();
@@ -170,19 +173,16 @@ impl OverlayWindowRegistry {
                 }
                 removed
             }
-            Err(_) => return,
+            Err(_) => return Vec::new(),
         };
 
-        for entry in &stale {
-            if let Some(raw) = entry.raw {
-                let _ = overlay_ext.dismiss_window(raw);
-            }
-        }
+        let raw_handles: Vec<RawWindowHandle> = stale.iter().filter_map(|e| e.raw).collect();
         for entry in stale {
             let _ = entry.window.update(cx, |_, window, _| {
                 window.remove_window();
             });
         }
+        raw_handles
     }
 
     /// Returns `true` if any capture overlay window is currently active.

@@ -1,0 +1,300 @@
+//! Push-based macOS 15+ `SCStream` region streaming for smooth Scroll Capture.
+//!
+//! Delivers frames on a background `DispatchQueue` only when screen content
+//! inside `sourceRect` actually changes, eliminating per-shot
+//! `SCScreenshotManager` XPC setup overhead and idle polling CPU usage.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+use block2::RcBlock;
+use captr_core::coords::{PhysicalRect, PhysicalSize};
+use captr_core::image::RgbaImageData;
+use dispatch2::{DispatchQueue, DispatchQueueAttr};
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2::{AnyThread, DefinedClass, define_class, msg_send};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_graphics::kCGColorSpaceSRGB;
+use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeFlags};
+use objc2_core_video::{
+    CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight,
+    CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+    CVPixelBufferUnlockBaseAddress, kCVPixelFormatType_32BGRA,
+};
+use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
+use objc2_screen_capture_kit::{
+    SCCaptureResolutionType, SCContentFilter, SCDisplay, SCStream, SCStreamConfiguration,
+    SCStreamOutput, SCStreamOutputType, SCWindow,
+};
+
+use crate::error::PlatformError;
+use crate::traits::RegionFrameStream;
+
+struct StreamOutputIvars {
+    tx: Mutex<mpsc::SyncSender<RgbaImageData>>,
+    stopped: Arc<AtomicBool>,
+}
+
+define_class!(
+    // SAFETY: `StreamOutputDelegate` subclasses `NSObject` cleanly and only
+    // accesses thread-safe Rust ivars (`Mutex` / `AtomicBool`) from the serial
+    // `SCStreamOutput` dispatch queue.
+    #[unsafe(super(NSObject))]
+    #[ivars = StreamOutputIvars]
+    struct StreamOutputDelegate;
+
+    // SAFETY: Standard `NSObjectProtocol` conformance for `NSObject` subclass.
+    unsafe impl NSObjectProtocol for StreamOutputDelegate {}
+
+    // SAFETY: `SCStreamOutput` callback runs on our dedicated serial dispatch
+    // queue; `CMSampleBuffer` is valid for the duration of the callback.
+    unsafe impl SCStreamOutput for StreamOutputDelegate {
+        #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
+        fn stream_did_output_sample_buffer(
+            &self,
+            _stream: &SCStream,
+            sample_buffer: &CMSampleBuffer,
+            output_type: SCStreamOutputType,
+        ) {
+            if output_type != SCStreamOutputType::Screen {
+                return;
+            }
+            if self.ivars().stopped.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Some(frame) = extract_rgba_from_sample_buffer(sample_buffer)
+                && let Ok(tx) = self.ivars().tx.lock()
+            {
+                let _ = tx.try_send(frame);
+            }
+        }
+    }
+);
+
+impl StreamOutputDelegate {
+    fn new(tx: mpsc::SyncSender<RgbaImageData>, stopped: Arc<AtomicBool>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(StreamOutputIvars {
+            tx: Mutex::new(tx),
+            stopped,
+        });
+        // SAFETY: `NSObject::init` on a freshly allocated subclass instance.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// Active macOS `SCStream` handle delivering cropped RGBA8 frames.
+pub struct MacRegionStream {
+    stream: Retained<SCStream>,
+    output: Retained<StreamOutputDelegate>,
+    rx: Mutex<mpsc::Receiver<RgbaImageData>>,
+    stopped: Arc<AtomicBool>,
+}
+
+// SAFETY: `SCStream` and `StreamOutputDelegate` are retained Objective-C objects
+// whose stop/remove methods are thread-safe, and `rx` is protected by a `Mutex`.
+unsafe impl Send for MacRegionStream {}
+
+impl MacRegionStream {
+    /// Starts a live `SCStream` scoped to `phys_rect` on `display`.
+    pub(crate) fn start(
+        display: &SCDisplay,
+        excluding_windows: &NSArray<SCWindow>,
+        phys_rect: PhysicalRect,
+        scale_factor: f64,
+    ) -> Result<Self, PlatformError> {
+        if phys_rect.width == 0 || phys_rect.height == 0 {
+            return Err(PlatformError::Backend(
+                "scroll capture region was empty".to_string(),
+            ));
+        }
+        let scale = scale_factor.max(1.0);
+        let source_rect = CGRect::new(
+            CGPoint::new(
+                f64::from(phys_rect.x) / scale,
+                f64::from(phys_rect.y) / scale,
+            ),
+            CGSize::new(
+                f64::from(phys_rect.width) / scale,
+                f64::from(phys_rect.height) / scale,
+            ),
+        );
+
+        let (tx, rx) = mpsc::sync_channel::<RgbaImageData>(3);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let output = StreamOutputDelegate::new(tx, Arc::clone(&stopped));
+
+        // SAFETY: `SCContentFilter`, `SCStreamConfiguration`, and `SCStream` are
+        // initialized with valid Objective-C objects and positive dimensions.
+        let stream = unsafe {
+            let filter = SCContentFilter::initWithDisplay_excludingWindows(
+                SCContentFilter::alloc(),
+                display,
+                excluding_windows,
+            );
+            let config = SCStreamConfiguration::new();
+            config.setSourceRect(source_rect);
+            config.setWidth(phys_rect.width as usize);
+            config.setHeight(phys_rect.height as usize);
+            config.setScalesToFit(false);
+            config.setCaptureResolution(SCCaptureResolutionType::Best);
+            config.setPixelFormat(kCVPixelFormatType_32BGRA);
+            config.setMinimumFrameInterval(CMTime {
+                value: 1,
+                timescale: 30,
+                flags: CMTimeFlags::Valid,
+                epoch: 0,
+            });
+            config.setQueueDepth(3);
+            config.setShowsCursor(false);
+            config.setColorSpaceName(kCGColorSpaceSRGB);
+
+            let stream = SCStream::initWithFilter_configuration_delegate(
+                SCStream::alloc(),
+                &filter,
+                &config,
+                None,
+            );
+            let queue = DispatchQueue::new("com.captr.scroll-stream", DispatchQueueAttr::SERIAL);
+            let proto: &ProtocolObject<dyn SCStreamOutput> = ProtocolObject::from_ref(&*output);
+            stream
+                .addStreamOutput_type_sampleHandlerQueue_error(
+                    proto,
+                    SCStreamOutputType::Screen,
+                    Some(&queue),
+                )
+                .map_err(|err| {
+                    PlatformError::Backend(format!(
+                        "SCStream addStreamOutput failed: {}",
+                        err.localizedDescription()
+                    ))
+                })?;
+            stream
+        };
+
+        let (start_tx, start_rx) = mpsc::channel::<Result<(), String>>();
+        let start_block = RcBlock::new(move |error: *mut NSError| {
+            let res = if error.is_null() {
+                Ok(())
+            } else {
+                // SAFETY: `error` is non-null and valid for this completion callback.
+                let err_ref = unsafe { &*error };
+                Err(err_ref.localizedDescription().to_string())
+            };
+            let _ = start_tx.send(res);
+        });
+
+        // SAFETY: `stream` and `start_block` are valid for the async start call.
+        unsafe {
+            stream.startCaptureWithCompletionHandler(Some(&start_block));
+        }
+
+        start_rx
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(|_| {
+                PlatformError::Backend("SCStream startCapture timed out after 3s".to_string())
+            })?
+            .map_err(|msg| {
+                PlatformError::Backend(format!("SCStream startCapture failed: {msg}"))
+            })?;
+
+        Ok(Self {
+            stream,
+            output,
+            rx: Mutex::new(rx),
+            stopped,
+        })
+    }
+}
+
+impl RegionFrameStream for MacRegionStream {
+    fn recv_timeout(&self, timeout: Duration) -> Option<RgbaImageData> {
+        if self.stopped.load(Ordering::Relaxed) {
+            return None;
+        }
+        let rx = self.rx.lock().ok()?;
+        let first = rx.recv_timeout(timeout).ok()?;
+        // Drain any stale queued frame so the stitcher always processes the
+        // freshest sample if a burst arrived while stitching.
+        let mut latest = first;
+        while let Ok(newer) = rx.try_recv() {
+            latest = newer;
+        }
+        Some(latest)
+    }
+
+    fn stop(&self) {
+        if self.stopped.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let stop_block = RcBlock::new(move |_error: *mut NSError| {
+            let _ = done_tx.send(());
+        });
+        // SAFETY: `stream` and `output` remain retained for the lifetime of `self`.
+        unsafe {
+            let proto: &ProtocolObject<dyn SCStreamOutput> =
+                ProtocolObject::from_ref(&*self.output);
+            let _ = self
+                .stream
+                .removeStreamOutput_type_error(proto, SCStreamOutputType::Screen);
+            self.stream
+                .stopCaptureWithCompletionHandler(Some(&stop_block));
+        }
+        let _ = done_rx.recv_timeout(Duration::from_secs(1));
+    }
+}
+
+impl Drop for MacRegionStream {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn extract_rgba_from_sample_buffer(sample_buffer: &CMSampleBuffer) -> Option<RgbaImageData> {
+    // SAFETY: `CMSampleBuffer::image_buffer` returns a retained `CVImageBuffer`
+    // (`CVPixelBuffer`) when the sample contains a video frame.
+    let pixel_buffer = unsafe { sample_buffer.image_buffer()? };
+    // SAFETY: Lock pixel buffer base address for read-only CPU access and
+    // unlock unconditionally before returning.
+    unsafe {
+        if CVPixelBufferLockBaseAddress(&pixel_buffer, CVPixelBufferLockFlags::ReadOnly) != 0 {
+            return None;
+        }
+        let width = CVPixelBufferGetWidth(&pixel_buffer);
+        let height = CVPixelBufferGetHeight(&pixel_buffer);
+        let stride = CVPixelBufferGetBytesPerRow(&pixel_buffer);
+        let base = CVPixelBufferGetBaseAddress(&pixel_buffer).cast::<u8>();
+
+        let result = if !base.is_null() && width > 0 && height > 0 && stride >= width * 4 {
+            let row_bytes = width * 4;
+            let mut rgba = vec![0u8; row_bytes * height];
+            for y in 0..height {
+                let src_row = std::slice::from_raw_parts(base.add(y * stride), row_bytes);
+                let dst_row = &mut rgba[y * row_bytes..(y + 1) * row_bytes];
+                for (src_px, dst_px) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    // BGRA8 -> RGBA8 inline during copy (single pass).
+                    dst_px[0] = src_px[2];
+                    dst_px[1] = src_px[1];
+                    dst_px[2] = src_px[0];
+                    dst_px[3] = 255;
+                }
+            }
+            Some(RgbaImageData {
+                size: PhysicalSize::new(width as u32, height as u32),
+                rgba,
+            })
+        } else {
+            None
+        };
+
+        let _ = CVPixelBufferUnlockBaseAddress(&pixel_buffer, CVPixelBufferLockFlags::ReadOnly);
+        result
+    }
+}

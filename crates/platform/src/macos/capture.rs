@@ -14,7 +14,8 @@ use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
-use captr_core::coords::{DisplayInfo, LogicalRect, PhysicalSize};
+use captr_core::coords::{DisplayInfo, LogicalRect, PhysicalRect, PhysicalSize};
+use captr_core::image::{RgbaImageData, swap_red_blue_in_place};
 use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
@@ -30,7 +31,8 @@ use objc2_screen_capture_kit::{
 };
 
 use crate::error::PlatformError;
-use crate::traits::{CapturedFrame, ScreenCapturer};
+use crate::macos::stream::MacRegionStream;
+use crate::traits::{CapturedFrame, RegionFrameStream, ScreenCapturer};
 
 const MAX_DISPLAYS: u32 = 16;
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -278,6 +280,169 @@ impl ScreenCapturer for MacScreenCapturer {
 
         Ok(frames)
     }
+
+    fn capture_display_region(
+        &self,
+        display_id: u32,
+        phys_rect: PhysicalRect,
+    ) -> Result<RgbaImageData, PlatformError> {
+        if phys_rect.width == 0 || phys_rect.height == 0 {
+            return Err(PlatformError::Backend(
+                "scroll capture region was empty".to_string(),
+            ));
+        }
+        let displays = self.list_displays()?;
+        let info = displays
+            .iter()
+            .find(|d| d.id == display_id)
+            .copied()
+            .ok_or_else(|| PlatformError::Backend(format!("display {display_id} not found")))?;
+        let signature = compute_display_signature(&displays)?;
+        let (shareable, _) = self.get_or_fetch_shareable(&signature, false)?;
+
+        // SAFETY: `SCShareableContent::displays` returns a valid `NSArray<SCDisplay>`.
+        let sc_displays = unsafe { shareable.displays() };
+        let sc_display = sc_displays
+            .iter()
+            // SAFETY: `SCDisplay::displayID` is a read-only getter.
+            .find(|d| unsafe { d.displayID() } == display_id)
+            .ok_or_else(|| PlatformError::Backend(format!("SCDisplay {display_id} not found")))?;
+
+        let excluding = excluding_windows_for_pid(&shareable, Some(std::process::id() as i32));
+        let scale = info.scale_factor.max(1.0);
+        let source_rect = CGRect::new(
+            CGPoint::new(
+                f64::from(phys_rect.x) / scale,
+                f64::from(phys_rect.y) / scale,
+            ),
+            CGSize::new(
+                f64::from(phys_rect.width) / scale,
+                f64::from(phys_rect.height) / scale,
+            ),
+        );
+        let region_size = PhysicalSize::new(phys_rect.width, phys_rect.height);
+        let rx = dispatch_region_capture(&sc_display, &excluding, source_rect, region_size);
+        let cg_image = rx
+            .recv_timeout(CAPTURE_TIMEOUT)
+            .map_err(|_| PlatformError::Backend("region capture timed out".to_string()))?
+            .map_err(PlatformError::Backend)?;
+        let (mut pixels, _) = cg_image_to_bgra(&cg_image, region_size)?;
+        swap_red_blue_in_place(&mut pixels);
+        Ok(RgbaImageData {
+            size: region_size,
+            rgba: pixels,
+        })
+    }
+
+    fn start_region_stream(
+        &self,
+        display_id: u32,
+        phys_rect: PhysicalRect,
+        exclude_pid: Option<i32>,
+    ) -> Result<Box<dyn RegionFrameStream>, PlatformError> {
+        let displays = self.list_displays()?;
+        let info = displays
+            .iter()
+            .find(|d| d.id == display_id)
+            .copied()
+            .ok_or_else(|| PlatformError::Backend(format!("display {display_id} not found")))?;
+        // Force a fresh shareable snapshot so newly spawned Scroll HUD / guide
+        // windows owned by `exclude_pid` are present in `shareable.windows()`.
+        let signature = compute_display_signature(&displays)?;
+        let (shareable, _) = self.get_or_fetch_shareable(&signature, true)?;
+
+        // SAFETY: `SCShareableContent::displays` returns a valid `NSArray<SCDisplay>`.
+        let sc_displays = unsafe { shareable.displays() };
+        let sc_display = sc_displays
+            .iter()
+            // SAFETY: `SCDisplay::displayID` is a read-only getter.
+            .find(|d| unsafe { d.displayID() } == display_id)
+            .ok_or_else(|| PlatformError::Backend(format!("SCDisplay {display_id} not found")))?;
+
+        let excluding = excluding_windows_for_pid(&shareable, exclude_pid);
+        let stream = MacRegionStream::start(&sc_display, &excluding, phys_rect, info.scale_factor)?;
+        Ok(Box::new(stream))
+    }
+}
+
+fn excluding_windows_for_pid(
+    shareable: &SCShareableContent,
+    exclude_pid: Option<i32>,
+) -> Retained<NSArray<SCWindow>> {
+    let Some(pid) = exclude_pid else {
+        return NSArray::new();
+    };
+    // SAFETY: `SCShareableContent::windows` and `SCWindow::owningApplication`
+    // are read-only Objective-C getters on the retained shareable snapshot.
+    unsafe {
+        let windows = shareable.windows();
+        let mut excluded: Vec<Retained<SCWindow>> = Vec::new();
+        for win in windows.iter() {
+            if let Some(app) = win.owningApplication()
+                && app.processID() == pid
+            {
+                excluded.push(win);
+            }
+        }
+        let refs: Vec<&SCWindow> = excluded.iter().map(Retained::as_ref).collect();
+        NSArray::from_slice(&refs)
+    }
+}
+
+fn dispatch_region_capture(
+    display: &SCDisplay,
+    excluding_windows: &NSArray<SCWindow>,
+    source_rect: CGRect,
+    physical: PhysicalSize,
+) -> mpsc::Receiver<Result<CFRetained<CGImage>, String>> {
+    // SAFETY: `SCContentFilter` and `SCStreamConfiguration` are initialized with
+    // valid Objective-C objects and positive pixel dimensions.
+    let (filter, config) = unsafe {
+        let filter = SCContentFilter::initWithDisplay_excludingWindows(
+            SCContentFilter::alloc(),
+            display,
+            excluding_windows,
+        );
+        let config = SCStreamConfiguration::new();
+        config.setSourceRect(source_rect);
+        config.setWidth(physical.width as usize);
+        config.setHeight(physical.height as usize);
+        config.setScalesToFit(false);
+        config.setCaptureResolution(SCCaptureResolutionType::Best);
+        config.setShowsCursor(false);
+        config.setColorSpaceName(kCGColorSpaceSRGB);
+        (filter, config)
+    };
+
+    let (tx, rx) = mpsc::channel::<Result<CFRetained<CGImage>, String>>();
+    let block = RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
+        let result = if !error.is_null() {
+            // SAFETY: `error` is non-null and valid for this completion callback.
+            let err_ref = unsafe { &*error };
+            Err(err_ref.localizedDescription().to_string())
+        } else if !image.is_null() {
+            // SAFETY: `image` is a valid non-null `CGImageRef`; retain it.
+            let non_null = std::ptr::NonNull::new(image);
+            match non_null.map(|ptr| unsafe { CFRetained::retain(ptr) }) {
+                Some(retained) => Ok(retained),
+                None => Err("CGImage pointer was null".to_string()),
+            }
+        } else {
+            Err("SCScreenshotManager returned neither CGImage nor error".to_string())
+        };
+        let _ = tx.send(result);
+    });
+
+    // SAFETY: `filter`, `config`, and `block` are valid for the async call.
+    unsafe {
+        SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
+            &filter,
+            &config,
+            Some(&block),
+        );
+    }
+
+    rx
 }
 
 fn compute_display_signature(displays: &[DisplayInfo]) -> Result<DisplaySignature, PlatformError> {

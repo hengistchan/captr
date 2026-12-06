@@ -161,12 +161,37 @@ impl PinState {
     /// stays centered around `previous_bounds`.
     #[must_use]
     pub fn centered_bounds_from(&self, previous_bounds: LogicalRect) -> LogicalRect {
+        self.anchored_bounds_from(
+            previous_bounds,
+            LogicalPoint::new(previous_bounds.width * 0.5, previous_bounds.height * 0.5),
+        )
+    }
+
+    /// Computes a new top-left window rectangle for [`Self::current_size`] that
+    /// keeps `local_anchor` (cursor position in window-local logical points)
+    /// pinned to the same global screen coordinate during zoom.
+    #[must_use]
+    pub fn anchored_bounds_from(
+        &self,
+        previous_bounds: LogicalRect,
+        local_anchor: LogicalPoint,
+    ) -> LogicalRect {
         let new_size = self.current_size();
-        let cx = previous_bounds.x + previous_bounds.width * 0.5;
-        let cy = previous_bounds.y + previous_bounds.height * 0.5;
+        let rx = if previous_bounds.width > 1e-6 {
+            (local_anchor.x / previous_bounds.width).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let ry = if previous_bounds.height > 1e-6 {
+            (local_anchor.y / previous_bounds.height).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let anchor_screen_x = previous_bounds.x + local_anchor.x.clamp(0.0, previous_bounds.width);
+        let anchor_screen_y = previous_bounds.y + local_anchor.y.clamp(0.0, previous_bounds.height);
         let origin = LogicalPoint::new(
-            (cx - new_size.width * 0.5).round(),
-            (cy - new_size.height * 0.5).round(),
+            (anchor_screen_x - new_size.width * rx).round(),
+            (anchor_screen_y - new_size.height * ry).round(),
         );
         LogicalRect::new(origin.x, origin.y, new_size.width, new_size.height)
     }
@@ -217,5 +242,19 @@ mod tests {
 
         assert!(!pin.toggle_ocr());
         assert!(!pin.is_ocr_active());
+    }
+
+    #[test]
+    fn cursor_anchored_zoom_preserves_anchor_screen_position() {
+        let mut pin = PinState::new(LogicalSize::new(200.0, 100.0));
+        let prev = LogicalRect::new(100.0, 100.0, 200.0, 100.0);
+        // Cursor at top-left quarter (50, 25) -> screen (150, 125).
+        let anchor = LogicalPoint::new(50.0, 25.0);
+        pin.zoom_by_factor(2.0);
+        let next = pin.anchored_bounds_from(prev, anchor);
+        assert_eq!(next, LogicalRect::new(50.0, 75.0, 400.0, 200.0));
+        // Screen position of relative point (0.25, 0.25) remains (150, 125).
+        assert!(((next.x + next.width * 0.25) - 150.0).abs() < 1e-6);
+        assert!(((next.y + next.height * 0.25) - 125.0).abs() < 1e-6);
     }
 }

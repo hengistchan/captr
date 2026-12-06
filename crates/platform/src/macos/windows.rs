@@ -90,8 +90,12 @@ fn dict_value(dict: &CFDictionary, key: &'static str) -> Option<*const c_void> {
 
 fn dict_i32(dict: &CFDictionary, key: &'static str) -> Option<i32> {
     let ptr = dict_value(dict, key)?;
-    // SAFETY: Caller requests an integer property from the CGWindow dictionary.
+    // SAFETY: Caller requests an integer property from the CGWindow dictionary;
+    // verify the CoreFoundation runtime type ID before reading as `CFNumber`.
     let num = unsafe { &*ptr.cast::<CFNumber>() };
+    if objc2_core_foundation::CFGetTypeID(Some(num)) != CFNumber::type_id() {
+        return None;
+    }
     let mut out: i32 = 0;
     // SAFETY: `out` is a valid mutable `i32` matching `CFNumberType::SInt32Type`.
     let ok = unsafe {
@@ -105,15 +109,23 @@ fn dict_i32(dict: &CFDictionary, key: &'static str) -> Option<i32> {
 
 fn dict_bool(dict: &CFDictionary, key: &'static str) -> Option<bool> {
     let ptr = dict_value(dict, key)?;
-    // SAFETY: Caller requests a boolean property (`kCGWindowIsOnscreen`).
+    // SAFETY: Caller requests a boolean property (`kCGWindowIsOnscreen`);
+    // verify runtime type ID before reading as `CFBoolean`.
     let boolean = unsafe { &*ptr.cast::<CFBoolean>() };
+    if objc2_core_foundation::CFGetTypeID(Some(boolean)) != CFBoolean::type_id() {
+        return None;
+    }
     Some(boolean.value())
 }
 
 fn dict_string(dict: &CFDictionary, key: &'static str) -> Option<String> {
     let ptr = dict_value(dict, key)?;
-    // SAFETY: Caller requests a string property (`kCGWindowOwnerName` / `kCGWindowName`).
+    // SAFETY: Caller requests a string property (`kCGWindowOwnerName` / `kCGWindowName`);
+    // verify runtime type ID before reading as `CFString`.
     let cf_str = unsafe { &*ptr.cast::<CFString>() };
+    if objc2_core_foundation::CFGetTypeID(Some(cf_str)) != CFString::type_id() {
+        return None;
+    }
     Some(cf_str.to_string())
 }
 

@@ -370,4 +370,19 @@ impl WindowOverlayExt for MacWindowOverlayExt {
     fn set_shell_language(&self, lang: ResolvedLanguage) -> Result<(), PlatformError> {
         crate::macos::set_shell_language(lang)
     }
+
+    fn window_safe_area_top(&self, handle: RawWindowHandle) -> f64 {
+        if MainThreadMarker::new().is_none() {
+            return 0.0;
+        }
+        let RawWindowHandle::AppKit(appkit) = handle else {
+            return 0.0;
+        };
+        // SAFETY: `ns_view` is a live AppKit `NSView` queried on the main thread.
+        let ns_view = unsafe { &*appkit.ns_view.as_ptr().cast::<NSView>() };
+        ns_view
+            .window()
+            .and_then(|win| win.screen())
+            .map_or(0.0, |screen| screen.safeAreaInsets().top.max(0.0))
+    }
 }

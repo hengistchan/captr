@@ -1,14 +1,16 @@
 //! Floating Scroll Capture HUD window that samples incremental frames from
 //! the underlying scrolling app and stitches them via `captr_core::scroll`.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use captr_core::coords::{LogicalPoint, LogicalRect, PhysicalRect};
+use captr_core::coords::{LogicalPoint, LogicalRect, PhysicalRect, PhysicalSize};
 use captr_core::image::RgbaImageData;
 use captr_core::scroll::{ScrollAppendOutcome, ScrollStitcher};
 use captr_core::settings::ResolvedLanguage;
 use captr_platform::{OverlayWindowMode, PlatformServices, save_rgba_as_png};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, AsyncApp, Context, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
@@ -31,7 +33,9 @@ const HUD_HEIGHT: f64 = 42.0;
 
 /// Floating borderless Scroll Capture control HUD.
 pub struct ScrollHudView {
-    stitcher: ScrollStitcher,
+    /// Stitcher owned by the background worker and consumed via `into_image()`
+    /// on Copy / Save / Pin so the main thread never stitches or clones frames.
+    stitcher: Arc<Mutex<Option<ScrollStitcher>>>,
     display_id: u32,
     phys_rect: PhysicalRect,
     scale_factor: f64,
@@ -43,9 +47,18 @@ pub struct ScrollHudView {
     surface_theme: SurfaceTheme,
     focus_handle: FocusHandle,
     guide_window: Option<AnyWindowHandle>,
-    active: bool,
+    active: Arc<AtomicBool>,
+    /// Cached stitched dimensions & frame count for lock-free UI rendering.
+    stitched_size: PhysicalSize,
+    frame_count: usize,
     /// `true` while the most recent frame could not be aligned.
     last_mismatch: bool,
+}
+
+impl Drop for ScrollHudView {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::SeqCst);
+    }
 }
 
 struct ScrollGuideView;
@@ -80,8 +93,9 @@ impl ScrollHudView {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
+        let initial_size = first_frame.size;
         let view = Self {
-            stitcher: ScrollStitcher::new(&first_frame),
+            stitcher: Arc::new(Mutex::new(Some(ScrollStitcher::new(&first_frame)))),
             display_id,
             phys_rect,
             scale_factor,
@@ -93,7 +107,9 @@ impl ScrollHudView {
             surface_theme,
             focus_handle,
             guide_window,
-            active: true,
+            active: Arc::new(AtomicBool::new(true)),
+            stitched_size: initial_size,
+            frame_count: 1,
             last_mismatch: false,
         };
         view.start_sampling_loop(cx);
@@ -102,40 +118,103 @@ impl ScrollHudView {
 
     fn start_sampling_loop(&self, cx: &mut Context<Self>) {
         let capturer = Arc::clone(&self.services.capturer);
+        let stitcher = Arc::clone(&self.stitcher);
+        let active = Arc::clone(&self.active);
         let display_id = self.display_id;
         let phys_rect = self.phys_rect;
+        let (status_tx, status_rx) = async_channel::bounded::<(PhysicalSize, usize, bool)>(8);
 
-        cx.spawn(async move |weak, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(SCROLL_POLL_INTERVAL_MS))
-                    .await;
+        // Background worker: prefers push-based `SCStream` (zero idle polling,
+        // ~30fps event-driven, excludes Captr's own HUD/guide windows), falling
+        // back to `capture_display_region` if streaming is unavailable. All
+        // `ScrollStitcher::append_frame` work runs off the main thread.
+        cx.background_executor()
+            .spawn(async move {
+                let own_pid = Some(std::process::id() as i32);
+                let stream = match capturer.start_region_stream(display_id, phys_rect, own_pid) {
+                    Ok(stream) => {
+                        tracing::info!(
+                            target: "captr::scroll",
+                            display_id,
+                            w = phys_rect.width,
+                            h = phys_rect.height,
+                            "scroll capture using SCStream push delivery"
+                        );
+                        Some(stream)
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "captr::scroll",
+                            error = %err,
+                            "SCStream unavailable, falling back to region polling"
+                        );
+                        None
+                    }
+                };
 
-                let should_continue = weak.read_with(cx, |hud, _| hud.active).unwrap_or(false);
-                if !should_continue {
-                    break;
+                while active.load(Ordering::Relaxed) {
+                    let frame = if let Some(ref s) = stream {
+                        s.recv_timeout(Duration::from_millis(80))
+                    } else {
+                        std::thread::sleep(Duration::from_millis(SCROLL_POLL_INTERVAL_MS));
+                        if !active.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        capturer.capture_display_region(display_id, phys_rect).ok()
+                    };
+
+                    let Some(frame) = frame else {
+                        continue;
+                    };
+                    if !active.load(Ordering::Relaxed) {
+                        break;
+                    }
+
+                    let update = {
+                        let Ok(mut guard) = stitcher.lock() else {
+                            break;
+                        };
+                        let Some(st) = guard.as_mut() else {
+                            break;
+                        };
+                        let outcome = st.append_frame(&frame);
+                        let mismatch = outcome == ScrollAppendOutcome::Mismatch;
+                        let stitched = matches!(outcome, ScrollAppendOutcome::Stitched { .. });
+                        (st.size(), st.frame_count(), mismatch, stitched)
+                    };
+                    let (sz, frames, mismatch, stitched) = update;
+                    if stitched || mismatch {
+                        let _ = status_tx.try_send((sz, frames, mismatch));
+                    }
                 }
 
-                let cap = Arc::clone(&capturer);
-                let frame_res = cx
-                    .background_executor()
-                    .spawn(async move { cap.capture_display_region(display_id, phys_rect) })
-                    .await;
+                if let Some(s) = stream {
+                    s.stop();
+                }
+            })
+            .detach();
 
-                if let Ok(frame) = frame_res {
-                    let _ = weak.update(cx, |hud, cx| {
-                        if !hud.active {
-                            return;
+        cx.spawn(async move |weak, cx| {
+            while let Ok((sz, frames, mismatch)) = status_rx.recv().await {
+                let keep_going = weak
+                    .update(cx, |hud, cx| {
+                        if !hud.active.load(Ordering::Relaxed) {
+                            return false;
                         }
-                        let outcome = hud.stitcher.append_frame(&frame);
-                        let mismatch = outcome == ScrollAppendOutcome::Mismatch;
-                        let changed = mismatch != hud.last_mismatch
-                            || matches!(outcome, ScrollAppendOutcome::Stitched { .. });
+                        let changed = hud.stitched_size != sz
+                            || hud.frame_count != frames
+                            || hud.last_mismatch != mismatch;
+                        hud.stitched_size = sz;
+                        hud.frame_count = frames;
                         hud.last_mismatch = mismatch;
                         if changed {
                             cx.notify();
                         }
-                    });
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
                 }
             }
         })
@@ -143,7 +222,7 @@ impl ScrollHudView {
     }
 
     fn close_guide_and_hud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.active = false;
+        self.active.store(false, Ordering::SeqCst);
         if let Some(guide) = self.guide_window.take() {
             let _ = guide.update(cx, |_, win, _| win.remove_window());
         }
@@ -151,51 +230,80 @@ impl ScrollHudView {
     }
 
     fn copy_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let image = self.stitcher.to_image();
+        let stitcher = Arc::clone(&self.stitcher);
         let clipboard = Arc::clone(&self.services.clipboard);
+        self.close_guide_and_hud(window, cx);
         cx.background_executor()
             .spawn(async move {
-                let _ = clipboard.write_image_rgba(&image.rgba, image.size);
+                let image = stitcher
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take())
+                    .map(ScrollStitcher::into_image);
+                if let Some(image) = image {
+                    let _ = clipboard.write_image_rgba(&image.rgba, image.size);
+                }
             })
             .detach();
-        self.close_guide_and_hud(window, cx);
     }
 
     fn save_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let image = self.stitcher.to_image();
+        let stitcher = Arc::clone(&self.stitcher);
         let path = default_save_path(&self.settings);
+        self.close_guide_and_hud(window, cx);
         cx.background_executor()
             .spawn(async move {
-                let _ = save_rgba_as_png(&image.rgba, image.size, &path);
+                let image = stitcher
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take())
+                    .map(ScrollStitcher::into_image);
+                if let Some(image) = image {
+                    let _ = save_rgba_as_png(&image.rgba, image.size, &path);
+                }
             })
             .detach();
-        self.close_guide_and_hud(window, cx);
     }
 
     fn pin_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let image = self.stitcher.to_image();
+        let stitcher = Arc::clone(&self.stitcher);
         let display_id = self.display_id;
         let scale = self.scale_factor.max(1.0);
-        let logical_w = f64::from(image.size.width) / scale;
-        let logical_h = f64::from(image.size.height) / scale;
-        let fit_scale = if logical_h > 720.0 {
-            720.0 / logical_h
-        } else {
-            1.0
-        };
-        let bounds = LogicalRect::new(
-            self.global_origin.x,
-            self.global_origin.y,
-            (logical_w * fit_scale).max(48.0),
-            (logical_h * fit_scale).max(48.0),
-        );
+        let global_origin = self.global_origin;
         let services = self.services.clone();
         let pin_registry = self.pin_registry.clone();
         let lang = self.lang;
         self.close_guide_and_hud(window, cx);
 
         cx.spawn(async move |_, cx| {
-            let render_image = build_render_image(&image.rgba, image.size);
+            let prepared = cx
+                .background_executor()
+                .spawn(async move {
+                    let image = stitcher
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.take())
+                        .map(ScrollStitcher::into_image)?;
+                    let render_image = build_render_image(&image.rgba, image.size);
+                    Some((image, render_image))
+                })
+                .await;
+            let Some((image, render_image)) = prepared else {
+                return;
+            };
+            let logical_w = f64::from(image.size.width) / scale;
+            let logical_h = f64::from(image.size.height) / scale;
+            let fit_scale = if logical_h > 720.0 {
+                720.0 / logical_h
+            } else {
+                1.0
+            };
+            let bounds = LogicalRect::new(
+                global_origin.x,
+                global_origin.y,
+                (logical_w * fit_scale).max(48.0),
+                (logical_h * fit_scale).max(48.0),
+            );
             spawn_smart_pin(
                 image.rgba,
                 image.size,
@@ -237,13 +345,8 @@ impl Render for ScrollHudView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = strings(self.lang);
         let theme = self.surface_theme;
-        let sz = self.stitcher.size();
-        let mut status = format!(
-            "{} × {} px · {}",
-            sz.width,
-            sz.height,
-            self.stitcher.frame_count()
-        );
+        let sz = self.stitched_size;
+        let mut status = format!("{} × {} px · {}", sz.width, sz.height, self.frame_count);
         if self.last_mismatch {
             status.push_str(" · ");
             status.push_str(t.scroll_too_fast);
@@ -293,18 +396,21 @@ impl Render for ScrollHudView {
                     .child(hud_icon_btn(
                         "scroll-pin",
                         "icons/pin.svg",
+                        t.tip_pin,
                         theme,
                         cx.listener(|this, _, window, cx| this.pin_and_close(window, cx)),
                     ))
                     .child(hud_icon_btn(
                         "scroll-save",
                         "icons/download.svg",
+                        t.tip_save,
                         theme,
                         cx.listener(|this, _, window, cx| this.save_and_close(window, cx)),
                     ))
                     .child(hud_icon_btn(
                         "scroll-cancel",
                         "icons/x.svg",
+                        t.sc_exit,
                         theme,
                         cx.listener(|this, _, window, cx| this.cancel_and_close(window, cx)),
                     ))
@@ -335,6 +441,7 @@ impl Render for ScrollHudView {
 fn hud_icon_btn(
     id: &'static str,
     icon_path: &'static str,
+    tip: &'static str,
     theme: SurfaceTheme,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -349,6 +456,7 @@ fn hud_icon_btn(
         .cursor_pointer()
         .hover(move |s| s.bg(rgba(theme.hover_bg)))
         .active(move |s| s.bg(rgba(theme.press_bg)))
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
         .on_click(on_click)
         .child(
             svg()

@@ -12,9 +12,9 @@
 
 use captr_core::annotation::{
     AnnotationStyle, AnnotationTool, MosaicDrawMode, MosaicStyle, ShapeFillMode, ToolbarPlacement,
-    compute_toolbar_layout,
+    compute_toolbar_layout_with_insets,
 };
-use captr_core::coords::{LogicalRect, LogicalSize};
+use captr_core::coords::{LogicalRect, LogicalSize, SafeAreaInsets};
 use captr_core::image::RgbaColor;
 use captr_core::settings::{ResolvedLanguage, ToolbarConfig, ToolbarToolId};
 use gpui_kit::{
@@ -22,11 +22,12 @@ use gpui_kit::{
     ParentElement, StatefulInteractiveElement, Styled, Window, div, px, rgba, svg,
 };
 
-use super::CaptureOverlayView;
 use super::canvas::pack_rgba;
+use super::toolbar_view::OverlayToolbarView;
 use crate::i18n::{fmt_copy_count, strings};
 use crate::tokens::{
     SurfaceTheme, fast_out_animation, floating_capsule_shadow_for, metrics, motion,
+    reduced_motion_enabled,
 };
 
 const CAPSULE_ITEM_GAP: f64 = 2.0;
@@ -55,6 +56,7 @@ const PRESET_COLORS: [RgbaColor; 8] = [
 pub fn render_inline_toolbar(
     selection: LogicalRect,
     display_size: LogicalSize,
+    safe_area: SafeAreaInsets,
     active_tool: AnnotationTool,
     selected_shape_tool: Option<AnnotationTool>,
     style: AnnotationStyle,
@@ -67,7 +69,7 @@ pub fn render_inline_toolbar(
     toolbar_config: &ToolbarConfig,
     lang: ResolvedLanguage,
     theme: SurfaceTheme,
-    cx: &mut Context<CaptureOverlayView>,
+    cx: &mut Context<OverlayToolbarView>,
 ) -> impl IntoElement {
     let t = strings(lang);
     let subbar_tool = if active_tool == AnnotationTool::Select {
@@ -122,7 +124,13 @@ pub fn render_inline_toolbar(
     };
     let primary_size = LogicalSize::new(primary_w, toolbar_h);
     let secondary_size = LogicalSize::new(secondary_w, toolbar_h);
-    let layout = compute_toolbar_layout(selection, display_size, primary_size, secondary_size);
+    let layout = compute_toolbar_layout_with_insets(
+        selection,
+        display_size,
+        primary_size,
+        secondary_size,
+        safe_area,
+    );
     let subbar_below = layout.placement == ToolbarPlacement::BelowSelection;
     let primary_tip_below = layout.primary.y < 36.0;
     let secondary_tip_below = layout.secondary.y < 36.0 || !subbar_below;
@@ -410,9 +418,16 @@ pub fn render_inline_toolbar(
     } else {
         layout.primary.y
     };
+    let container_x = if has_subbar {
+        layout.primary.x.min(layout.secondary.x)
+    } else {
+        layout.primary.x
+    };
+    let primary_offset_x = (layout.primary.x - container_x).max(0.0) as f32;
+    let secondary_offset_x = (layout.secondary.x - container_x).max(0.0) as f32;
     let mut stack = div()
         .absolute()
-        .left(px(layout.primary.x as f32))
+        .left(px(container_x as f32))
         .top(px(stack_top as f32))
         .flex()
         .flex_col()
@@ -635,20 +650,27 @@ pub fn render_inline_toolbar(
         None
     };
 
-    let animated_main = main_capsule.with_animation(
+    let reduced = reduced_motion_enabled();
+    let animated_main = main_capsule.ml(px(primary_offset_x)).with_animation(
         "captr-toolbar-enter",
         fast_out_animation(motion::TOOLBAR_ENTER_MS),
-        |el, delta| el.opacity(0.15 + 0.85 * delta).mt(px((1.0 - delta) * 4.0)),
+        move |el, delta| {
+            if reduced {
+                el
+            } else {
+                el.opacity(0.15 + 0.85 * delta).mt(px((1.0 - delta) * 4.0))
+            }
+        },
     );
 
     if subbar_below {
         stack = stack.child(animated_main);
         if let Some(sub) = subbar_el {
-            stack = stack.child(sub);
+            stack = stack.child(div().ml(px(secondary_offset_x)).child(sub));
         }
     } else {
         if let Some(sub) = subbar_el {
-            stack = stack.child(sub);
+            stack = stack.child(div().ml(px(secondary_offset_x)).child(sub));
         }
         stack = stack.child(animated_main);
     }

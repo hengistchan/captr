@@ -28,6 +28,7 @@ gpui-kit = { version = "0.12.0", default-features = false, features = ["componen
 
 # Platform integration crates
 block2 = "0.6"
+dispatch2 = "0.3"
 global-hotkey = "0.11"
 image = { version = "0.25", default-features = false }
 png = "0.18"
@@ -91,6 +92,8 @@ objc2-foundation = { version = "0.3", features = [
     "NSString",
     "NSUserDefaults",
 ] }
+objc2-core-media = { version = "0.3.2", features = ["CMSampleBuffer", "CMTime"] }
+objc2-core-video = { version = "0.3.2", features = ["CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer"] }
 objc2-screen-capture-kit = "0.3.2"
 objc2-vision = "0.3.2"
 

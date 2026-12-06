@@ -47,4 +47,6 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace
       - name: Check gpui-fast feature
-        run: cargo check --workspace --features gpui-fast
+        run: |
+          cargo check --workspace --features gpui-fast
+          cargo check -p captr-app --no-default-features --features gpui-fast

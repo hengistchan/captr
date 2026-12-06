@@ -1,0 +1,221 @@
+//! Isolated GPUI `Entity` for the inline frosted-glass capture toolbar.
+//!
+//! Owns toolbar hover & delayed tooltip state locally so hovering across buttons
+//! or showing/hiding tooltips only redraws this entity — never triggering a full
+//! `CaptureOverlayView` canvas, backdrop, loupe, or text-editor rebuild.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use captr_core::annotation::{
+    AnnotationStyle, AnnotationTool, MosaicDrawMode, MosaicStyle, ShapeFillMode,
+};
+use captr_core::coords::{LogicalRect, LogicalSize, SafeAreaInsets};
+use captr_core::image::RgbaColor;
+use captr_core::settings::{ResolvedLanguage, ToolbarConfig};
+use gpui_kit::{Context, IntoElement, Render, WeakEntity, Window, div};
+
+use super::CaptureOverlayView;
+use super::toolbar::render_inline_toolbar;
+use crate::tokens::SurfaceTheme;
+
+const TOOLTIP_HOVER_DELAY_MS: u64 = 320;
+
+/// Value snapshot of all external inputs that affect the toolbar's layout or visuals.
+#[derive(Clone, PartialEq)]
+pub(super) struct ToolbarSnapshot {
+    pub selection: LogicalRect,
+    pub display_size: LogicalSize,
+    pub safe_area: SafeAreaInsets,
+    pub active_tool: AnnotationTool,
+    pub selected_shape_tool: Option<AnnotationTool>,
+    pub style: AnnotationStyle,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub ocr_active: bool,
+    pub ocr_has_results: bool,
+    pub ocr_selected_count: usize,
+    pub toolbar_config: Arc<ToolbarConfig>,
+    pub lang: ResolvedLanguage,
+    pub theme: SurfaceTheme,
+}
+
+/// Independent entity rendering the inline capture toolbar & detached subbar.
+pub(super) struct OverlayToolbarView {
+    parent: WeakEntity<CaptureOverlayView>,
+    snapshot: Option<ToolbarSnapshot>,
+    hovered_btn: Option<&'static str>,
+    hover_tip_visible: bool,
+    hover_tip_seq: u64,
+}
+
+impl OverlayToolbarView {
+    #[must_use]
+    pub(super) fn new(parent: WeakEntity<CaptureOverlayView>) -> Self {
+        Self {
+            parent,
+            snapshot: None,
+            hovered_btn: None,
+            hover_tip_visible: false,
+            hover_tip_seq: 0,
+        }
+    }
+
+    /// Synchronizes toolbar inputs from outside render (e.g. session clear),
+    /// notifying only if the visible state actually changed.
+    pub(super) fn sync(&mut self, next: Option<ToolbarSnapshot>, cx: &mut Context<Self>) {
+        if self.snapshot == next {
+            return;
+        }
+        if next.is_none() {
+            self.clear_tooltip();
+        }
+        self.snapshot = next;
+        cx.notify();
+    }
+
+    /// Updates the snapshot silently during the parent's `render()` pass without
+    /// calling `cx.notify()`, so GPUI paints the updated toolbar in the exact
+    /// same frame instead of scheduling a redundant follow-up frame.
+    pub(super) fn sync_from_parent_render(&mut self, next: Option<ToolbarSnapshot>) {
+        if self.snapshot == next {
+            return;
+        }
+        if next.is_none() {
+            self.clear_tooltip();
+        }
+        self.snapshot = next;
+    }
+
+    pub(super) fn clear_tooltip(&mut self) {
+        self.hovered_btn = None;
+        self.hover_tip_visible = false;
+        self.hover_tip_seq = self.hover_tip_seq.wrapping_add(1);
+    }
+
+    pub(super) fn on_toolbar_btn_hover(
+        &mut self,
+        id: &'static str,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if hovered {
+            if self.hovered_btn == Some(id) && self.hover_tip_visible {
+                return;
+            }
+            self.hovered_btn = Some(id);
+            self.hover_tip_seq = self.hover_tip_seq.wrapping_add(1);
+            if self.hover_tip_visible {
+                cx.notify();
+                return;
+            }
+            let seq = self.hover_tip_seq;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(TOOLTIP_HOVER_DELAY_MS))
+                    .await;
+                let _ = this.update(cx, |tb, cx| {
+                    if tb.hover_tip_seq == seq && tb.hovered_btn == Some(id) {
+                        tb.hover_tip_visible = true;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        } else if self.hovered_btn == Some(id) {
+            self.clear_tooltip();
+            cx.notify();
+        }
+    }
+
+    fn with_parent(
+        &self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut CaptureOverlayView, &mut Context<CaptureOverlayView>),
+    ) {
+        let _ = self.parent.update(cx, f);
+    }
+
+    pub(super) fn toggle_tool(&mut self, tool: AnnotationTool, cx: &mut Context<Self>) {
+        self.with_parent(cx, |o, cx| o.toggle_tool(tool, cx));
+    }
+    pub(super) fn undo(&mut self, cx: &mut Context<Self>) {
+        self.with_parent(cx, |o, cx| o.undo(cx));
+    }
+    pub(super) fn redo(&mut self, cx: &mut Context<Self>) {
+        self.with_parent(cx, |o, cx| o.redo(cx));
+    }
+    pub(super) fn toggle_ocr(&mut self, cx: &mut Context<Self>) {
+        self.with_parent(cx, |o, cx| o.toggle_ocr(cx));
+    }
+    pub(super) fn start_scroll_capture(&mut self, cx: &mut Context<Self>) {
+        self.with_parent(cx, |o, cx| o.start_scroll_capture(cx));
+    }
+    pub(super) fn pin_selection_and_close(&mut self, cx: &mut Context<Self>) {
+        self.with_parent(cx, |o, cx| o.pin_selection_and_close(cx));
+    }
+    pub(super) fn save_selection_and_close(&mut self, cx: &mut Context<Self>) {
+        self.with_parent(cx, |o, cx| o.save_selection_and_close(cx));
+    }
+    pub(super) fn copy_ocr_text(&mut self, close_after: bool, cx: &mut Context<Self>) {
+        self.with_parent(cx, |o, cx| o.copy_ocr_text(close_after, cx));
+    }
+    pub(super) fn copy_selection_and_close(&mut self, cx: &mut Context<Self>) {
+        self.with_parent(cx, |o, cx| o.copy_selection_and_close(cx));
+    }
+    pub(super) fn set_color(&mut self, color: RgbaColor, cx: &mut Context<Self>) {
+        self.with_parent(cx, |o, cx| o.set_color(color, cx));
+    }
+    pub(super) fn set_stroke_width(&mut self, width: f64, cx: &mut Context<Self>) {
+        self.with_parent(cx, |o, cx| o.set_stroke_width(width, cx));
+    }
+    pub(super) fn set_highlighter_width(&mut self, width: f64, cx: &mut Context<Self>) {
+        self.with_parent(cx, |o, cx| o.set_highlighter_width(width, cx));
+    }
+    pub(super) fn set_font_size(&mut self, size: f64, cx: &mut Context<Self>) {
+        self.with_parent(cx, |o, cx| o.set_font_size(size, cx));
+    }
+    pub(super) fn set_fill_mode(&mut self, mode: ShapeFillMode, cx: &mut Context<Self>) {
+        self.with_parent(cx, |o, cx| o.set_fill_mode(mode, cx));
+    }
+    pub(super) fn set_mosaic_style(&mut self, style: MosaicStyle, cx: &mut Context<Self>) {
+        self.with_parent(cx, |o, cx| o.set_mosaic_style(style, cx));
+    }
+    pub(super) fn set_mosaic_draw_mode(&mut self, mode: MosaicDrawMode, cx: &mut Context<Self>) {
+        self.with_parent(cx, |o, cx| o.set_mosaic_draw_mode(mode, cx));
+    }
+    pub(super) fn set_mosaic_size_tier(&mut self, tier: usize, cx: &mut Context<Self>) {
+        self.with_parent(cx, |o, cx| o.set_mosaic_size_tier(tier, cx));
+    }
+    pub(super) fn set_spotlight_dim(&mut self, dim: f64, cx: &mut Context<Self>) {
+        self.with_parent(cx, |o, cx| o.set_spotlight_dim(dim, cx));
+    }
+}
+
+impl Render for OverlayToolbarView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(snap) = self.snapshot.clone() else {
+            return div().into_any_element();
+        };
+        let active_tooltip_id = self.hover_tip_visible.then_some(self.hovered_btn).flatten();
+        render_inline_toolbar(
+            snap.selection,
+            snap.display_size,
+            snap.safe_area,
+            snap.active_tool,
+            snap.selected_shape_tool,
+            snap.style,
+            snap.can_undo,
+            snap.can_redo,
+            snap.ocr_active,
+            snap.ocr_has_results,
+            snap.ocr_selected_count,
+            active_tooltip_id,
+            &snap.toolbar_config,
+            snap.lang,
+            snap.theme,
+            cx,
+        )
+        .into_any_element()
+    }
+}

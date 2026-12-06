@@ -15,7 +15,9 @@
 
 pub mod canvas;
 pub mod registry;
+mod toast;
 mod toolbar;
+mod toolbar_view;
 
 use std::ops::Range;
 use std::path::PathBuf;
@@ -24,16 +26,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use captr_core::annotation::{
     AnnotationHandle, AnnotationShape, AnnotationStack, AnnotationStyle, AnnotationTool,
-    MosaicDrawMode, MosaicStyle, ShapeFillMode, composite_annotations, compute_loupe_layout,
-    contrasting_ink,
+    MosaicDrawMode, MosaicStyle, ShapeFillMode, composite_annotations,
+    compute_loupe_layout_with_insets, contrasting_ink,
 };
 use captr_core::capture::{CapturePhase, CaptureSessionState, HANDLE_HIT_RADIUS};
 use captr_core::coords::{
     DisplayInfo, LogicalPoint, LogicalRect, LogicalSize, PhysicalPoint, PhysicalRect, PhysicalSize,
+    SafeAreaInsets,
 };
 use captr_core::image::{
-    PixelFormat, RgbaColor, crop_to_rgba, extract_loupe_grid_with_format, sample_pixel_with_format,
-    swap_red_blue_in_place,
+    PixelFormat, RgbaColor, crop_to_bgra, crop_to_rgba, extract_loupe_grid_with_format,
+    sample_pixel_with_format,
 };
 use captr_core::ocr::{NormalizedTextBlock, OcrLayerState};
 use captr_core::selection::{ResizeHandle, SelectionHit};
@@ -41,10 +44,11 @@ use captr_core::settings::{ResolvedLanguage, ToolbarConfig};
 use captr_core::window::WindowSnapshot;
 use captr_platform::{PlatformServices, save_rgba_as_png};
 use gpui_kit::{
-    App, Bounds, Context, CursorStyle, ElementInputHandler, EntityInputHandler, FocusHandle,
-    Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, Styled,
-    UTF16Selection, Window, canvas as gpui_canvas, div, img, point, px, rgba, size,
+    App, AppContext, Bounds, Context, CursorStyle, ElementInputHandler, Entity, EntityInputHandler,
+    FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
+    RenderImage, Styled, UTF16Selection, Window, canvas as gpui_canvas, div, img, point, px, rgba,
+    size,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -54,7 +58,8 @@ use self::canvas::{
     paint_selected_annotation_overlay, paint_spotlight_cutouts,
 };
 use self::registry::OverlayWindowRegistry;
-use self::toolbar::render_inline_toolbar;
+use self::toast::OverlayToastView;
+use self::toolbar_view::{OverlayToolbarView, ToolbarSnapshot};
 use crate::i18n::{fmt_copied_hex, fmt_copied_text, fmt_ocr_ready, resolve_language, strings};
 use crate::pin::registry::PinWindowRegistry;
 use crate::pin::spawn_smart_pin;
@@ -62,8 +67,6 @@ use crate::scroll::{compute_scroll_hud_bounds, spawn_scroll_hud};
 use crate::settings::SharedSettings;
 use crate::tokens::{SurfaceTheme, floating_capsule_shadow_for};
 
-const TOAST_AUTO_DISMISS_MS: u64 = 1_800;
-const TOOLTIP_HOVER_DELAY_MS: u64 = 320;
 const UI_ELEMENT_PROBE_INTERVAL: Duration = Duration::from_millis(32);
 const BLUR_PREVIEW_THROTTLE: Duration = Duration::from_millis(16);
 /// Preview jobs slower than this are logged at `warn` (one 60 Hz frame).
@@ -277,7 +280,9 @@ pub struct CaptureOverlayView {
     annotations: AnnotationStack,
     /// Immutable snapshot of committed + draft vector shapes (`Arrow` /
     /// `Rectangle`) rebuilt only when annotations change (zero per-frame clones).
-    cached_vector_shapes: Arc<[AnnotationShape]>,
+    /// Cached non-mosaic committed vector shapes (`Arc` pointer-shared with
+    /// `AnnotationStack`, zero deep clones when dragging a live draft stroke).
+    cached_vector_shapes: Arc<[Arc<AnnotationShape>]>,
     draft_origin: Option<LogicalPoint>,
     draft_brush_points: Vec<LogicalPoint>,
     draft_shape: Option<AnnotationShape>,
@@ -304,6 +309,7 @@ pub struct CaptureOverlayView {
     retired_images: Vec<Arc<RenderImage>>,
     ocr_active: bool,
     ocr_loading: bool,
+    ocr_seq: u64,
     ocr_layer: Option<Arc<OcrLayerState>>,
     focus_handle: FocusHandle,
     registry: OverlayWindowRegistry,
@@ -313,17 +319,18 @@ pub struct CaptureOverlayView {
     /// acquisition and `AppSettings` cloning on 120Hz mouse moves / renders).
     session_lang: ResolvedLanguage,
     surface_theme: SurfaceTheme,
-    toolbar_config: ToolbarConfig,
+    toolbar_config: Arc<ToolbarConfig>,
+    safe_area_top: f64,
     ui_element_snap_enabled: bool,
     last_ui_probe: Option<Instant>,
     cached_ui_rect: Option<LogicalRect>,
     pointer_seen: bool,
     hovered_selection_hit: SelectionHit,
-    hovered_toolbar_btn: Option<&'static str>,
-    hover_tip_visible: bool,
-    hover_tip_seq: u64,
-    status_toast: Option<String>,
-    toast_seq: u64,
+    last_draft_cursor: Option<LogicalPoint>,
+    /// Isolated entity for the floating inline toolbar & delayed tooltips.
+    toolbar_view: Entity<OverlayToolbarView>,
+    /// Isolated entity for the floating status toast.
+    toast_view: Entity<OverlayToastView>,
 }
 
 impl CaptureOverlayView {
@@ -349,6 +356,12 @@ impl CaptureOverlayView {
             .ok()
             .map(|h| h.as_raw());
         let cfg = settings.get();
+
+        let surface_theme = SurfaceTheme::resolve(cfg.theme);
+        let safe_area_top = raw_handle.map_or(0.0, |h| services.overlay.window_safe_area_top(h));
+        let parent_weak = cx.entity().downgrade();
+        let toolbar_view = cx.new(|_| OverlayToolbarView::new(parent_weak));
+        let toast_view = cx.new(|_| OverlayToastView::new(surface_theme, safe_area_top as f32));
 
         Self {
             display,
@@ -382,24 +395,24 @@ impl CaptureOverlayView {
             retired_images: Vec::new(),
             ocr_active: false,
             ocr_loading: false,
+            ocr_seq: 0,
             ocr_layer: None,
             focus_handle,
             registry,
             pin_registry,
             settings,
             session_lang: resolve_language(cfg.language),
-            surface_theme: SurfaceTheme::resolve(cfg.theme),
-            toolbar_config: cfg.toolbar,
+            surface_theme,
+            toolbar_config: Arc::new(cfg.toolbar),
+            safe_area_top,
             ui_element_snap_enabled: cfg.ui_element_snap,
             last_ui_probe: None,
             cached_ui_rect: None,
             pointer_seen: false,
             hovered_selection_hit: SelectionHit::Outside,
-            hovered_toolbar_btn: None,
-            hover_tip_visible: false,
-            hover_tip_seq: 0,
-            status_toast: None,
-            toast_seq: 0,
+            last_draft_cursor: None,
+            toolbar_view,
+            toast_view,
         }
     }
 
@@ -414,11 +427,11 @@ impl CaptureOverlayView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.clear_session_resources(window, cx);
+        self.clear_session_resources_inner(window, false, cx);
 
         let cfg = self.settings.get();
         self.surface_theme = SurfaceTheme::resolve(cfg.theme);
-        self.toolbar_config = cfg.toolbar.clone();
+        self.toolbar_config = Arc::new(cfg.toolbar.clone());
         self.display = display;
         self.frame_size = frame_size;
         self.render_image = Some(render_image);
@@ -427,6 +440,12 @@ impl CaptureOverlayView {
         self.style = cfg.annotation_style;
         self.session_lang = resolve_language(cfg.language);
         self.ui_element_snap_enabled = cfg.ui_element_snap;
+        self.safe_area_top = self
+            .raw_handle
+            .map_or(0.0, |h| self.services.overlay.window_safe_area_top(h));
+        self.toast_view.update(cx, |t, cx| {
+            t.set_theme(self.surface_theme, self.safe_area_top as f32, cx);
+        });
         self.focus_handle.focus(window, cx);
         cx.notify();
     }
@@ -434,6 +453,15 @@ impl CaptureOverlayView {
     /// Releases all per-session GPU textures and memory buffers when the
     /// overlay is hidden into the reusable window pool (0% idle GPU/RAM).
     pub fn clear_session_resources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_session_resources_inner(window, true, cx);
+    }
+
+    fn clear_session_resources_inner(
+        &mut self,
+        window: &mut Window,
+        notify: bool,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(old) = self.render_image.take() {
             let _ = window.drop_image(old);
         }
@@ -459,18 +487,23 @@ impl CaptureOverlayView {
         self.exit_text_input_mode(false);
         self.blur_preview_seq = self.blur_preview_seq.wrapping_add(1);
         self.last_blur_preview_at = None;
+        self.blur_preview_running = false;
         self.blur_preview_pending = false;
         self.blur_preview_pending_force = false;
         self.ocr_active = false;
         self.ocr_loading = false;
+        self.ocr_seq = self.ocr_seq.wrapping_add(1);
         self.ocr_layer = None;
         self.last_ui_probe = None;
         self.cached_ui_rect = None;
         self.pointer_seen = false;
         self.hovered_selection_hit = SelectionHit::Outside;
-        self.clear_toolbar_tooltip();
-        self.clear_toast();
-        cx.notify();
+        self.last_draft_cursor = None;
+        self.toolbar_view.update(cx, |tb, cx| tb.sync(None, cx));
+        self.toast_view.update(cx, |t, cx| t.clear(cx));
+        if notify {
+            cx.notify();
+        }
     }
 
     fn flush_retired_images(&mut self, window: &mut Window) {
@@ -494,19 +527,14 @@ impl CaptureOverlayView {
 
     fn refresh_vector_shapes_cache(&mut self) {
         let editing_index = self.active_text_edit.as_ref().and_then(|e| e.editing_index);
-        let mut shapes: Vec<AnnotationShape> = self
+        let shapes: Vec<Arc<AnnotationShape>> = self
             .annotations
             .items()
             .iter()
             .enumerate()
             .filter(|(idx, s)| !Self::is_mosaic_or_blur(s) && editing_index != Some(*idx))
-            .map(|(_, s)| s.clone())
+            .map(|(_, s)| Arc::clone(s))
             .collect();
-        if let Some(draft) = &self.draft_shape
-            && !Self::is_mosaic_or_blur(draft)
-        {
-            shapes.push(draft.clone());
-        }
         self.cached_vector_shapes = Arc::from(shapes);
     }
 
@@ -593,46 +621,8 @@ impl CaptureOverlayView {
         });
     }
 
-    fn clear_toolbar_tooltip(&mut self) {
-        self.hovered_toolbar_btn = None;
-        self.hover_tip_visible = false;
-        self.hover_tip_seq = self.hover_tip_seq.wrapping_add(1);
-    }
-
-    pub(super) fn on_toolbar_btn_hover(
-        &mut self,
-        id: &'static str,
-        hovered: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if hovered {
-            if self.hovered_toolbar_btn == Some(id) && self.hover_tip_visible {
-                return;
-            }
-            self.hovered_toolbar_btn = Some(id);
-            self.hover_tip_seq = self.hover_tip_seq.wrapping_add(1);
-            if self.hover_tip_visible {
-                // Already showing a tooltip on an adjacent button: switch immediately.
-                cx.notify();
-                return;
-            }
-            let seq = self.hover_tip_seq;
-            cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(TOOLTIP_HOVER_DELAY_MS))
-                    .await;
-                let _ = this.update(cx, |overlay, cx| {
-                    if overlay.hover_tip_seq == seq && overlay.hovered_toolbar_btn == Some(id) {
-                        overlay.hover_tip_visible = true;
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
-        } else if self.hovered_toolbar_btn == Some(id) {
-            self.clear_toolbar_tooltip();
-            cx.notify();
-        }
+    fn clear_toolbar_tooltip(&mut self, cx: &mut Context<Self>) {
+        self.toolbar_view.update(cx, |tb, _| tb.clear_tooltip());
     }
 
     pub(super) fn set_mosaic_style(&mut self, mosaic_style: MosaicStyle, cx: &mut Context<Self>) {
@@ -777,7 +767,6 @@ impl CaptureOverlayView {
 
         let mut shapes: Vec<AnnotationShape> = self
             .annotations
-            .items()
             .iter()
             .filter(|s| Self::is_mosaic_or_blur(s))
             .cloned()
@@ -884,8 +873,11 @@ impl CaptureOverlayView {
                     let started = Instant::now();
                     let queue_ms = started.duration_since(queued_at).as_secs_f64() * 1000.0;
                     let bgra = source_image.as_bytes(0)?;
+                    // Crop directly into BGRA8 and composite blur/mosaic in-place:
+                    // box blur and mosaic averaging are channel-order invariant,
+                    // eliminating two full dirty-rect R<->B swaps per preview job.
                     let mut cropped =
-                        crop_to_rgba(bgra, frame_size, PixelFormat::Bgra8, dirty_phys)?;
+                        crop_to_bgra(bgra, frame_size, PixelFormat::Bgra8, dirty_phys)?;
                     let crop_ms = started.elapsed().as_secs_f64() * 1000.0;
                     let composite_started = Instant::now();
                     composite_annotations(
@@ -896,7 +888,6 @@ impl CaptureOverlayView {
                     );
                     let composite_ms = composite_started.elapsed().as_secs_f64() * 1000.0;
                     let image_started = Instant::now();
-                    swap_red_blue_in_place(&mut cropped.rgba);
                     let image = build_render_image_owned_bgra(cropped.rgba, cropped.size);
                     let image_ms = image_started.elapsed().as_secs_f64() * 1000.0;
                     let total = started.elapsed();
@@ -1062,14 +1053,7 @@ impl CaptureOverlayView {
         let Some(source_image) = self.render_image.clone() else {
             return;
         };
-        let Some(bgra) = source_image.as_bytes(0) else {
-            return;
-        };
-        let Some(first_frame) = crop_to_rgba(bgra, self.frame_size, PixelFormat::Bgra8, phys_rect)
-        else {
-            return;
-        };
-
+        let frame_size = self.frame_size;
         let sel_rect = sel.rect();
         let display_id = self.display.id;
         let scale_factor = self.display.scale_factor;
@@ -1085,6 +1069,16 @@ impl CaptureOverlayView {
 
         self.close_session(cx);
         cx.spawn(async move |_, cx| {
+            let first_frame = cx
+                .background_executor()
+                .spawn(async move {
+                    let bgra = source_image.as_bytes(0)?;
+                    crop_to_rgba(bgra, frame_size, PixelFormat::Bgra8, phys_rect)
+                })
+                .await;
+            let Some(first_frame) = first_frame else {
+                return;
+            };
             spawn_scroll_hud(
                 first_frame,
                 display_id,
@@ -1130,10 +1124,12 @@ impl CaptureOverlayView {
     pub fn toggle_ocr(&mut self, cx: &mut Context<Self>) {
         if self.ocr_active {
             self.ocr_active = false;
+            self.ocr_loading = false;
+            self.ocr_seq = self.ocr_seq.wrapping_add(1);
             if let Some(layer) = &mut self.ocr_layer {
                 Arc::make_mut(layer).clear_selection();
             }
-            self.clear_toast();
+            self.clear_toast(cx);
             cx.notify();
             return;
         }
@@ -1171,6 +1167,8 @@ impl CaptureOverlayView {
 
         self.ocr_active = true;
         self.ocr_loading = true;
+        self.ocr_seq = self.ocr_seq.wrapping_add(1);
+        let ocr_seq = self.ocr_seq;
         self.show_persistent_toast(strings(self.session_lang).toast_recognizing, cx);
 
         let frame_size = self.frame_size;
@@ -1204,6 +1202,9 @@ impl CaptureOverlayView {
                 .await;
 
             let _ = this.update(cx, |overlay, cx| {
+                if overlay.ocr_seq != ocr_seq || !overlay.ocr_active {
+                    return;
+                }
                 overlay.ocr_loading = false;
                 let lang = overlay.session_lang;
                 let t = strings(lang);
@@ -1350,34 +1351,18 @@ impl CaptureOverlayView {
     }
 
     fn show_persistent_toast(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
-        self.toast_seq = self.toast_seq.wrapping_add(1);
-        self.status_toast = Some(message.into());
-        cx.notify();
+        let msg = message.into();
+        self.toast_view
+            .update(cx, |t, cx| t.show_persistent(msg, cx));
     }
 
     pub(super) fn show_toast(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
-        self.toast_seq = self.toast_seq.wrapping_add(1);
-        let seq = self.toast_seq;
-        self.status_toast = Some(message.into());
-        cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(TOAST_AUTO_DISMISS_MS))
-                .await;
-            let _ = this.update(cx, |overlay, cx| {
-                if overlay.toast_seq == seq && overlay.status_toast.is_some() {
-                    overlay.status_toast = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        let msg = message.into();
+        self.toast_view.update(cx, |t, cx| t.show(msg, cx));
     }
 
-    fn clear_toast(&mut self) {
-        self.toast_seq = self.toast_seq.wrapping_add(1);
-        self.status_toast = None;
+    fn clear_toast(&mut self, cx: &mut Context<Self>) {
+        self.toast_view.update(cx, |t, cx| t.clear(cx));
     }
 
     fn numbered_badge_radius(&self) -> f64 {
@@ -1566,8 +1551,6 @@ impl CaptureOverlayView {
                     self.draft_shape = self.build_brush_shape(self.draft_brush_points.clone());
                     if self.active_tool == AnnotationTool::Mosaic {
                         self.rebuild_blur_preview(false, cx);
-                    } else {
-                        self.refresh_vector_shapes_cache();
                     }
                     cx.notify();
                 }
@@ -1576,11 +1559,16 @@ impl CaptureOverlayView {
         }
 
         if let Some(origin) = self.draft_origin {
+            if let Some(prev) = self.last_draft_cursor
+                && (pos.x - prev.x).abs() < 0.5
+                && (pos.y - prev.y).abs() < 0.5
+            {
+                return;
+            }
+            self.last_draft_cursor = Some(pos);
             self.draft_shape = self.build_draft(origin, pos);
             if self.active_tool == AnnotationTool::Mosaic {
                 self.rebuild_blur_preview(false, cx);
-            } else {
-                self.refresh_vector_shapes_cache();
             }
             cx.notify();
             return;
@@ -1681,8 +1669,8 @@ impl CaptureOverlayView {
         if event.button != MouseButton::Left {
             return;
         }
-        self.clear_toast();
-        self.clear_toolbar_tooltip();
+        self.clear_toast(cx);
+        self.clear_toolbar_tooltip(cx);
         self.focus_handle.focus(window, cx);
         let pos = LogicalPoint::new(
             f64::from(f32::from(event.position.x)),
@@ -1858,6 +1846,7 @@ impl CaptureOverlayView {
             cx.defer(move |cx| {
                 registry.set_locked_display(display_id, cx);
             });
+            self.rebuild_blur_preview(true, cx);
         }
         cx.notify();
     }
@@ -2402,9 +2391,12 @@ impl Render for CaptureOverlayView {
         let cursor = self.session.cursor();
         let cursor_phys = self.session.cursor_physical();
         let bgra = backdrop_image.as_bytes(0).unwrap_or(&[]);
-        let hovered_color =
+        let hovered_color = if show_loupe {
             sample_pixel_with_format(bgra, self.frame_size, PixelFormat::Bgra8, cursor_phys)
-                .unwrap_or_default();
+                .unwrap_or_default()
+        } else {
+            RgbaColor::default()
+        };
         let loupe_img = if show_loupe {
             let cached_hit = self
                 .cached_loupe
@@ -2441,9 +2433,14 @@ impl Render for CaptureOverlayView {
         };
 
         let all_shapes = Arc::clone(&self.cached_vector_shapes);
+        let draft_for_canvas = self
+            .draft_shape
+            .as_ref()
+            .filter(|d| !Self::is_mosaic_or_blur(d))
+            .cloned();
         let selected_shape_for_canvas = self
             .selected_annotation
-            .and_then(|idx| self.annotations.get(idx))
+            .and_then(|idx| self.annotations.items().get(idx))
             .cloned();
         let ocr_for_canvas = if self.ocr_active {
             self.ocr_layer.clone()
@@ -2462,12 +2459,13 @@ impl Render for CaptureOverlayView {
                         bounds,
                         sel_rect,
                         &all_shapes,
+                        draft_for_canvas.as_ref(),
                         active_spotlight_dim,
                         window,
                     );
                 }
-                if !all_shapes.is_empty() {
-                    paint_annotations(bounds, &all_shapes, window);
+                if !all_shapes.is_empty() || draft_for_canvas.is_some() {
+                    paint_annotations(bounds, &all_shapes, draft_for_canvas.as_ref(), window);
                 }
                 paint_dimmed_mask_and_guides(bounds, highlight, is_selected, show_handles, window);
                 if let Some(selected_shape) = &selected_shape_for_canvas {
@@ -2525,7 +2523,12 @@ impl Render for CaptureOverlayView {
         root = root.child(overlay_canvas);
 
         // Crisp system-font labels for Numbered step badges and Text annotations.
-        for shape in self.cached_vector_shapes.iter() {
+        for shape in self
+            .cached_vector_shapes
+            .iter()
+            .map(Arc::as_ref)
+            .chain(self.draft_shape.as_ref())
+        {
             match shape {
                 AnnotationShape::Numbered {
                     center,
@@ -2612,7 +2615,7 @@ impl Render for CaptureOverlayView {
                 .px(px(4.0))
                 .py(px(2.0))
                 .rounded(px(4.0))
-                .bg(rgba(0x18181B8C))
+                .bg(rgba(surface_theme.bg))
                 .border_1()
                 .border_color(rgba(0x38BDF8CC))
                 .text_color(text_col)
@@ -2653,16 +2656,20 @@ impl Render for CaptureOverlayView {
             root = root.child(text_box);
         }
 
+        let safe_top = self.safe_area_top;
+        let safe_area = SafeAreaInsets::top_only(safe_top);
+
         // Pixel dimension ruler badge with breathing room above top-left handle.
         if let Some(rect) = highlight
             && !rect.is_empty()
         {
             let phys_w = (rect.width * self.display.scale_factor).round() as u32;
             let phys_h = (rect.height * self.display.scale_factor).round() as u32;
-            let badge_y = if rect.y >= 36.0 {
+            let min_badge_y = (safe_top + 8.0).max(8.0) as f32;
+            let badge_y = if rect.y as f32 >= min_badge_y + 28.0 {
                 rect.y as f32 - 32.0
             } else {
-                rect.y as f32 + 10.0
+                (rect.y as f32 + 10.0).max(min_badge_y)
             };
             let badge_x = (rect.x as f32).clamp(8.0, (display_w - 130.0).max(8.0));
 
@@ -2691,8 +2698,12 @@ impl Render for CaptureOverlayView {
             const WIDGET_W: f64 = 148.0;
             const WIDGET_H: f64 = 110.0 + 5.0 + 24.0;
 
-            let loupe_layout =
-                compute_loupe_layout(cursor, display_size, LogicalSize::new(WIDGET_W, WIDGET_H));
+            let loupe_layout = compute_loupe_layout_with_insets(
+                cursor,
+                display_size,
+                LogicalSize::new(WIDGET_W, WIDGET_H),
+                safe_area,
+            );
 
             root = root.child(
                 div()
@@ -2754,16 +2765,12 @@ impl Render for CaptureOverlayView {
             );
         }
 
-        // Inline frosted-glass capsule toolbar docked beneath the selection.
-        if self.session.phase() == CapturePhase::Selected
+        // Synchronize isolated inline toolbar entity (skips redraw when unchanged).
+        let toolbar_snapshot = if self.session.phase() == CapturePhase::Selected
             && let Some(sel) = self.session.selection()
         {
             let ocr_has_results = self.ocr_layer.as_ref().is_some_and(|l| !l.is_empty());
             let ocr_selected_count = self.ocr_layer.as_ref().map_or(0, |l| l.selected_count());
-            let active_tooltip_id = self
-                .hover_tip_visible
-                .then_some(self.hovered_toolbar_btn)
-                .flatten();
             let selected_shape = self
                 .selected_annotation
                 .and_then(|idx| self.annotations.get(idx));
@@ -2773,48 +2780,31 @@ impl Render for CaptureOverlayView {
             } else {
                 self.style
             };
-            root = root.child(render_inline_toolbar(
-                sel.rect(),
+            Some(ToolbarSnapshot {
+                selection: sel.rect(),
                 display_size,
-                self.active_tool,
+                safe_area,
+                active_tool: self.active_tool,
                 selected_shape_tool,
-                toolbar_style,
-                self.annotations.can_undo(),
-                self.annotations.can_redo(),
-                self.ocr_active,
+                style: toolbar_style,
+                can_undo: self.annotations.can_undo(),
+                can_redo: self.annotations.can_redo(),
+                ocr_active: self.ocr_active,
                 ocr_has_results,
                 ocr_selected_count,
-                active_tooltip_id,
-                &self.toolbar_config,
-                self.session_lang,
-                surface_theme,
-                cx,
-            ));
-        }
-
-        if let Some(toast) = &self.status_toast {
-            root = root.child(
-                div()
-                    .absolute()
-                    .top(px(18.0))
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .px(px(14.0))
-                            .py(px(6.0))
-                            .rounded(px(999.0))
-                            .bg(rgba(surface_theme.bg))
-                            .border_1()
-                            .border_color(rgba(surface_theme.hairline))
-                            .text_color(rgba(surface_theme.ink_primary))
-                            .text_xs()
-                            .child(toast.clone()),
-                    ),
-            );
-        }
+                toolbar_config: Arc::clone(&self.toolbar_config),
+                lang: self.session_lang,
+                theme: surface_theme,
+            })
+        } else {
+            None
+        };
+        // Update toolbar snapshot silently during parent render (no `cx.notify()`)
+        // so GPUI paints the fresh toolbar in this exact frame with zero extra passes.
+        self.toolbar_view
+            .update(cx, |tb, _| tb.sync_from_parent_render(toolbar_snapshot));
+        root = root.child(self.toolbar_view.clone());
+        root = root.child(self.toast_view.clone());
 
         root
     }

@@ -110,8 +110,11 @@ fn bootstrap_app(cx: &mut App) {
                     let services = services.clone();
                     let registry = active_overlays.clone();
                     let pins = active_pins.clone();
+                    let prefs = prefs_window.clone();
                     let settings = settings.clone();
-                    cx.update(|cx| start_capture_session(services, registry, pins, settings, cx));
+                    cx.update(|cx| {
+                        start_capture_session(services, registry, pins, prefs, settings, cx);
+                    });
                 }
                 ShellEvent::CancelCapture => {
                     let services = services.clone();
@@ -139,6 +142,7 @@ fn start_capture_session(
     services: PlatformServices,
     registry: OverlayWindowRegistry,
     pin_registry: PinWindowRegistry,
+    prefs_window: PreferencesWindowRegistry,
     settings: SharedSettings,
     cx: &mut App,
 ) {
@@ -156,6 +160,7 @@ fn start_capture_session(
     if services.permissions.screen_recording_status() != PermissionStatus::Granted {
         tracing::warn!("Screen Recording permission not granted; requesting access");
         let _ = services.permissions.request_screen_recording();
+        prefs_window.open_or_focus(settings, services, cx);
         drop(in_flight_guard);
         return;
     }
@@ -224,6 +229,7 @@ fn start_capture_session(
         // with GPUI's `App` RefCell borrow.
         let ui_started = Instant::now();
         let mut pending_native_configs = Vec::with_capacity(display_count);
+        let mut pruned_raw_handles = Vec::new();
         cx.update(|cx| {
             for (display, phys_size, render_image) in prepared_frames {
                 let display_id = display.id;
@@ -318,10 +324,18 @@ fn start_capture_session(
             }
 
             // Tear down any stale pooled windows left over from disconnected
-            // or resized monitors.
-            registry.prune_inactive(services.overlay.as_ref(), cx);
+            // or resized monitors; defer native `dismiss_window` outside `cx.update`.
+            pruned_raw_handles = registry.prune_inactive(cx);
         });
         let open_or_reuse_ms = ui_started.elapsed().as_millis();
+
+        for raw in pruned_raw_handles {
+            let _ = services.overlay.dismiss_window(raw);
+        }
+
+        // Order secondary displays first and the primary key display last so
+        // macOS deterministically grants key focus to the primary overlay.
+        pending_native_configs.sort_by_key(|(_, _, make_key)| *make_key);
 
         let native_started = Instant::now();
         for (raw_handle, display_bounds, make_key) in pending_native_configs {

@@ -1,7 +1,13 @@
 //! Pure-Rust incremental vertical scroll-capture frame aligner and stitcher.
 
+use std::collections::VecDeque;
+
 use crate::coords::PhysicalSize;
 use crate::image::RgbaImageData;
+
+/// Maximum stitched physical height (`32,768` px) to bound memory usage during
+/// long scrolling captures (~150 MB at 1200px width).
+pub const MAX_SCROLL_HEIGHT_PX: u32 = 32_768;
 
 /// Result of attempting to stitch a newly captured frame onto a [`ScrollStitcher`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,12 +32,16 @@ const AMBIGUITY_MARGIN: f64 = 0.75;
 
 /// Incrementally stitches overlapping vertical scroll frames (both downward and
 /// upward) into one tall [`RgbaImageData`].
+///
+/// Stores newly revealed strips in a [`VecDeque`] so both downward appends and
+/// upward prepends run in `O(delta_rows)` with zero copying of previously
+/// captured strips.
 #[derive(Debug, Clone)]
 pub struct ScrollStitcher {
     width: u32,
     frame_height: u32,
     total_height: u32,
-    rgba: Vec<u8>,
+    strips: VecDeque<Vec<u8>>,
     top_frame: Vec<u8>,
     bottom_frame: Vec<u8>,
     frame_count: usize,
@@ -42,11 +52,13 @@ impl ScrollStitcher {
     /// Initializes a stitcher with the initial `first_frame`.
     #[must_use]
     pub fn new(first_frame: &RgbaImageData) -> Self {
+        let mut strips = VecDeque::with_capacity(64);
+        strips.push_back(first_frame.rgba.clone());
         Self {
             width: first_frame.size.width,
             frame_height: first_frame.size.height,
             total_height: first_frame.size.height,
-            rgba: first_frame.rgba.clone(),
+            strips,
             top_frame: first_frame.rgba.clone(),
             bottom_frame: first_frame.rgba.clone(),
             frame_count: 1,
@@ -75,19 +87,32 @@ impl ScrollStitcher {
     /// Returns a cloned [`RgbaImageData`] of the stitched result so far.
     #[must_use]
     pub fn to_image(&self) -> RgbaImageData {
+        let total_bytes = (self.width as usize) * (self.total_height as usize) * 4;
+        let mut rgba = Vec::with_capacity(total_bytes);
+        for strip in &self.strips {
+            rgba.extend_from_slice(strip);
+        }
         RgbaImageData {
             size: self.size(),
-            rgba: self.rgba.clone(),
+            rgba,
         }
     }
 
     /// Consumes the stitcher and returns the final [`RgbaImageData`].
     #[must_use]
-    pub fn into_image(self) -> RgbaImageData {
-        RgbaImageData {
-            size: self.size(),
-            rgba: self.rgba,
+    pub fn into_image(mut self) -> RgbaImageData {
+        let size = self.size();
+        if self.strips.len() == 1
+            && let Some(only) = self.strips.pop_front()
+        {
+            return RgbaImageData { size, rgba: only };
         }
+        let total_bytes = (self.width as usize) * (self.total_height as usize) * 4;
+        let mut rgba = Vec::with_capacity(total_bytes);
+        while let Some(strip) = self.strips.pop_front() {
+            rgba.extend_from_slice(&strip);
+        }
+        RgbaImageData { size, rgba }
     }
 
     /// Attempts to align `next` vertically below the previous frame and append
@@ -133,28 +158,35 @@ impl ScrollStitcher {
 
         let row_bytes = self.width as usize * 4;
         if best_down_dy > 0 && best_down_mad <= MAX_ACCEPT_MAD && best_down_mad <= best_up_mad {
-            let src_start = (self.frame_height - best_down_dy) as usize * row_bytes;
-            self.rgba.extend_from_slice(&next.rgba[src_start..]);
-            self.total_height += best_down_dy;
+            let remaining = MAX_SCROLL_HEIGHT_PX.saturating_sub(self.total_height);
+            if remaining == 0 {
+                return ScrollAppendOutcome::NoScroll;
+            }
+            let add_rows = best_down_dy.min(remaining);
+            let src_start = (self.frame_height - add_rows) as usize * row_bytes;
+            self.strips.push_back(next.rgba[src_start..].to_vec());
+            self.total_height += add_rows;
             self.bottom_frame.clone_from(&next.rgba);
             self.frame_count += 1;
 
             ScrollAppendOutcome::Stitched {
-                added_rows: best_down_dy,
+                added_rows: add_rows,
                 total_height: self.total_height,
             }
         } else if best_up_dy > 0 && best_up_mad <= MAX_ACCEPT_MAD {
-            let new_top_bytes = best_up_dy as usize * row_bytes;
-            let mut combined = Vec::with_capacity(new_top_bytes + self.rgba.len());
-            combined.extend_from_slice(&next.rgba[..new_top_bytes]);
-            combined.extend_from_slice(&self.rgba);
-            self.rgba = combined;
-            self.total_height += best_up_dy;
+            let remaining = MAX_SCROLL_HEIGHT_PX.saturating_sub(self.total_height);
+            if remaining == 0 {
+                return ScrollAppendOutcome::NoScroll;
+            }
+            let add_rows = best_up_dy.min(remaining);
+            let new_top_bytes = add_rows as usize * row_bytes;
+            self.strips.push_front(next.rgba[..new_top_bytes].to_vec());
+            self.total_height += add_rows;
             self.top_frame.clone_from(&next.rgba);
             self.frame_count += 1;
 
             ScrollAppendOutcome::Stitched {
-                added_rows: best_up_dy,
+                added_rows: add_rows,
                 total_height: self.total_height,
             }
         } else {
@@ -178,18 +210,28 @@ fn best_alignment(
     min_dy: u32,
     max_dy: u32,
 ) -> (u32, f64) {
-    let mads: Vec<f64> = (min_dy..=max_dy)
-        .map(|dy| row_band_mad(prev, next, width, frame_h, dy))
-        .collect();
-    let best = mads.iter().copied().fold(f64::INFINITY, f64::min);
+    // Zero-allocation two-pass alignment: find the global minimum MAD, then
+    // return the smallest `dy` within `AMBIGUITY_MARGIN` of that minimum.
+    let mut best = f64::INFINITY;
+    let mut best_dy = 0_u32;
+    for dy in min_dy..=max_dy {
+        let mad = row_band_mad(prev, next, width, frame_h, dy);
+        if mad < best {
+            best = mad;
+            best_dy = dy;
+        }
+    }
     if !best.is_finite() {
         return (0, f64::INFINITY);
     }
-    let idx = mads
-        .iter()
-        .position(|&m| m <= best + AMBIGUITY_MARGIN)
-        .unwrap_or(0);
-    (min_dy + idx as u32, mads[idx])
+    let threshold = best + AMBIGUITY_MARGIN;
+    for dy in min_dy..best_dy {
+        let mad = row_band_mad(prev, next, width, frame_h, dy);
+        if mad <= threshold {
+            return (dy, mad);
+        }
+    }
+    (best_dy, best)
 }
 
 /// Computes the mean absolute channel difference between `prev[y + dy]` and
