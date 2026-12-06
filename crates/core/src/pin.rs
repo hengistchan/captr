@@ -1,5 +1,5 @@
 //! Pure-Rust state machine for borderless Smart Pin windows (zoom, opacity,
-//! click-through, and OCR toggle).
+//! and OCR toggle).
 
 use crate::coords::{LogicalPoint, LogicalRect, LogicalSize};
 
@@ -20,20 +20,17 @@ pub struct PinState {
     base_size: LogicalSize,
     scale: f64,
     opacity: f64,
-    click_through: bool,
     ocr_active: bool,
 }
 
 impl PinState {
-    /// Creates a new Smart Pin state at 100% scale, 100% opacity, and
-    /// interactive (non-click-through) mode.
+    /// Creates a new Smart Pin state at 100% scale and 100% opacity.
     #[must_use]
     pub fn new(base_size: LogicalSize) -> Self {
         Self {
             base_size: LogicalSize::new(base_size.width.max(1.0), base_size.height.max(1.0)),
             scale: 1.0,
             opacity: 1.0,
-            click_through: false,
             ocr_active: false,
         }
     }
@@ -54,12 +51,6 @@ impl PinState {
     #[must_use]
     pub const fn opacity(&self) -> f64 {
         self.opacity
-    }
-
-    /// Returns `true` if mouse events currently pass through this pin window.
-    #[must_use]
-    pub const fn is_click_through(&self) -> bool {
-        self.click_through
     }
 
     /// Returns `true` if the OCR text-selection overlay is currently active.
@@ -134,23 +125,6 @@ impl PinState {
             self.opacity = opacity.clamp(MIN_PIN_OPACITY, MAX_PIN_OPACITY);
         }
         self.opacity
-    }
-
-    /// Toggles click-through mode and returns the new state.
-    pub fn toggle_click_through(&mut self) -> bool {
-        self.click_through = !self.click_through;
-        if self.click_through {
-            self.ocr_active = false;
-        }
-        self.click_through
-    }
-
-    /// Explicitly sets click-through mode (e.g. when unlocked from the menu bar).
-    pub fn set_click_through(&mut self, enabled: bool) {
-        self.click_through = enabled;
-        if enabled {
-            self.ocr_active = false;
-        }
     }
 
     /// Toggles the OCR text-selection layer and returns the new state.
@@ -230,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn opacity_and_click_through_behave_cleanly() {
+    fn opacity_and_ocr_behave_cleanly() {
         let mut pin = PinState::new(LogicalSize::new(300.0, 200.0));
         pin.adjust_opacity(-0.3);
         assert_eq!(pin.opacity_percent(), 70);
@@ -241,12 +215,7 @@ mod tests {
         pin.set_ocr_active(true);
         assert!(pin.is_ocr_active());
 
-        // Enabling click-through automatically disables interactive OCR overlay.
-        assert!(pin.toggle_click_through());
-        assert!(pin.is_click_through());
+        assert!(!pin.toggle_ocr());
         assert!(!pin.is_ocr_active());
-
-        pin.set_click_through(false);
-        assert!(!pin.is_click_through());
     }
 }

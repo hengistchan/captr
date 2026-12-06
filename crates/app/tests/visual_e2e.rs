@@ -581,7 +581,7 @@ fn e2e_stage4_ocr_and_smart_pin_flows() {
     );
 
     // Exercise SmartPinView directly in an offscreen Metal window:
-    // zoom, opacity, click-through unlock via registry, and in-pin OCR copy.
+    // zoom, opacity, and in-pin OCR copy.
     let pin_size = LogicalSize::new(320.0, 220.0);
     let pin_rgba = Arc::new(vec![200u8; 320 * 220 * 4]);
     let pin_phys = PhysicalSize::new(320, 220);
@@ -614,15 +614,6 @@ fn e2e_stage4_ocr_and_smart_pin_flows() {
     let entity = pin_entity.expect("pin entity created");
     pin_registry.register(pin_id, pin_win, entity.downgrade(), None);
     cx.run_until_parked();
-
-    // Toggle click-through via Cmd+T, then unlock via PinWindowRegistry (menu bar path).
-    cx.dispatch_keystroke(pin_win, Keystroke::parse("cmd-t").unwrap());
-    cx.run_until_parked();
-    assert!(cx.read_entity(&entity, |pin, _| pin.state().is_click_through()));
-
-    cx.update(|cx| pin_registry.unlock_all_click_through(services.overlay.as_ref(), cx));
-    cx.run_until_parked();
-    assert!(!cx.read_entity(&entity, |pin, _| pin.state().is_click_through()));
 
     // Trigger OCR inside the Smart Pin and copy recognized text.
     cx.dispatch_keystroke(pin_win, Keystroke::parse("o").unwrap());

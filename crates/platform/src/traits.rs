@@ -153,8 +153,6 @@ pub trait GlobalHotkeyManager {
 pub enum TrayAction {
     /// Trigger an immediate screenshot capture.
     Capture,
-    /// Disable click-through mode on all Smart Pin windows so they become interactive again.
-    UnlockClickThroughPins,
     /// Open the Preferences window.
     OpenPreferences,
     /// Quit Captr.
@@ -186,15 +184,13 @@ pub enum OverlayWindowMode {
         bounds: Option<LogicalRect>,
         /// Native window opacity in `[0.2, 1.0]`.
         opacity: f64,
-        /// When `true`, mouse events pass through to underlying windows.
-        click_through: bool,
-        /// Whether the pin window should become key (ignored when `click_through` is `true`).
+        /// Whether the pin window should become key.
         make_key: bool,
     },
 }
 
 /// Configures native OS window attributes (window level, Spaces behavior,
-/// click-through, instant animation-free dismissal) without leaking OS types
+/// instant animation-free dismissal) without leaking OS types
 /// into `captr-app`.
 pub trait WindowOverlayExt: Send + Sync {
     /// Applies overlay or Smart Pin behavior to an existing native window.

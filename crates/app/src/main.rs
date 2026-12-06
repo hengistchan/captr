@@ -118,11 +118,6 @@ fn bootstrap_app(cx: &mut App) {
                     let registry = active_overlays.clone();
                     cx.update(|cx| registry.handle_escape(services.overlay.as_ref(), cx));
                 }
-                ShellEvent::UnlockClickThroughPins => {
-                    let services = services.clone();
-                    let pins = active_pins.clone();
-                    cx.update(|cx| pins.unlock_all_click_through(services.overlay.as_ref(), cx));
-                }
                 ShellEvent::OpenPreferences => {
                     let services = services.clone();
                     let settings = settings.clone();

@@ -132,9 +132,8 @@ macOS overlay and screenshot apps fail in subtle ways if these invariants are ig
    - Use `ScreenCaptureKit` (`SCShareableContent` + `SCScreenshotManager`) instead of the deprecated `CGWindowListCreateImage` (which is unavailable/restricted on macOS 15+ SDKs).
    - Cache `CGWindowListCopyWindowInfo` geometry in memory at trigger time so mouse-move Smart Snap hit-testing runs at 120fps with zero IPC per frame.
 
-8. **Smart Pin Click-Through Trap**:
-   - Smart Pin windows use `NSFloatingWindowLevel`, borderless style, and rounded clipping.
-   - When click-through is enabled (`window.setIgnoresMouseEvents(true)`), **the pin window receives zero mouse events**. Toggling click-through off MUST be reachable via a global hotkey or the menu bar menu.
+8. **Smart Pin Floating Windows**:
+   - Smart Pin windows use `NSFloatingWindowLevel`, borderless style, and rounded clipping so they stay above regular app windows across Spaces.
 
 9. **Permissions & Thread Safety**:
    - Check Screen Recording via `CGPreflightScreenCaptureAccess()`. If denied, guide the user cleanly to System Settings instead of silently capturing a blank wallpaper.

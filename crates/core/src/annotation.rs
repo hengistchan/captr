@@ -506,12 +506,8 @@ impl AnnotationShape {
                 let inner_w = rect.width - edge_tol * 2.0;
                 let inner_h = rect.height - edge_tol * 2.0;
                 if inner_w > 0.0 && inner_h > 0.0 {
-                    let inner = LogicalRect::new(
-                        rect.x + edge_tol,
-                        rect.y + edge_tol,
-                        inner_w,
-                        inner_h,
-                    );
+                    let inner =
+                        LogicalRect::new(rect.x + edge_tol, rect.y + edge_tol, inner_w, inner_h);
                     if inner.contains_point(pt) {
                         return None;
                     }
@@ -534,8 +530,8 @@ impl AnnotationShape {
                 let dx = pt.x - cx;
                 let dy = pt.y - cy;
                 let edge_tol = (*stroke_width * 0.5 + tolerance).max(6.0);
-                let outer_norm = ((dx / (rx + edge_tol)).powi(2) + (dy / (ry + edge_tol)).powi(2))
-                    .sqrt();
+                let outer_norm =
+                    ((dx / (rx + edge_tol)).powi(2) + (dy / (ry + edge_tol)).powi(2)).sqrt();
                 if outer_norm > 1.0 {
                     return None;
                 }
@@ -545,8 +541,7 @@ impl AnnotationShape {
                 let inner_rx = rx - edge_tol;
                 let inner_ry = ry - edge_tol;
                 if inner_rx > 0.5 && inner_ry > 0.5 {
-                    let inner_norm =
-                        ((dx / inner_rx).powi(2) + (dy / inner_ry).powi(2)).sqrt();
+                    let inner_norm = ((dx / inner_rx).powi(2) + (dy / inner_ry).powi(2)).sqrt();
                     if inner_norm < 1.0 {
                         return None;
                     }
@@ -942,11 +937,7 @@ impl AnnotationStack {
 
     /// Hit-tests committed annotations from top-most (last drawn) to bottom-most.
     #[must_use]
-    pub fn hit_test(
-        &self,
-        pt: LogicalPoint,
-        tolerance: f64,
-    ) -> Option<(usize, AnnotationHandle)> {
+    pub fn hit_test(&self, pt: LogicalPoint, tolerance: f64) -> Option<(usize, AnnotationHandle)> {
         for (idx, shape) in self.committed.iter().enumerate().rev() {
             if let Some(handle) = shape.hit_test(pt, tolerance) {
                 return Some((idx, handle));

@@ -760,7 +760,6 @@ impl PreferencesView {
                     )
                     .child(shortcut_item(t.sc_pin_zoom, &["Scroll"], p))
                     .child(shortcut_item(t.sc_pin_opacity, &["⌘", "Scroll"], p))
-                    .child(shortcut_item(t.sc_pin_pass, &["⌘", "T"], p))
                     .child(shortcut_item(t.sc_pin_reset, &["0"], p))
                     .child(shortcut_item(t.sc_pin_menu, &["Right-Click"], p))
                     .child(shortcut_item(t.sc_exit, &["Esc"], p)),

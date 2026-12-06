@@ -63,7 +63,6 @@ struct LiveCaptureHotkey {
     current_preset: CaptureHotkeyPreset,
     current_lang: ResolvedLanguage,
     capture_menu_item: MenuItem,
-    unlock_pins_item: MenuItem,
     preferences_item: MenuItem,
     quit_item: MenuItem,
 }
@@ -71,17 +70,15 @@ struct LiveCaptureHotkey {
 fn tray_labels(
     lang: ResolvedLanguage,
     preset: CaptureHotkeyPreset,
-) -> (String, &'static str, &'static str, &'static str) {
+) -> (String, &'static str, &'static str) {
     match lang {
         ResolvedLanguage::En => (
             format!("Capture Area ({})", preset.display_label()),
-            "Unlock Click-Through Pins",
             "Preferences…",
             "Quit Captr",
         ),
         ResolvedLanguage::ZhCn => (
             format!("截取区域 ({})", preset.display_label()),
-            "解除贴图穿透",
             "偏好设置…",
             "退出 Captr",
         ),
@@ -138,7 +135,7 @@ pub(crate) fn set_capture_hotkey(preset: CaptureHotkeyPreset) -> Result<(), Plat
         live.current = next;
         live.current_preset = preset;
         ACTIVE_CAPTURE_HOTKEY_ID.store(next.id(), Ordering::Release);
-        let (capture_text, _, _, _) = tray_labels(live.current_lang, preset);
+        let (capture_text, _, _) = tray_labels(live.current_lang, preset);
         live.capture_menu_item.set_text(capture_text);
         tracing::info!(
             hotkey = preset.display_label(),
@@ -159,10 +156,8 @@ pub(crate) fn set_shell_language(lang: ResolvedLanguage) -> Result<(), PlatformE
             return Ok(());
         };
         live.current_lang = lang;
-        let (capture_text, unlock_text, prefs_text, quit_text) =
-            tray_labels(lang, live.current_preset);
+        let (capture_text, prefs_text, quit_text) = tray_labels(lang, live.current_preset);
         live.capture_menu_item.set_text(capture_text);
-        live.unlock_pins_item.set_text(unlock_text);
         live.preferences_item.set_text(prefs_text);
         live.quit_item.set_text(quit_text);
         Ok(())
@@ -237,7 +232,6 @@ pub fn init_macos_shell(
     }
 
     let capture_menu_item = tray.capture_item.clone();
-    let unlock_pins_item = tray.unlock_pins_item.clone();
     let preferences_item = tray.preferences_item.clone();
     let quit_item = tray.quit_item.clone();
     LIVE_CAPTURE_HOTKEY.with(|cell| {
@@ -247,7 +241,6 @@ pub fn init_macos_shell(
             current_preset: initial_hotkey,
             current_lang: initial_language,
             capture_menu_item,
-            unlock_pins_item,
             preferences_item,
             quit_item,
         });
@@ -269,14 +262,11 @@ pub fn init_macos_shell(
     }));
 
     let capture_id = tray.capture_id.clone();
-    let unlock_pins_id = tray.unlock_pins_id.clone();
     let preferences_id = tray.preferences_id.clone();
     let quit_id = tray.quit_id.clone();
     MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
         if event.id == capture_id {
             on_event(ShellEvent::Capture);
-        } else if event.id == unlock_pins_id {
-            on_event(ShellEvent::UnlockClickThroughPins);
         } else if event.id == preferences_id {
             on_event(ShellEvent::OpenPreferences);
         } else if event.id == quit_id {
@@ -420,11 +410,9 @@ pub struct MacTrayManager {
     _click_target: Option<Retained<StatusItemClickTarget>>,
     _menu: Menu,
     capture_item: MenuItem,
-    unlock_pins_item: MenuItem,
     preferences_item: MenuItem,
     quit_item: MenuItem,
     capture_id: MenuId,
-    unlock_pins_id: MenuId,
     preferences_id: MenuId,
     quit_id: MenuId,
 }
@@ -445,29 +433,20 @@ impl MacTrayManager {
     ) -> Result<Self, PlatformError> {
         let mtm = MainThreadMarker::new().ok_or(PlatformError::NotMainThread)?;
 
-        let (capture_text, unlock_text, prefs_text, quit_text) =
-            tray_labels(initial_language, initial_hotkey);
+        let (capture_text, prefs_text, quit_text) = tray_labels(initial_language, initial_hotkey);
 
         let menu = Menu::new();
         let capture_item = MenuItem::new(capture_text, true, None);
-        let unlock_pins_item = MenuItem::new(unlock_text, true, None);
         let preferences_item = MenuItem::new(prefs_text, true, None);
         let separator = PredefinedMenuItem::separator();
         let quit_item = MenuItem::new(quit_text, true, None);
 
         let capture_id = capture_item.id().clone();
-        let unlock_pins_id = unlock_pins_item.id().clone();
         let preferences_id = preferences_item.id().clone();
         let quit_id = quit_item.id().clone();
 
-        menu.append_items(&[
-            &capture_item,
-            &unlock_pins_item,
-            &preferences_item,
-            &separator,
-            &quit_item,
-        ])
-        .map_err(|err| PlatformError::Tray(err.to_string()))?;
+        menu.append_items(&[&capture_item, &preferences_item, &separator, &quit_item])
+            .map_err(|err| PlatformError::Tray(err.to_string()))?;
 
         let status_bar = NSStatusBar::systemStatusBar();
         let status_item = status_bar.statusItemWithLength(NSSquareStatusItemLength);
@@ -504,11 +483,9 @@ impl MacTrayManager {
             _click_target: click_target,
             _menu: menu,
             capture_item,
-            unlock_pins_item,
             preferences_item,
             quit_item,
             capture_id,
-            unlock_pins_id,
             preferences_id,
             quit_id,
         })
@@ -521,9 +498,6 @@ impl TrayManager for MacTrayManager {
         while let Ok(event) = receiver.try_recv() {
             if event.id == self.capture_id {
                 return Some(TrayAction::Capture);
-            }
-            if event.id == self.unlock_pins_id {
-                return Some(TrayAction::UnlockClickThroughPins);
             }
             if event.id == self.preferences_id {
                 return Some(TrayAction::OpenPreferences);

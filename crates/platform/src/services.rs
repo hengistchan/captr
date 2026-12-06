@@ -21,8 +21,6 @@ pub enum ShellEvent {
     Capture,
     /// System-wide `Esc` pressed while a capture overlay session is active.
     CancelCapture,
-    /// Tray item triggered to disable click-through on all floating Smart Pins.
-    UnlockClickThroughPins,
     /// Tray "Preferences" item clicked.
     OpenPreferences,
     /// Tray "Quit" item clicked.

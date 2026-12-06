@@ -1239,20 +1239,19 @@ impl CaptureOverlayView {
         // pointer without dragging, only repaint when the hovered annotation or
         // selection region changes to update the cursor.
         if self.session.phase() == CapturePhase::Selected {
-            let (next_ann_hit, next_hit) = if self.active_tool == AnnotationTool::Select
-                && !self.ocr_active
-            {
-                let ann_hit = self.annotations.hit_test(pos, ANNOTATION_HIT_TOLERANCE);
-                let sel_hit = self
-                    .session
-                    .selection()
-                    .map_or(SelectionHit::Outside, |sel| {
-                        sel.hit_test(pos, HANDLE_HIT_RADIUS)
-                    });
-                (ann_hit, sel_hit)
-            } else {
-                (None, SelectionHit::Outside)
-            };
+            let (next_ann_hit, next_hit) =
+                if self.active_tool == AnnotationTool::Select && !self.ocr_active {
+                    let ann_hit = self.annotations.hit_test(pos, ANNOTATION_HIT_TOLERANCE);
+                    let sel_hit = self
+                        .session
+                        .selection()
+                        .map_or(SelectionHit::Outside, |sel| {
+                            sel.hit_test(pos, HANDLE_HIT_RADIUS)
+                        });
+                    (ann_hit, sel_hit)
+                } else {
+                    (None, SelectionHit::Outside)
+                };
             if next_hit != self.hovered_selection_hit || next_ann_hit != self.hovered_annotation_hit
             {
                 self.hovered_selection_hit = next_hit;

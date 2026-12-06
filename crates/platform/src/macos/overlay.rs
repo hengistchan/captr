@@ -114,7 +114,6 @@ impl WindowOverlayExt for MacWindowOverlayExt {
             OverlayWindowMode::SmartPin {
                 bounds,
                 opacity,
-                click_through,
                 make_key,
             } => {
                 window.setHasShadow(true);
@@ -127,7 +126,7 @@ impl WindowOverlayExt for MacWindowOverlayExt {
                 );
                 window.setMinSize(NSSize::new(48.0, 48.0));
                 window.setAlphaValue(opacity.clamp(0.2, 1.0));
-                window.setIgnoresMouseEvents(click_through);
+                window.setIgnoresMouseEvents(false);
 
                 if let Some(target_bounds) = bounds {
                     if target_bounds.width > 1.0 && target_bounds.height > 1.0 {
@@ -149,15 +148,11 @@ impl WindowOverlayExt for MacWindowOverlayExt {
                 }
                 window.invalidateShadow();
 
-                if click_through {
-                    window.orderFrontRegardless();
+                window.makeFirstResponder(Some(ns_view));
+                if make_key {
+                    window.makeKeyAndOrderFront(None);
                 } else {
-                    window.makeFirstResponder(Some(ns_view));
-                    if make_key {
-                        window.makeKeyAndOrderFront(None);
-                    } else {
-                        window.orderFrontRegardless();
-                    }
+                    window.orderFrontRegardless();
                 }
             }
         }

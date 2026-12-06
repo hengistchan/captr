@@ -71,7 +71,6 @@ pub struct Strings {
     pub sc_exit: &'static str,
     pub sc_pin_zoom: &'static str,
     pub sc_pin_opacity: &'static str,
-    pub sc_pin_pass: &'static str,
     pub sc_pin_reset: &'static str,
     pub sc_pin_menu: &'static str,
     pub note_ax_needed: &'static str,
@@ -118,9 +117,6 @@ pub struct Strings {
     // Smart Pin toasts
     pub pin_ocr_loading: &'static str,
     pub pin_no_text: &'static str,
-    pub pin_unlocked: &'static str,
-    pub pin_pass_on: &'static str,
-    pub pin_pass_off: &'static str,
     pub pin_copied_image: &'static str,
 }
 
@@ -177,7 +173,6 @@ const EN: Strings = Strings {
     sc_exit: "Exit mode / cancel",
     sc_pin_zoom: "Zoom pin (pinch / scroll / edge)",
     sc_pin_opacity: "Adjust opacity",
-    sc_pin_pass: "Toggle click-through",
     sc_pin_reset: "Reset 100% scale & alpha",
     sc_pin_menu: "Open actions menu",
     note_ax_needed: "Grant Accessibility permission below to activate UI-element Smart Snap",
@@ -222,9 +217,6 @@ const EN: Strings = Strings {
 
     pin_ocr_loading: "OCR…",
     pin_no_text: "No text detected",
-    pin_unlocked: "Unlocked",
-    pin_pass_on: "Pass-through ON",
-    pin_pass_off: "Pass-through OFF",
     pin_copied_image: "Copied image",
 };
 
@@ -281,7 +273,6 @@ const ZH_CN: Strings = Strings {
     sc_exit: "退出模式 / 取消截图",
     sc_pin_zoom: "双指捏合 / 滚轮 / 拖边角缩放",
     sc_pin_opacity: "调节透明度",
-    sc_pin_pass: "切换鼠标穿透",
     sc_pin_reset: "恢复 100% 大小与透明度",
     sc_pin_menu: "展开操作菜单",
     note_ax_needed: "请在下方授予「辅助功能」权限以启用控件级吸附",
@@ -326,9 +317,6 @@ const ZH_CN: Strings = Strings {
 
     pin_ocr_loading: "识别中…",
     pin_no_text: "未检测到文字",
-    pin_unlocked: "已解除穿透",
-    pin_pass_on: "已开启穿透",
-    pin_pass_off: "已关闭穿透",
     pin_copied_image: "已复制图片",
 };
 

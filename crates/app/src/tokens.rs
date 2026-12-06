@@ -53,8 +53,6 @@ pub mod surface {
 
     /// Neutral 1px Smart Pin outer hairline (`white` @ 16% alpha).
     pub const PIN_BORDER: u32 = 0xFFFFFF29;
-    /// Semantic warning border when Smart Pin click-through is enabled.
-    pub const PIN_PASS_THROUGH_BORDER: u32 = 0xF59E0B99;
 }
 
 /// Exact concentric nested radius and compact desktop density constants.

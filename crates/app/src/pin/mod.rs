@@ -3,7 +3,6 @@
 //! Features:
 //! - Drag anywhere on the pinned image to reposition smoothly.
 //! - Scroll wheel to zoom (`25%..=400%`), `Cmd+Scroll` or `[` / `]` to adjust opacity.
-//! - Click-through toggle (`Cmd+T` or hover toolbar) unlockable via the menu bar.
 //! - Direct offline Apple Vision OCR text selection right on top of the pinned image.
 
 pub mod registry;
@@ -109,16 +108,6 @@ impl SmartPinView {
         &self.state
     }
 
-    /// Updates click-through state from external controllers (e.g. menu bar unlock).
-    pub fn set_click_through_state(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.state.set_click_through(enabled);
-        if !enabled {
-            self.show_toast(strings(self.lang).pin_unlocked, cx);
-        } else {
-            cx.notify();
-        }
-    }
-
     fn show_persistent_toast(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         self.toast_seq = self.toast_seq.wrapping_add(1);
         self.status_toast = Some(message.into());
@@ -161,9 +150,8 @@ impl SmartPinView {
         };
         let overlay = Arc::clone(&self.services.overlay);
         let opacity = self.state.opacity();
-        let click_through = self.state.is_click_through();
 
-        // Apply native `NSWindow` frame/alpha/click-through changes outside any
+        // Apply native `NSWindow` frame/alpha changes outside any
         // GPUI `App` RefCell borrow so AppKit resize callbacks never collide.
         cx.spawn(async move |_, _cx| {
             if let Err(err) = overlay.configure_window(
@@ -171,7 +159,6 @@ impl SmartPinView {
                 OverlayWindowMode::SmartPin {
                     bounds,
                     opacity,
-                    click_through,
                     make_key,
                 },
             ) {
@@ -206,7 +193,6 @@ impl SmartPinView {
                     OverlayWindowMode::SmartPin {
                         bounds: target_bounds,
                         opacity: state_copy.opacity(),
-                        click_through: state_copy.is_click_through(),
                         make_key: false,
                     },
                 );
@@ -220,19 +206,6 @@ impl SmartPinView {
         self.state.adjust_opacity(delta);
         self.show_toast(fmt_pin_opacity(self.lang, self.state.opacity_percent()), cx);
         self.apply_native_pin_config(None, false, cx);
-    }
-
-    fn toggle_click_through(&mut self, cx: &mut Context<Self>) {
-        let enabled = self.state.toggle_click_through();
-        let t = strings(self.lang);
-        if enabled {
-            self.hovered = false;
-            self.menu_open = false;
-            self.show_toast(t.pin_pass_on, cx);
-        } else {
-            self.show_toast(t.pin_pass_off, cx);
-        }
-        self.apply_native_pin_config(None, !enabled, cx);
     }
 
     /// Toggles the in-pin Apple Vision OCR text-selection layer.
@@ -372,10 +345,8 @@ impl SmartPinView {
         cx: &mut Context<Self>,
     ) {
         self.focus_handle.focus(window, cx);
-        if !self.state.is_click_through() {
-            self.menu_open = !self.menu_open;
-            cx.notify();
-        }
+        self.menu_open = !self.menu_open;
+        cx.notify();
     }
 
     fn on_mouse_down(
@@ -521,7 +492,6 @@ impl SmartPinView {
                 }
             }
             "o" => self.toggle_ocr(cx),
-            "t" if cmd => self.toggle_click_through(cx),
             "0" => {
                 self.apply_zoom(PinState::reset_transform, cx);
                 self.apply_native_pin_config(None, false, cx);
@@ -620,11 +590,7 @@ impl Render for SmartPinView {
                     .inset_0()
                     .rounded(px(metrics::PIN_WINDOW_RADIUS))
                     .border_1()
-                    .border_color(if self.state.is_click_through() {
-                        rgba(surface::PIN_PASS_THROUGH_BORDER)
-                    } else {
-                        rgba(surface::PIN_BORDER)
-                    }),
+                    .border_color(rgba(surface::PIN_BORDER)),
             );
 
         if let Some(ocr) = ocr_snapshot {
@@ -640,113 +606,102 @@ impl Render for SmartPinView {
             root = root.child(ocr_canvas);
         }
 
-        if !self.state.is_click_through() {
-            if self.menu_open {
-                let is_transformed =
-                    self.state.scale_percent() != 100 || self.state.opacity_percent() != 100;
-                let mut bar = div()
-                    .id("pin-micro-toolbar")
-                    .flex()
-                    .items_center()
-                    .gap(px(2.0))
-                    .p(px(metrics::PIN_BAR_PAD))
-                    .rounded(px(metrics::PIN_BAR_OUTER_RADIUS))
-                    .bg(rgba(surface::BG))
-                    .border_1()
-                    .border_color(rgba(surface::HAIRLINE))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(pin_icon_btn(
-                        "pin-ocr",
-                        "icons/scan-text.svg",
-                        ocr_active,
-                        cx.listener(|this, _, _, cx| {
-                            this.menu_open = false;
-                            this.toggle_ocr(cx);
-                        }),
-                    ))
-                    .child(pin_icon_btn(
-                        "pin-pass",
-                        "icons/ghost.svg",
-                        self.state.is_click_through(),
-                        cx.listener(|this, _, _, cx| {
-                            this.menu_open = false;
-                            this.toggle_click_through(cx);
-                        }),
-                    ))
-                    .child(pin_icon_btn(
-                        "pin-copy",
-                        "icons/copy.svg",
-                        false,
-                        cx.listener(|this, _, _, cx| {
-                            this.menu_open = false;
-                            this.copy_action(cx);
-                        }),
-                    ));
-
-                if is_transformed {
-                    bar = bar.child(pin_icon_btn(
-                        "pin-reset",
-                        "icons/rotate-ccw.svg",
-                        false,
-                        cx.listener(|this, _, _, cx| {
-                            this.menu_open = false;
-                            this.apply_zoom(PinState::reset_transform, cx);
-                            this.apply_native_pin_config(None, false, cx);
-                        }),
-                    ));
-                }
-
-                let bar = bar.child(pin_icon_btn(
-                    "pin-close",
-                    "icons/x.svg",
+        if self.menu_open {
+            let is_transformed =
+                self.state.scale_percent() != 100 || self.state.opacity_percent() != 100;
+            let mut bar = div()
+                .id("pin-micro-toolbar")
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .p(px(metrics::PIN_BAR_PAD))
+                .rounded(px(metrics::PIN_BAR_OUTER_RADIUS))
+                .bg(rgba(surface::BG))
+                .border_1()
+                .border_color(rgba(surface::HAIRLINE))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(pin_icon_btn(
+                    "pin-ocr",
+                    "icons/scan-text.svg",
+                    ocr_active,
+                    cx.listener(|this, _, _, cx| {
+                        this.menu_open = false;
+                        this.toggle_ocr(cx);
+                    }),
+                ))
+                .child(pin_icon_btn(
+                    "pin-copy",
+                    "icons/copy.svg",
                     false,
-                    cx.listener(|this, _, _, cx| this.close_pin(cx)),
+                    cx.listener(|this, _, _, cx| {
+                        this.menu_open = false;
+                        this.copy_action(cx);
+                    }),
                 ));
 
-                root = root.child(div().absolute().top(px(6.0)).right(px(6.0)).child(
-                    bar.with_animation(
-                        "captr-pin-menu-enter",
-                        fast_out_animation(motion::PIN_MENU_ENTER_MS),
-                        |el, delta| el.opacity(0.2 + 0.8 * delta).mt(px((1.0 - delta) * 2.0)),
-                    ),
-                ));
-            } else if self.hovered {
-                // Keep the pinned image unobstructed on hover: show only a tiny,
-                // low-profile trigger dot (right-click anywhere also opens actions).
-                let trigger = div()
-                    .id("pin-menu-trigger")
-                    .w(px(metrics::PIN_TRIGGER_SIZE))
-                    .h(px(metrics::PIN_TRIGGER_SIZE))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(metrics::PIN_TRIGGER_SIZE * 0.5))
-                    .bg(rgba(surface::BG_SUBTLE))
-                    .hover(|s| s.bg(rgba(surface::BG)))
-                    .active(|s| s.bg(rgba(surface::PRESS_BG)))
-                    .border_1()
-                    .border_color(rgba(surface::HAIRLINE))
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.menu_open = true;
-                        cx.notify();
-                    }))
-                    .child(
-                        svg()
-                            .path("icons/ellipsis.svg")
-                            .size(px(13.0))
-                            .text_color(rgba(surface::INK_PRIMARY)),
-                    );
-
-                root = root.child(div().absolute().top(px(6.0)).right(px(6.0)).child(
-                    trigger.with_animation(
-                        "captr-pin-trigger-enter",
-                        fast_out_animation(motion::PIN_MENU_ENTER_MS),
-                        |el, delta| el.opacity(0.2 + 0.8 * delta),
-                    ),
+            if is_transformed {
+                bar = bar.child(pin_icon_btn(
+                    "pin-reset",
+                    "icons/rotate-ccw.svg",
+                    false,
+                    cx.listener(|this, _, _, cx| {
+                        this.menu_open = false;
+                        this.apply_zoom(PinState::reset_transform, cx);
+                        this.apply_native_pin_config(None, false, cx);
+                    }),
                 ));
             }
+
+            let bar = bar.child(pin_icon_btn(
+                "pin-close",
+                "icons/x.svg",
+                false,
+                cx.listener(|this, _, _, cx| this.close_pin(cx)),
+            ));
+
+            root = root.child(div().absolute().top(px(6.0)).right(px(6.0)).child(
+                bar.with_animation(
+                    "captr-pin-menu-enter",
+                    fast_out_animation(motion::PIN_MENU_ENTER_MS),
+                    |el, delta| el.opacity(0.2 + 0.8 * delta).mt(px((1.0 - delta) * 2.0)),
+                ),
+            ));
+        } else if self.hovered {
+            // Keep the pinned image unobstructed on hover: show only a tiny,
+            // low-profile trigger dot (right-click anywhere also opens actions).
+            let trigger = div()
+                .id("pin-menu-trigger")
+                .w(px(metrics::PIN_TRIGGER_SIZE))
+                .h(px(metrics::PIN_TRIGGER_SIZE))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(metrics::PIN_TRIGGER_SIZE * 0.5))
+                .bg(rgba(surface::BG_SUBTLE))
+                .hover(|s| s.bg(rgba(surface::BG)))
+                .active(|s| s.bg(rgba(surface::PRESS_BG)))
+                .border_1()
+                .border_color(rgba(surface::HAIRLINE))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.menu_open = true;
+                    cx.notify();
+                }))
+                .child(
+                    svg()
+                        .path("icons/ellipsis.svg")
+                        .size(px(13.0))
+                        .text_color(rgba(surface::INK_PRIMARY)),
+                );
+
+            root = root.child(div().absolute().top(px(6.0)).right(px(6.0)).child(
+                trigger.with_animation(
+                    "captr-pin-trigger-enter",
+                    fast_out_animation(motion::PIN_MENU_ENTER_MS),
+                    |el, delta| el.opacity(0.2 + 0.8 * delta),
+                ),
+            ));
         }
 
         if let Some(toast) = &self.status_toast {
@@ -896,7 +851,6 @@ pub fn spawn_smart_pin(
             OverlayWindowMode::SmartPin {
                 bounds: Some(global_bounds),
                 opacity: 1.0,
-                click_through: false,
                 make_key: true,
             },
         )

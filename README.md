@@ -56,7 +56,7 @@ Press `O` (or click **OCR**) to run Apple Vision (`VNRecognizeTextRequest`) comp
 ### 📌 Smart Pin-to-Screen
 Press `P` to float any capture as a borderless, always-on-top reference window:
 - **Fluid Resize & Zoom**: Trackpad **two-finger pinch**, mouse scroll wheel, or drag any edge/corner with locked aspect ratio.
-- **Opacity & Click-Through**: Hold `⌘ + Scroll` (or `[` / `]`) to dial transparency; press `⌘T` to let mouse clicks pass straight through the pin (unlock anytime from the menu bar).
+- **Opacity**: Hold `⌘ + Scroll` (or `[` / `]`) to dial transparency.
 - **Direct In-Pin OCR**: Press `O` on any floating pin to select and copy text straight off it.
 - **Clean Chrome**: Right-click or hover the minimal `⋯` pill for quick actions; double-click or press `Esc` to dismiss.
 
@@ -85,7 +85,6 @@ A clean, bilingual (English / 简体中文, auto-following macOS locale) Prefere
 | **Capture Overlay** | Exit OCR / cancel capture | `Esc` |
 | **Smart Pin** | Zoom pin | Two-finger pinch / `Scroll` / drag edge |
 | **Smart Pin** | Adjust opacity | `⌘ + Scroll` or `[` / `]` |
-| **Smart Pin** | Toggle click-through | `⌘T` *(unlock from menu bar)* |
 | **Smart Pin** | Reset 100% scale & opacity | `0` |
 | **Smart Pin** | Open quick actions menu | `Right-Click` |
 
