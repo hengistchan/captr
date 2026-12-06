@@ -694,7 +694,7 @@ pub fn render_recording_setup_bar(
     let audio = options.effective_audio();
     let supports_audio = options.format.supports_audio();
     let bar_h = f64::from(metrics::CAPSULE_BTN_SIZE + metrics::CAPSULE_PAD * 2.0 + 2.0);
-    let est_w = if supports_audio { 616.0 } else { 392.0 };
+    let est_w = if supports_audio { 670.0 } else { 440.0 };
     let layout = compute_toolbar_layout_with_insets(
         selection,
         display_size,
@@ -897,11 +897,14 @@ pub fn render_recording_setup_bar(
                 .child(t.rec_start),
         );
 
-    div()
-        .absolute()
-        .left(px(layout.primary.x as f32))
-        .top(px(layout.primary.y as f32))
-        .child(capsule)
+    let mut wrapper = div().absolute().top(px(layout.primary.y as f32));
+    if selection.max_x() >= est_w + 8.0 {
+        let right_inset = (display_size.width - selection.max_x()).max(8.0);
+        wrapper = wrapper.right(px(right_inset as f32));
+    } else {
+        wrapper = wrapper.left(px(8.0));
+    }
+    wrapper.child(capsule)
 }
 
 fn stroke_width_tier(stroke_width: f64) -> usize {
