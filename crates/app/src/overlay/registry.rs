@@ -103,11 +103,13 @@ impl OverlayWindowRegistry {
     ///
     /// Returns the window's [`RawWindowHandle`] on a pool hit so the caller can
     /// immediately configure and `orderFront` it without recreating Metal/NSWindow.
+    #[allow(clippy::too_many_arguments)]
     pub fn try_reuse_window(
         &self,
         display: DisplayInfo,
         frame_size: PhysicalSize,
         render_image: &Arc<RenderImage>,
+        display_backdrop: Option<&Arc<RenderImage>>,
         window_snapshot: &Arc<WindowSnapshot>,
         mode: OverlayMode,
         cx: &mut App,
@@ -136,6 +138,7 @@ impl OverlayWindowRegistry {
                         display,
                         frame_size,
                         Arc::clone(render_image),
+                        display_backdrop.cloned(),
                         Arc::clone(window_snapshot),
                         mode,
                         window,

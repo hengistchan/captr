@@ -61,12 +61,13 @@ pub fn startup_hotkey_failed() -> bool {
 
 /// Streams up to `max_frames` decoded preview frames from a recorded `.mp4` or
 /// `.gif` file via `on_frame` so Frame 0 displays immediately (< 100ms).
+/// Returns the exact total media duration in milliseconds.
 pub fn load_recording_preview_stream(
     path: &std::path::Path,
     max_width: u32,
     max_frames: usize,
     on_frame: impl FnMut(PreviewFrame) -> bool,
-) -> Result<(), PlatformError> {
+) -> Result<u64, PlatformError> {
     #[cfg(target_os = "macos")]
     {
         macos::recorder::load_recording_preview_stream(path, max_width, max_frames, on_frame)
@@ -134,71 +135,147 @@ pub fn check_for_update(
     repo: &str,
     current_version: &str,
 ) -> Result<Option<ReleaseUpdateInfo>, PlatformError> {
-    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let output = std::process::Command::new("/usr/bin/curl")
-        .args([
-            "-fsSL",
-            "--max-time",
-            "8",
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
-            "User-Agent: Captr",
-            &url,
-        ])
-        .output()
-        .map_err(|e| PlatformError::Backend(format!("update check failed to run curl: {e}")))?;
+    #[cfg(target_os = "macos")]
+    {
+        let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+        let output = std::process::Command::new("/usr/bin/curl")
+            .args([
+                "-fsSL",
+                "--max-time",
+                "8",
+                "-H",
+                "Accept: application/vnd.github+json",
+                "-H",
+                "User-Agent: Captr",
+                &url,
+            ])
+            .output()
+            .map_err(|e| PlatformError::Backend(format!("update check failed to run curl: {e}")))?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(PlatformError::Backend(format!(
-            "update check HTTP error: {}",
-            stderr.trim()
-        )));
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(PlatformError::Backend(format!(
+                "update check HTTP error: {}",
+                stderr.trim()
+            )));
+        }
+
+        let body = String::from_utf8_lossy(&output.stdout);
+        let Some(tag_name) = extract_top_level_json_string(&body, "tag_name") else {
+            return Err(PlatformError::Backend(
+                "update check response missing tag_name".into(),
+            ));
+        };
+        let html_url = extract_top_level_json_string(&body, "html_url")
+            .filter(|u| u.starts_with("https://"))
+            .unwrap_or_else(|| format!("https://github.com/{repo}/releases/tag/{tag_name}"));
+
+        if captr_core::update::is_newer_version(current_version, &tag_name) {
+            Ok(Some(ReleaseUpdateInfo { tag_name, html_url }))
+        } else {
+            Ok(None)
+        }
     }
-
-    let body = String::from_utf8_lossy(&output.stdout);
-    let Some(tag_name) = extract_json_string_field(&body, "tag_name") else {
-        return Err(PlatformError::Backend(
-            "update check response missing tag_name".into(),
-        ));
-    };
-    let html_url = extract_json_string_field(&body, "html_url")
-        .unwrap_or_else(|| format!("https://github.com/{repo}/releases/tag/{tag_name}"));
-
-    if captr_core::update::is_newer_version(current_version, &tag_name) {
-        Ok(Some(ReleaseUpdateInfo { tag_name, html_url }))
-    } else {
-        Ok(None)
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (repo, current_version);
+        Err(PlatformError::Unimplemented("update check"))
     }
 }
 
-fn extract_json_string_field(json: &str, field: &str) -> Option<String> {
-    let needle = format!("\"{field}\"");
-    let start = json.find(&needle)? + needle.len();
-    let rest = &json[start..];
-    let colon = rest.find(':')?;
-    let after_colon = rest[colon + 1..].trim_start();
-    let after_quote = after_colon.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut escaped = false;
-    for ch in after_quote.chars() {
-        if escaped {
-            out.push(ch);
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == '"' {
-            return Some(out);
-        } else {
-            out.push(ch);
+/// Extracts a string value for a **top-level** key (`depth == 1`) from a JSON
+/// object, properly skipping string literals and nested objects/arrays so
+/// keys mentioned inside release-notes `"body"` text cannot spoof the result.
+fn extract_top_level_json_string(json: &str, target_key: &str) -> Option<String> {
+    let bytes = json.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+
+    let parse_string = |idx: &mut usize| -> Option<String> {
+        if *idx >= len || bytes[*idx] != b'"' {
+            return None;
+        }
+        *idx += 1;
+        let mut out = String::new();
+        while *idx < len {
+            let b = bytes[*idx];
+            *idx += 1;
+            if b == b'\\' {
+                if *idx >= len {
+                    return None;
+                }
+                let esc = bytes[*idx];
+                *idx += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    _ => out.push(char::from(esc)),
+                }
+            } else if b == b'"' {
+                return Some(out);
+            } else {
+                // Safe UTF-8 slice advance for multi-byte chars: backtrack 1 and decode char.
+                let slice = &json[(*idx - 1)..];
+                let ch = slice.chars().next()?;
+                out.push(ch);
+                *idx += ch.len_utf8() - 1;
+            }
+        }
+        None
+    };
+
+    while i < len {
+        match bytes[i] {
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'"' => {
+                let s = parse_string(&mut i)?;
+                if depth == 1 {
+                    let mut j = i;
+                    while j < len && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < len && bytes[j] == b':' {
+                        j += 1;
+                        while j < len && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if s == target_key && j < len && bytes[j] == b'"' {
+                            i = j;
+                            return parse_string(&mut i);
+                        }
+                    }
+                }
+            }
+            _ => {
+                i += 1;
+            }
         }
     }
     None
 }
 
-/// Opens an HTTP(S) URL in the user's default browser.
+/// Opens an `https://` URL in the user's default browser.
+///
+/// Rejects non-HTTPS schemes (such as `file://` or `javascript:`) so untrusted
+/// remote metadata can never invoke local files or handlers.
 pub fn open_url_in_browser(url: &str) -> Result<(), PlatformError> {
+    if !url.starts_with("https://") {
+        return Err(PlatformError::Backend(
+            "refusing to open non-HTTPS URL".to_string(),
+        ));
+    }
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
@@ -209,7 +286,6 @@ pub fn open_url_in_browser(url: &str) -> Result<(), PlatformError> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = url;
         Err(PlatformError::Unimplemented("open URL in browser"))
     }
 }
@@ -228,5 +304,35 @@ pub fn open_file_in_default_app(path: &std::path::Path) -> Result<(), PlatformEr
     {
         let _ = path;
         Err(PlatformError::Unimplemented("open file in default app"))
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    #[test]
+    fn top_level_json_ignores_nested_and_body_mentions() {
+        let sample = r#"{
+            "body": "Fixes \"tag_name\": \"v9.9.9\" parsing in nested text",
+            "author": { "tag_name": "v8.8.8", "html_url": "https://evil.example" },
+            "tag_name": "v0.0.5",
+            "html_url": "https://github.com/hengistchan/captr/releases/tag/v0.0.5"
+        }"#;
+        assert_eq!(
+            extract_top_level_json_string(sample, "tag_name").as_deref(),
+            Some("v0.0.5")
+        );
+        assert_eq!(
+            extract_top_level_json_string(sample, "html_url").as_deref(),
+            Some("https://github.com/hengistchan/captr/releases/tag/v0.0.5")
+        );
+    }
+
+    #[test]
+    fn open_url_rejects_non_https_schemes() {
+        assert!(open_url_in_browser("file:///etc/passwd").is_err());
+        assert!(open_url_in_browser("http://example.com").is_err());
+        assert!(open_url_in_browser("javascript:alert(1)").is_err());
     }
 }

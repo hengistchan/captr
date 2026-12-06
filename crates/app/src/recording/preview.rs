@@ -134,6 +134,7 @@ impl RecordingPreviewView {
         // Stream decoded preview frames off the main thread so Frame 0 appears
         // immediately (< 100ms) while remaining frames arrive asynchronously.
         let (frame_tx, frame_rx) = async_channel::bounded::<DecodedFrame>(8);
+        let (dur_tx, dur_rx) = async_channel::bounded::<u64>(1);
         let alive_decode = Arc::clone(&alive);
         let path_bg = temp_path;
         cx.background_executor()
@@ -150,8 +151,14 @@ impl RecordingPreviewView {
                         })
                         .is_ok()
                 });
-                if let Err(err) = res {
-                    tracing::warn!(error = %err, "recording preview stream ended with error");
+                match res {
+                    Ok(actual_ms) if actual_ms > 0 => {
+                        let _ = dur_tx.try_send(actual_ms);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(error = %err, "recording preview stream ended with error");
+                    }
                 }
             })
             .detach();
@@ -172,7 +179,20 @@ impl RecordingPreviewView {
                     break;
                 }
             }
+            let actual_ms = dur_rx.recv().await.ok();
             let _ = weak.update(cx, |preview, cx| {
+                if let Some(ms) = actual_ms {
+                    let was_trimmed = preview.trim.is_trimmed(preview.total_ms);
+                    preview.total_ms = ms;
+                    preview.duration_secs = (ms / 1_000).max(1);
+                    if !was_trimmed {
+                        preview.trim = TrimRange::full(ms);
+                    } else {
+                        preview.trim.end_ms = preview.trim.end_ms.min(ms);
+                        preview.trim.set_start_ms(preview.trim.start_ms, ms);
+                    }
+                    cx.notify();
+                }
                 if preview.loading {
                     preview.loading = false;
                     cx.notify();

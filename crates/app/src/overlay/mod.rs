@@ -14,12 +14,13 @@
 //!   `clear_session_resources`.
 
 pub mod canvas;
+mod recording_setup;
 pub mod registry;
+mod text_edit;
 mod toast;
 mod toolbar;
 mod toolbar_view;
 
-use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -39,34 +40,31 @@ use captr_core::image::{
     sample_pixel_with_format,
 };
 use captr_core::ocr::{NormalizedTextBlock, OcrLayerState};
-use captr_core::recording::{RecordingFormat, RecordingOptions, VideoCodec};
+use captr_core::recording::RecordingOptions;
 use captr_core::selection::{ResizeHandle, SelectionHit};
 use captr_core::settings::{ResolvedLanguage, ToolbarConfig};
 use captr_core::window::WindowSnapshot;
-use captr_platform::{PermissionStatus, PlatformServices, save_rgba_as_png};
+use captr_platform::{PlatformServices, save_rgba_as_png};
 use gpui_kit::{
-    App, AppContext, Bounds, Context, CursorStyle, ElementInputHandler, Entity, EntityInputHandler,
-    FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
-    RenderImage, Styled, UTF16Selection, Window, canvas as gpui_canvas, div, img, point, px, rgba,
-    size,
+    App, AppContext, Context, CursorStyle, ElementInputHandler, Entity, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Render, RenderImage, Styled, Window, canvas as gpui_canvas, div,
+    img, px, rgba,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use self::canvas::{
     MAX_GPU_ATLAS_DIM, build_loupe_render_image, build_render_image_bounded,
-    build_render_image_bounded_bgra, build_render_image_owned_bgra, pack_rgba, paint_annotations,
-    paint_dimmed_mask_and_guides, paint_ocr_layer, paint_selected_annotation_overlay,
-    paint_spotlight_cutouts,
+    build_render_image_owned_bgra, pack_rgba, paint_annotations, paint_dimmed_mask_and_guides,
+    paint_ocr_layer, paint_selected_annotation_overlay, paint_spotlight_cutouts,
 };
 use self::registry::OverlayWindowRegistry;
+use self::text_edit::ActiveTextEdit;
 use self::toast::OverlayToastView;
 use self::toolbar_view::{OverlayToolbarView, ToolbarSnapshot};
 use crate::i18n::{fmt_copied_hex, fmt_copied_text, fmt_ocr_ready, resolve_language, strings};
 use crate::pin::registry::PinWindowRegistry;
 use crate::pin::spawn_smart_pin;
-use crate::recording::{compute_recording_hud_bounds, spawn_recording_hud};
-use crate::scroll::{compute_scroll_hud_bounds, spawn_scroll_hud};
 use crate::settings::SharedSettings;
 use crate::tokens::{SurfaceTheme, floating_capsule_shadow_for};
 
@@ -148,122 +146,6 @@ struct AnnotationDrag {
     handle: AnnotationHandle,
     last_pos: LogicalPoint,
     snapshot_taken: bool,
-}
-
-/// In-progress inline text annotation being typed directly on the overlay,
-/// with full UTF-16 caret/selection and IME marked-text tracking.
-struct ActiveTextEdit {
-    position: LogicalPoint,
-    text: String,
-    /// UTF-8 byte range of the current caret or selection in `text`.
-    selected_range: Range<usize>,
-    /// UTF-8 byte range of active IME pre-edit (marked) text, if any.
-    marked_range: Option<Range<usize>>,
-    /// Index in `AnnotationStack` when re-editing an existing committed `Text` shape.
-    editing_index: Option<usize>,
-}
-
-impl ActiveTextEdit {
-    fn new(position: LogicalPoint) -> Self {
-        Self {
-            position,
-            text: String::new(),
-            selected_range: 0..0,
-            marked_range: None,
-            editing_index: None,
-        }
-    }
-
-    fn edit_existing(index: usize, position: LogicalPoint, text: String) -> Self {
-        let end = text.len();
-        Self {
-            position,
-            text,
-            selected_range: end..end,
-            marked_range: None,
-            editing_index: Some(index),
-        }
-    }
-
-    fn offset_from_utf16(&self, offset: usize) -> usize {
-        let mut utf8_offset = 0;
-        let mut utf16_count = 0;
-        for ch in self.text.chars() {
-            if utf16_count >= offset {
-                break;
-            }
-            utf16_count += ch.len_utf16();
-            utf8_offset += ch.len_utf8();
-        }
-        utf8_offset
-    }
-
-    fn offset_to_utf16(&self, offset: usize) -> usize {
-        let mut utf16_offset = 0;
-        let mut utf8_count = 0;
-        for ch in self.text.chars() {
-            if utf8_count >= offset {
-                break;
-            }
-            utf8_count += ch.len_utf8();
-            utf16_offset += ch.len_utf16();
-        }
-        utf16_offset
-    }
-
-    fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
-        let start = self.offset_from_utf16(range_utf16.start);
-        let end = self.offset_from_utf16(range_utf16.end);
-        start.min(end)..start.max(end)
-    }
-
-    fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
-        self.offset_to_utf16(range.start)..self.offset_to_utf16(range.end)
-    }
-
-    fn prev_char_boundary(&self, offset: usize) -> usize {
-        let clamped = offset.min(self.text.len());
-        self.text[..clamped]
-            .char_indices()
-            .next_back()
-            .map_or(0, |(idx, _)| idx)
-    }
-
-    fn next_char_boundary(&self, offset: usize) -> usize {
-        let clamped = offset.min(self.text.len());
-        self.text[clamped..]
-            .chars()
-            .next()
-            .map_or(self.text.len(), |ch| clamped + ch.len_utf8())
-    }
-
-    fn insert_text(&mut self, text: &str) {
-        let range = self
-            .marked_range
-            .take()
-            .unwrap_or_else(|| self.selected_range.clone());
-        let start = range.start.min(self.text.len());
-        let end = range.end.min(self.text.len()).max(start);
-        self.text.replace_range(start..end, text);
-        let cursor = start + text.len();
-        self.selected_range = cursor..cursor;
-    }
-
-    fn delete_backward(&mut self) {
-        if !self.selected_range.is_empty() {
-            let start = self.selected_range.start.min(self.text.len());
-            let end = self.selected_range.end.min(self.text.len()).max(start);
-            self.text.replace_range(start..end, "");
-            self.selected_range = start..start;
-            return;
-        }
-        let end = self.selected_range.end.min(self.text.len());
-        let start = self.prev_char_boundary(end);
-        if start < end {
-            self.text.replace_range(start..end, "");
-            self.selected_range = start..start;
-        }
-    }
 }
 
 /// Active capture overlay mode: static screenshot or screen recording selection.
@@ -384,17 +266,13 @@ impl CaptureOverlayView {
         let toolbar_view = cx.new(|_| OverlayToolbarView::new(parent_weak));
         let toast_view = cx.new(|_| OverlayToastView::new(surface_theme, safe_area_top as f32));
 
-        let display_backdrop = render_image
-            .as_bytes(0)
-            .and_then(|bgra| build_render_image_bounded_bgra(bgra, frame_size, MAX_GPU_ATLAS_DIM));
-
         Self {
             mode: OverlayMode::Screenshot,
             recording_options: RecordingOptions::default(),
             display,
             frame_size,
             render_image: Some(render_image),
-            display_backdrop,
+            display_backdrop: None,
             window_snapshot,
             services,
             own_pid: std::process::id() as i32,
@@ -445,6 +323,11 @@ impl CaptureOverlayView {
         }
     }
 
+    /// Assigns an off-thread pre-bounded GPU backdrop (`<= 3840px`) for 5K/6K displays.
+    pub fn set_display_backdrop(&mut self, backdrop: Option<Arc<RenderImage>>) {
+        self.display_backdrop = backdrop;
+    }
+
     /// Switches the overlay between [`OverlayMode::Screenshot`] and [`OverlayMode::Record`].
     pub fn set_mode(&mut self, mode: OverlayMode, cx: &mut Context<Self>) {
         if self.mode != mode {
@@ -464,6 +347,7 @@ impl CaptureOverlayView {
         display: DisplayInfo,
         frame_size: PhysicalSize,
         render_image: Arc<RenderImage>,
+        display_backdrop: Option<Arc<RenderImage>>,
         window_snapshot: Arc<WindowSnapshot>,
         mode: OverlayMode,
         window: &mut Window,
@@ -478,9 +362,7 @@ impl CaptureOverlayView {
         self.toolbar_config = Arc::new(cfg.toolbar.clone());
         self.display = display;
         self.frame_size = frame_size;
-        self.display_backdrop = render_image
-            .as_bytes(0)
-            .and_then(|bgra| build_render_image_bounded_bgra(bgra, frame_size, MAX_GPU_ATLAS_DIM));
+        self.display_backdrop = display_backdrop;
         self.render_image = Some(render_image);
         self.window_snapshot = window_snapshot;
         self.session = CaptureSessionState::new(display);
@@ -1091,193 +973,6 @@ impl CaptureOverlayView {
         }
         self.persist_annotation_style();
         cx.notify();
-    }
-
-    pub(super) fn set_recording_format(&mut self, format: RecordingFormat, cx: &mut Context<Self>) {
-        self.recording_options.set_format(format);
-        cx.notify();
-    }
-
-    pub(super) fn toggle_recording_codec(&mut self, cx: &mut Context<Self>) {
-        self.recording_options.codec = match self.recording_options.codec {
-            VideoCodec::H264 => VideoCodec::Hevc,
-            VideoCodec::Hevc => VideoCodec::H264,
-        };
-        cx.notify();
-    }
-
-    pub(super) fn toggle_recording_fps(&mut self, cx: &mut Context<Self>) {
-        self.recording_options.fps = match self.recording_options.format {
-            RecordingFormat::Mp4 => {
-                if self.recording_options.fps >= 60 {
-                    30
-                } else {
-                    60
-                }
-            }
-            RecordingFormat::Gif => {
-                if self.recording_options.fps >= 15 {
-                    10
-                } else {
-                    15
-                }
-            }
-        };
-        cx.notify();
-    }
-
-    pub(super) fn toggle_recording_system_audio(&mut self, cx: &mut Context<Self>) {
-        self.recording_options.audio.capture_system_audio =
-            !self.recording_options.audio.capture_system_audio;
-        cx.notify();
-    }
-
-    pub(super) fn toggle_recording_click_highlight(&mut self, cx: &mut Context<Self>) {
-        self.recording_options.show_click_highlight = !self.recording_options.show_click_highlight;
-        cx.notify();
-    }
-
-    pub(super) fn toggle_recording_keystrokes(&mut self, cx: &mut Context<Self>) {
-        if self.recording_options.show_keystrokes {
-            self.recording_options.show_keystrokes = false;
-            cx.notify();
-            return;
-        }
-        if self.services.permissions.accessibility_status() != PermissionStatus::Granted {
-            let _ = self.services.permissions.request_accessibility();
-            self.show_toast(strings(self.session_lang).rec_keystrokes_denied, cx);
-            return;
-        }
-        self.recording_options.show_keystrokes = true;
-        cx.notify();
-    }
-
-    pub(super) fn toggle_recording_mic(&mut self, cx: &mut Context<Self>) {
-        if self.recording_options.audio.capture_microphone {
-            self.recording_options.audio.capture_microphone = false;
-            cx.notify();
-            return;
-        }
-        if self.services.permissions.microphone_status() == PermissionStatus::Granted {
-            self.recording_options.audio.capture_microphone = true;
-            cx.notify();
-            return;
-        }
-        if self.mic_permission_pending {
-            return;
-        }
-        self.mic_permission_pending = true;
-        let permissions = self.services.permissions.clone();
-        cx.spawn(async move |this, cx| {
-            let granted = cx
-                .background_executor()
-                .spawn(async move { permissions.request_microphone().is_ok() })
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                view.mic_permission_pending = false;
-                if granted {
-                    if view.mode == OverlayMode::Record {
-                        view.recording_options.audio.capture_microphone = true;
-                        cx.notify();
-                    }
-                } else {
-                    view.show_toast(strings(view.session_lang).rec_mic_denied, cx);
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn start_recording_and_close(&mut self, cx: &mut Context<Self>) {
-        let Some(sel) = self.session.selection() else {
-            return;
-        };
-        let Some(phys_rect) = self.session.selection_physical_rect() else {
-            return;
-        };
-        let sel_rect = sel.rect();
-        let display_id = self.display.id;
-        let scale_factor = self.display.scale_factor;
-        let global_origin = LogicalPoint::new(
-            self.display.bounds.x + sel_rect.x,
-            self.display.bounds.y + sel_rect.y,
-        );
-        let hud_bounds = compute_recording_hud_bounds(self.display.bounds, sel_rect);
-        let options = self.recording_options;
-        let services = self.services.clone();
-        let settings = self.settings.clone();
-        let lang = self.session_lang;
-
-        self.close_session(cx);
-        cx.spawn(async move |_, cx| {
-            spawn_recording_hud(
-                display_id,
-                phys_rect,
-                scale_factor,
-                global_origin,
-                hud_bounds,
-                options,
-                services,
-                settings,
-                lang,
-                cx,
-            );
-        })
-        .detach();
-    }
-
-    pub(super) fn start_scroll_capture(&mut self, cx: &mut Context<Self>) {
-        self.commit_active_text_edit();
-        let Some(sel) = self.session.selection() else {
-            return;
-        };
-        let Some(phys_rect) = self.session.selection_physical_rect() else {
-            return;
-        };
-        let Some(source_image) = self.render_image.clone() else {
-            return;
-        };
-        let frame_size = self.frame_size;
-        let sel_rect = sel.rect();
-        let display_id = self.display.id;
-        let scale_factor = self.display.scale_factor;
-        let global_origin = LogicalPoint::new(
-            self.display.bounds.x + sel_rect.x,
-            self.display.bounds.y + sel_rect.y,
-        );
-        let hud_bounds = compute_scroll_hud_bounds(self.display.bounds, sel_rect);
-        let services = self.services.clone();
-        let pin_registry = self.pin_registry.clone();
-        let settings = self.settings.clone();
-        let lang = self.session_lang;
-
-        self.close_session(cx);
-        cx.spawn(async move |_, cx| {
-            let first_frame = cx
-                .background_executor()
-                .spawn(async move {
-                    let bgra = source_image.as_bytes(0)?;
-                    crop_to_rgba(bgra, frame_size, PixelFormat::Bgra8, phys_rect)
-                })
-                .await;
-            let Some(first_frame) = first_frame else {
-                return;
-            };
-            spawn_scroll_hud(
-                first_frame,
-                display_id,
-                phys_rect,
-                scale_factor,
-                global_origin,
-                hud_bounds,
-                services,
-                pin_registry,
-                settings,
-                lang,
-                cx,
-            );
-        })
-        .detach();
     }
 
     pub(super) fn undo(&mut self, cx: &mut Context<Self>) {
@@ -2383,141 +2078,6 @@ impl CaptureOverlayView {
 impl Focusable for CaptureOverlayView {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
-    }
-}
-
-impl EntityInputHandler for CaptureOverlayView {
-    fn text_for_range(
-        &mut self,
-        range_utf16: Range<usize>,
-        actual_range: &mut Option<Range<usize>>,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<String> {
-        let edit = self.active_text_edit.as_ref()?;
-        let range = edit.range_from_utf16(&range_utf16);
-        actual_range.replace(edit.range_to_utf16(&range));
-        Some(edit.text[range].to_string())
-    }
-
-    fn selected_text_range(
-        &mut self,
-        _ignore_disabled_input: bool,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<UTF16Selection> {
-        let edit = self.active_text_edit.as_ref()?;
-        Some(UTF16Selection {
-            range: edit.range_to_utf16(&edit.selected_range),
-            reversed: false,
-        })
-    }
-
-    fn marked_text_range(
-        &self,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<Range<usize>> {
-        let edit = self.active_text_edit.as_ref()?;
-        edit.marked_range
-            .as_ref()
-            .map(|range| edit.range_to_utf16(range))
-    }
-
-    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(edit) = &mut self.active_text_edit {
-            edit.marked_range = None;
-            cx.notify();
-        }
-    }
-
-    fn replace_text_in_range(
-        &mut self,
-        range_utf16: Option<Range<usize>>,
-        new_text: &str,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(edit) = &mut self.active_text_edit else {
-            return;
-        };
-        let range = range_utf16
-            .as_ref()
-            .map(|r| edit.range_from_utf16(r))
-            .or_else(|| edit.marked_range.clone())
-            .unwrap_or_else(|| edit.selected_range.clone());
-        let start = range.start.min(edit.text.len());
-        let end = range.end.min(edit.text.len()).max(start);
-        edit.text.replace_range(start..end, new_text);
-        let cursor = start + new_text.len();
-        edit.selected_range = cursor..cursor;
-        edit.marked_range = None;
-        cx.notify();
-    }
-
-    fn replace_and_mark_text_in_range(
-        &mut self,
-        range_utf16: Option<Range<usize>>,
-        new_text: &str,
-        new_selected_range_utf16: Option<Range<usize>>,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(edit) = &mut self.active_text_edit else {
-            return;
-        };
-        let range = range_utf16
-            .as_ref()
-            .map(|r| edit.range_from_utf16(r))
-            .or_else(|| edit.marked_range.clone())
-            .unwrap_or_else(|| edit.selected_range.clone());
-        let start = range.start.min(edit.text.len());
-        let end = range.end.min(edit.text.len()).max(start);
-        edit.text.replace_range(start..end, new_text);
-        if new_text.is_empty() {
-            edit.marked_range = None;
-        } else {
-            edit.marked_range = Some(start..start + new_text.len());
-        }
-        let insertion_start_utf16 = edit.offset_to_utf16(start);
-        let inserted_len_utf16 = new_text.encode_utf16().count();
-        edit.selected_range = new_selected_range_utf16
-            .map(|sel| {
-                edit.range_from_utf16(
-                    &(insertion_start_utf16 + sel.start.min(inserted_len_utf16)
-                        ..insertion_start_utf16 + sel.end.min(inserted_len_utf16)),
-                )
-            })
-            .unwrap_or_else(|| {
-                let cursor = start + new_text.len();
-                cursor..cursor
-            });
-        cx.notify();
-    }
-
-    fn bounds_for_range(
-        &mut self,
-        _range_utf16: Range<usize>,
-        bounds: Bounds<Pixels>,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<Bounds<Pixels>> {
-        // Anchor the macOS IME candidate window right beneath the active text box.
-        let caret_x = (bounds.right() - px(4.0)).max(bounds.left());
-        Some(Bounds::new(
-            point(caret_x, bounds.top()),
-            size(px(2.0), bounds.size.height.max(px(18.0))),
-        ))
-    }
-
-    fn character_index_for_point(
-        &mut self,
-        _point: Point<Pixels>,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<usize> {
-        let edit = self.active_text_edit.as_ref()?;
-        Some(edit.offset_to_utf16(edit.selected_range.end))
     }
 }
 

@@ -553,12 +553,16 @@ impl Drop for MacGifRecording {
 /// Decodes up to `max_frames` RGBA8 preview frames from a recorded `.mp4` or
 /// `.gif` file, invoking `on_frame` immediately as each frame is decoded so
 /// Frame 0 appears on screen in < 100ms while remaining frames stream in.
+///
+/// Returns the exact total media duration in milliseconds (from `AVAsset` for
+/// MP4, or summed frame delays across all frames for GIF) so the preview
+/// timeline and Trim handles stay accurately calibrated.
 pub fn load_recording_preview_stream(
     path: &Path,
     max_width: u32,
     max_frames: usize,
     mut on_frame: impl FnMut(PreviewFrame) -> bool,
-) -> Result<(), PlatformError> {
+) -> Result<u64, PlatformError> {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -589,7 +593,7 @@ fn decode_gif_preview_stream(
     path: &Path,
     max_frames: usize,
     on_frame: &mut dyn FnMut(PreviewFrame) -> bool,
-) -> Result<(), PlatformError> {
+) -> Result<u64, PlatformError> {
     let file = File::open(path)
         .map_err(|e| PlatformError::Backend(format!("failed to open GIF for preview: {e}")))?;
     let mut opts = gif::DecodeOptions::new();
@@ -601,16 +605,24 @@ fn decode_gif_preview_stream(
     let w = u32::from(decoder.width());
     let h = u32::from(decoder.height());
     if w == 0 || h == 0 {
-        return Ok(());
+        return Ok(0);
     }
 
     let mut canvas = vec![0u8; (w as usize) * (h as usize) * 4];
     let mut count = 0usize;
+    let mut total_ms = 0u64;
+    let mut consumer_alive = true;
 
     while let Some(frame) = decoder
         .read_next_frame()
         .map_err(|e| PlatformError::Backend(format!("failed to decode GIF frame: {e}")))?
     {
+        let delay_ms = (u64::from(frame.delay) * 10).max(20);
+        total_ms = total_ms.saturating_add(delay_ms);
+
+        if !consumer_alive || count >= max_frames {
+            continue;
+        }
         let fw = usize::from(frame.width);
         let fh = usize::from(frame.height);
         let fl = usize::from(frame.left);
@@ -633,18 +645,17 @@ fn decode_gif_preview_stream(
                 }
             }
         }
-        let delay_ms = (u64::from(frame.delay) * 10).max(50);
         let keep_going = on_frame(PreviewFrame {
             size: PhysicalSize::new(w, h),
             rgba: canvas.clone(),
-            delay_ms,
+            delay_ms: delay_ms.max(50),
         });
         count += 1;
-        if !keep_going || count >= max_frames {
-            break;
+        if !keep_going {
+            consumer_alive = false;
         }
     }
-    Ok(())
+    Ok(total_ms)
 }
 
 fn decode_mp4_preview_stream(
@@ -652,7 +663,7 @@ fn decode_mp4_preview_stream(
     max_width: u32,
     max_frames: usize,
     on_frame: &mut dyn FnMut(PreviewFrame) -> bool,
-) -> Result<(), PlatformError> {
+) -> Result<u64, PlatformError> {
     let ns_path = NSString::from_str(&path.to_string_lossy());
     let url = NSURL::fileURLWithPath(&ns_path);
     let max_dim = f64::from(max_width.max(320));
@@ -722,7 +733,7 @@ fn decode_mp4_preview_stream(
                 }
             }
         }
-        Ok(())
+        Ok((duration_secs * 1_000.0).round().max(1.0) as u64)
     }
 }
 
@@ -765,76 +776,93 @@ fn trim_mp4(
     };
     use objc2_core_media::{CMTime, CMTimeFlags, CMTimeRange};
 
-    if dst_path.exists() {
-        let _ = std::fs::remove_file(dst_path);
-    }
-
     let src_ns = NSString::from_str(&src_path.to_string_lossy());
     let src_url = NSURL::fileURLWithPath(&src_ns);
     let dst_ns = NSString::from_str(&dst_path.to_string_lossy());
     let dst_url = NSURL::fileURLWithPath(&dst_ns);
 
-    // SAFETY: Standard AVFoundation `AVURLAsset` and `AVAssetExportSession`
-    // usage on a background thread; completion block signals via `sync_channel`.
-    unsafe {
-        let asset = AVURLAsset::URLAssetWithURL_options(&src_url, None);
-        let asset_ref: &AVAsset = &asset;
+    let start = CMTime {
+        value: (start_ms as i64) * 600 / 1000,
+        timescale: 600,
+        flags: CMTimeFlags::Valid,
+        epoch: 0,
+    };
+    let duration = CMTime {
+        value: ((end_ms - start_ms) as i64) * 600 / 1000,
+        timescale: 600,
+        flags: CMTimeFlags::Valid,
+        epoch: 0,
+    };
+    let range = CMTimeRange { start, duration };
 
-        let session = AVAssetExportSession::exportSessionWithAsset_presetName(
-            asset_ref,
-            AVAssetExportPresetPassthrough,
-        )
-        .or_else(|| {
-            AVAssetExportSession::exportSessionWithAsset_presetName(
-                asset_ref,
-                AVAssetExportPresetHighestQuality,
-            )
-        })
-        .ok_or_else(|| {
-            PlatformError::Backend("failed to create AVAssetExportSession for MP4 trim".into())
-        })?;
+    let run_export = |asset_ref: &AVAsset, preset: &NSString| -> Result<(), PlatformError> {
+        if dst_path.exists() {
+            let _ = std::fs::remove_file(dst_path);
+        }
+        // SAFETY: Standard AVFoundation `AVAssetExportSession` usage on a
+        // background thread; completion block signals via `sync_channel`.
+        unsafe {
+            let session =
+                AVAssetExportSession::exportSessionWithAsset_presetName(asset_ref, preset)
+                    .ok_or_else(|| {
+                        PlatformError::Backend(
+                            "failed to create AVAssetExportSession for MP4 trim".into(),
+                        )
+                    })?;
 
-        session.setOutputURL(Some(&dst_url));
-        session.setOutputFileType(AVFileTypeMPEG4);
-        session.setShouldOptimizeForNetworkUse(true);
+            session.setOutputURL(Some(&dst_url));
+            session.setOutputFileType(AVFileTypeMPEG4);
+            session.setShouldOptimizeForNetworkUse(true);
+            session.setTimeRange(range);
 
-        let start = CMTime {
-            value: (start_ms as i64) * 600 / 1000,
-            timescale: 600,
-            flags: CMTimeFlags::Valid,
-            epoch: 0,
-        };
-        let duration = CMTime {
-            value: ((end_ms - start_ms) as i64) * 600 / 1000,
-            timescale: 600,
-            flags: CMTimeFlags::Valid,
-            epoch: 0,
-        };
-        session.setTimeRange(CMTimeRange { start, duration });
+            let (tx, rx) = mpsc::sync_channel::<()>(1);
+            let tx_slot = Mutex::new(Some(tx));
+            let block = RcBlock::new(move || {
+                if let Ok(mut guard) = tx_slot.lock()
+                    && let Some(sender) = guard.take()
+                {
+                    let _ = sender.send(());
+                }
+            });
+            #[allow(deprecated)]
+            session.exportAsynchronouslyWithCompletionHandler(&block);
 
-        let (tx, rx) = mpsc::sync_channel::<()>(1);
-        let tx_slot = Mutex::new(Some(tx));
-        let block = RcBlock::new(move || {
-            if let Ok(mut guard) = tx_slot.lock()
-                && let Some(sender) = guard.take()
-            {
-                let _ = sender.send(());
+            rx.recv_timeout(Duration::from_secs(60))
+                .map_err(|_| PlatformError::Backend("MP4 trim export timed out".into()))?;
+
+            let status = session.status();
+            if status == AVAssetExportSessionStatus::Completed {
+                Ok(())
+            } else {
+                let reason = session
+                    .error()
+                    .map_or_else(|| format!("status {:?}", status), |e| e.to_string());
+                Err(PlatformError::Backend(format!("MP4 trim failed: {reason}")))
             }
-        });
-        #[allow(deprecated)]
-        session.exportAsynchronouslyWithCompletionHandler(&block);
+        }
+    };
 
-        rx.recv_timeout(Duration::from_secs(60))
-            .map_err(|_| PlatformError::Backend("MP4 trim export timed out".into()))?;
+    // SAFETY: `AVURLAsset` creation is safe on a background thread.
+    let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&src_url, None) };
+    let asset_ref: &AVAsset = &asset;
 
-        let status = session.status();
-        if status == AVAssetExportSessionStatus::Completed {
-            Ok(())
-        } else {
-            let reason = session
-                .error()
-                .map_or_else(|| format!("status {:?}", status), |e| e.to_string());
-            Err(PlatformError::Backend(format!("MP4 trim failed: {reason}")))
+    // Try fast lossless Passthrough first; if async export fails at runtime,
+    // fall back to hardware-accelerated re-encoding (`HighestQuality`).
+    // SAFETY: `AVAssetExportPreset*` are immutable AVFoundation string constants.
+    let (passthrough, highest) = unsafe {
+        (
+            AVAssetExportPresetPassthrough,
+            AVAssetExportPresetHighestQuality,
+        )
+    };
+    match run_export(asset_ref, passthrough) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            tracing::warn!(
+                error = %first_err,
+                "MP4 passthrough trim failed; falling back to HighestQuality re-encode"
+            );
+            run_export(asset_ref, highest)
         }
     }
 }
@@ -913,33 +941,45 @@ fn trim_gif(
         .map_err(|e| PlatformError::Backend(format!("failed to set GIF repeat: {e}")))?;
 
     let mut prev_full: Option<Vec<u8>> = None;
+    let mut pending: Option<gif::Frame<'static>> = None;
     for (mut rgba, delay_cs) in kept {
         if let Some(ref prev) = prev_full {
             let Some(mut patch) =
                 compute_gif_delta_patch(prev, &rgba, u32::from(w), u32::from(h), 4)
             else {
+                // Static frame: merge its duration into the pending frame so
+                // trimmed GIFs never speed up across unchanged regions.
+                if let Some(p) = pending.as_mut() {
+                    p.delay = p.delay.saturating_add(delay_cs).min(6_000);
+                }
                 continue;
             };
+            if let Some(prev_out) = pending.take() {
+                encoder.write_frame(&prev_out).map_err(|e| {
+                    PlatformError::Backend(format!("failed to write trimmed GIF: {e}"))
+                })?;
+            }
             let mut gframe =
                 gif::Frame::from_rgba_speed(patch.width, patch.height, &mut patch.rgba, 10);
             gframe.left = patch.left;
             gframe.top = patch.top;
             gframe.delay = delay_cs;
             gframe.dispose = gif::DisposalMethod::Keep;
-            encoder
-                .write_frame(&gframe)
-                .map_err(|e| PlatformError::Backend(format!("failed to write trimmed GIF: {e}")))?;
+            pending = Some(gframe);
             prev_full = Some(rgba);
         } else {
             let snapshot = rgba.clone();
             let mut gframe = gif::Frame::from_rgba_speed(w, h, &mut rgba, 10);
             gframe.delay = delay_cs;
             gframe.dispose = gif::DisposalMethod::Keep;
-            encoder
-                .write_frame(&gframe)
-                .map_err(|e| PlatformError::Backend(format!("failed to write trimmed GIF: {e}")))?;
+            pending = Some(gframe);
             prev_full = Some(snapshot);
         }
+    }
+    if let Some(last_frame) = pending {
+        encoder
+            .write_frame(&last_frame)
+            .map_err(|e| PlatformError::Backend(format!("failed to write trimmed GIF: {e}")))?;
     }
     Ok(())
 }
@@ -991,11 +1031,49 @@ mod tests {
             }
         }
 
-        // Trim middle window [500ms, 1500ms] -> should keep frames 1 and 2 (2 frames).
+        // Trim middle window [500ms, 1500ms] -> should keep frames 1 and 2 (2 frames, 1000ms).
         trim_recording(&src, &dst, RecordingFormat::Gif, 500, 1500).expect("trim gif");
-        let frames = load_recording_preview_frames(&dst, 960, 16).expect("decode trimmed gif");
-        assert_eq!(frames.len(), 2);
-        assert_eq!(frames[0].size, PhysicalSize::new(8, 8));
+        let mut decoded_frames = Vec::new();
+        let total_ms = load_recording_preview_stream(&dst, 960, 16, |f| {
+            decoded_frames.push(f);
+            true
+        })
+        .expect("decode trimmed gif");
+        assert_eq!(decoded_frames.len(), 2);
+        assert_eq!(decoded_frames[0].size, PhysicalSize::new(8, 8));
+        assert_eq!(total_ms, 1_000);
+
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&dst);
+    }
+
+    #[test]
+    fn gif_trim_preserves_static_frame_duration() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let src = dir.join(format!("captr-test-static-src-{pid}.gif"));
+        let dst = dir.join(format!("captr-test-static-dst-{pid}.gif"));
+
+        // Write 3 identical frames of 400ms (40cs) each -> total 1200ms.
+        {
+            let file = File::create(&src).expect("create static gif");
+            let mut enc = gif::Encoder::new(file, 8, 8, &[]).expect("gif encoder");
+            for _ in 0..3 {
+                let mut rgba = vec![80u8; 8 * 8 * 4];
+                for px in rgba.as_chunks_mut::<4>().0 {
+                    px[3] = 255;
+                }
+                let mut f = gif::Frame::from_rgba_speed(8, 8, &mut rgba, 10);
+                f.delay = 40;
+                f.dispose = gif::DisposalMethod::Keep;
+                enc.write_frame(&f).expect("write frame");
+            }
+        }
+
+        trim_recording(&src, &dst, RecordingFormat::Gif, 0, 1200).expect("trim static gif");
+        let total_ms = load_recording_preview_stream(&dst, 960, 16, |_| true)
+            .expect("decode trimmed static gif");
+        assert_eq!(total_ms, 1_200);
 
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&dst);

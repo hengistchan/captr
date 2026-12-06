@@ -26,7 +26,9 @@ use raw_window_handle::HasWindowHandle;
 use tracing_subscriber::EnvFilter;
 
 use captr_app::i18n::resolve_language;
-use captr_app::overlay::canvas::build_render_image_owned_bgra;
+use captr_app::overlay::canvas::{
+    MAX_GPU_ATLAS_DIM, build_render_image_bounded_bgra, build_render_image_owned_bgra,
+};
 use captr_app::overlay::registry::OverlayWindowRegistry;
 use captr_app::overlay::{CaptureOverlayView, OverlayMode};
 use captr_app::pin::registry::PinWindowRegistry;
@@ -247,9 +249,11 @@ fn start_capture_session(
                     .map(|frame| {
                         let display = frame.display;
                         let phys_size = frame.size;
-                        let render_image =
-                            build_render_image_owned_bgra(frame.into_bgra(), phys_size);
-                        (display, phys_size, render_image)
+                        let bgra = frame.into_bgra();
+                        let display_backdrop =
+                            build_render_image_bounded_bgra(&bgra, phys_size, MAX_GPU_ATLAS_DIM);
+                        let render_image = build_render_image_owned_bgra(bgra, phys_size);
+                        (display, phys_size, render_image, display_backdrop)
                     })
                     .collect();
                 let prepare_img_ms = wrap_started.elapsed().as_millis();
@@ -284,7 +288,7 @@ fn start_capture_session(
         let mut pending_native_configs = Vec::with_capacity(display_count);
         let mut pruned_raw_handles = Vec::new();
         cx.update(|cx| {
-            for (display, phys_size, render_image) in prepared_frames {
+            for (display, phys_size, render_image, display_backdrop) in prepared_frames {
                 let display_id = display.id;
                 let display_bounds = display.bounds;
                 let make_key = display.is_primary;
@@ -293,6 +297,7 @@ fn start_capture_session(
                     display,
                     phys_size,
                     &render_image,
+                    display_backdrop.as_ref(),
                     &window_snapshot,
                     mode,
                     cx,
@@ -354,6 +359,7 @@ fn start_capture_session(
                             window,
                             cx,
                         );
+                        v.set_display_backdrop(display_backdrop);
                         v.set_mode(mode, cx);
                         v
                     });
