@@ -1,8 +1,8 @@
 //! Cross-platform OS capability traits and DTOs.
 
 use captr_core::annotation::AnnotationShape;
-use captr_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalSize};
-use captr_core::image::{PixelFormat, RgbaImageData, swap_red_blue_in_place};
+use captr_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalRect, PhysicalSize};
+use captr_core::image::{PixelFormat, RgbaImageData, crop_to_rgba, swap_red_blue_in_place};
 use captr_core::settings::{CaptureHotkeyPreset, ResolvedLanguage};
 use captr_core::window::WindowSnapshot;
 use raw_window_handle::RawWindowHandle;
@@ -69,6 +69,23 @@ pub trait ScreenCapturer: Send + Sync {
     /// Captures all active displays synchronously or via blocking bridge before
     /// overlay windows are displayed.
     fn capture_all_displays(&self) -> Result<Vec<CapturedFrame>, PlatformError>;
+
+    /// Captures a single display's live region cropped to `phys_rect` in RGBA8.
+    ///
+    /// Used by Scroll Capture to sample incremental frames while the user scrolls.
+    fn capture_display_region(
+        &self,
+        display_id: u32,
+        phys_rect: PhysicalRect,
+    ) -> Result<RgbaImageData, PlatformError> {
+        let frames = self.capture_all_displays()?;
+        let frame = frames
+            .into_iter()
+            .find(|f| f.display.id == display_id)
+            .ok_or_else(|| PlatformError::Backend(format!("display {display_id} not found")))?;
+        crop_to_rgba(&frame.pixels, frame.size, frame.format, phys_rect)
+            .ok_or_else(|| PlatformError::Backend("scroll capture region was empty".to_string()))
+    }
 }
 
 /// Snapshots Z-ordered desktop window geometry at capture trigger time.
@@ -186,6 +203,11 @@ pub enum OverlayWindowMode {
         opacity: f64,
         /// Whether the pin window should become key.
         make_key: bool,
+    },
+    /// Borderless, click-through floating guide frame for Scroll Capture.
+    ScrollGuide {
+        /// Exact global logical bounds of the guide border window.
+        bounds: LogicalRect,
     },
 }
 

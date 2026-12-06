@@ -37,7 +37,7 @@ impl WindowOverlayExt for MacWindowOverlayExt {
 
         let clear = NSColor::clearColor();
         let desired_mask = match mode {
-            OverlayWindowMode::CaptureOverlay { .. } => {
+            OverlayWindowMode::CaptureOverlay { .. } | OverlayWindowMode::ScrollGuide { .. } => {
                 // Preserve `NonactivatingPanel` on GPUI's `NSPanel` so interacting with
                 // the capture overlay never activates Captr or steals Space/app focus
                 // from underlying apps on other monitors.
@@ -154,6 +154,29 @@ impl WindowOverlayExt for MacWindowOverlayExt {
                 } else {
                     window.orderFrontRegardless();
                 }
+            }
+            OverlayWindowMode::ScrollGuide { bounds } => {
+                window.setHasShadow(false);
+                window.setHidesOnDeactivate(false);
+                window.setAnimationBehavior(NSWindowAnimationBehavior::None);
+                window.setLevel(NSFloatingWindowLevel);
+                window.setCollectionBehavior(
+                    NSWindowCollectionBehavior::CanJoinAllSpaces
+                        | NSWindowCollectionBehavior::FullScreenAuxiliary,
+                );
+                window.setAlphaValue(1.0);
+                window.setIgnoresMouseEvents(true);
+                let screens = NSScreen::screens(mtm);
+                if let Some(primary) = screens.firstObject() {
+                    let primary_height = primary.frame().size.height;
+                    let appkit_rect = top_left_rect_to_appkit(bounds, primary_height);
+                    let ns_frame = NSRect::new(
+                        NSPoint::new(appkit_rect.x, appkit_rect.y),
+                        NSSize::new(appkit_rect.width, appkit_rect.height),
+                    );
+                    window.setFrame_display(ns_frame, true);
+                }
+                window.orderFrontRegardless();
             }
         }
 

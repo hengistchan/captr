@@ -1,0 +1,240 @@
+//! Pure-Rust incremental vertical scroll-capture frame aligner and stitcher.
+
+use crate::coords::PhysicalSize;
+use crate::image::RgbaImageData;
+
+/// Result of attempting to stitch a newly captured frame onto a [`ScrollStitcher`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollAppendOutcome {
+    /// New rows were aligned and appended to the stitched image.
+    Stitched {
+        /// Newly appended physical pixel rows.
+        added_rows: u32,
+        /// Updated total stitched height in physical pixels.
+        total_height: u32,
+    },
+    /// Frame was identical to the previous frame (no scroll occurred).
+    NoScroll,
+    /// Frame did not match any valid overlap or had incompatible dimensions.
+    Mismatch,
+}
+
+/// Incrementally stitches overlapping vertical scroll frames into one tall [`RgbaImageData`].
+#[derive(Debug, Clone)]
+pub struct ScrollStitcher {
+    width: u32,
+    frame_height: u32,
+    total_height: u32,
+    rgba: Vec<u8>,
+    last_frame: Vec<u8>,
+    frame_count: usize,
+}
+
+impl ScrollStitcher {
+    /// Initializes a stitcher with the initial `first_frame`.
+    #[must_use]
+    pub fn new(first_frame: &RgbaImageData) -> Self {
+        Self {
+            width: first_frame.size.width,
+            frame_height: first_frame.size.height,
+            total_height: first_frame.size.height,
+            rgba: first_frame.rgba.clone(),
+            last_frame: first_frame.rgba.clone(),
+            frame_count: 1,
+        }
+    }
+
+    /// Returns the number of stitched frames so far (including the initial frame).
+    #[must_use]
+    pub const fn frame_count(&self) -> usize {
+        self.frame_count
+    }
+
+    /// Returns the current total stitched dimensions in physical pixels.
+    #[must_use]
+    pub const fn size(&self) -> PhysicalSize {
+        PhysicalSize::new(self.width, self.total_height)
+    }
+
+    /// Returns a cloned [`RgbaImageData`] of the stitched result so far.
+    #[must_use]
+    pub fn to_image(&self) -> RgbaImageData {
+        RgbaImageData {
+            size: self.size(),
+            rgba: self.rgba.clone(),
+        }
+    }
+
+    /// Consumes the stitcher and returns the final [`RgbaImageData`].
+    #[must_use]
+    pub fn into_image(self) -> RgbaImageData {
+        RgbaImageData {
+            size: self.size(),
+            rgba: self.rgba,
+        }
+    }
+
+    /// Attempts to align `next` vertically below the previous frame and append
+    /// only the newly revealed bottom rows.
+    pub fn append_frame(&mut self, next: &RgbaImageData) -> ScrollAppendOutcome {
+        if next.size.width != self.width
+            || next.size.height != self.frame_height
+            || self.width == 0
+            || self.frame_height < 16
+        {
+            return ScrollAppendOutcome::Mismatch;
+        }
+
+        // Fast check: identical frame means user hasn't scrolled yet.
+        if row_band_mad(
+            &self.last_frame,
+            &next.rgba,
+            self.width,
+            self.frame_height,
+            0,
+        ) < 1.0
+        {
+            return ScrollAppendOutcome::NoScroll;
+        }
+
+        let max_dy = (self.frame_height * 4) / 5;
+        let min_dy = 4.min(max_dy);
+        let mut best_dy = 0_u32;
+        let mut best_mad = f64::INFINITY;
+
+        for dy in min_dy..=max_dy {
+            let mad = row_band_mad(
+                &self.last_frame,
+                &next.rgba,
+                self.width,
+                self.frame_height,
+                dy,
+            );
+            if mad < best_mad {
+                best_mad = mad;
+                best_dy = dy;
+            }
+        }
+
+        if best_dy == 0 || best_mad > 18.0 {
+            return ScrollAppendOutcome::Mismatch;
+        }
+
+        let row_bytes = self.width as usize * 4;
+        let src_start = (self.frame_height - best_dy) as usize * row_bytes;
+        self.rgba.extend_from_slice(&next.rgba[src_start..]);
+        self.total_height += best_dy;
+        self.last_frame.clone_from(&next.rgba);
+        self.frame_count += 1;
+
+        ScrollAppendOutcome::Stitched {
+            added_rows: best_dy,
+            total_height: self.total_height,
+        }
+    }
+}
+
+/// Computes the mean absolute channel difference between `prev[y + dy]` and
+/// `next[y]` across the interior overlap band (skipping 12% top/bottom margins
+/// so sticky headers/footers do not confuse alignment).
+fn row_band_mad(prev: &[u8], next: &[u8], width: u32, frame_h: u32, dy: u32) -> f64 {
+    let overlap_h = frame_h.saturating_sub(dy);
+    if overlap_h < 8 {
+        return f64::INFINITY;
+    }
+    let margin = (frame_h / 8).max(1);
+    let y_start = margin;
+    let y_end = overlap_h.saturating_sub(margin);
+    if y_end <= y_start {
+        return f64::INFINITY;
+    }
+
+    let stride_px = (width / 20).max(1) as usize;
+    let row_step = ((y_end - y_start) / 24).max(1);
+    let row_bytes = width as usize * 4;
+    let mut sum = 0_u64;
+    let mut count = 0_u64;
+
+    let mut y = y_start;
+    while y < y_end {
+        let prev_row = (y + dy) as usize * row_bytes;
+        let next_row = y as usize * row_bytes;
+        let mut x = 0_usize;
+        while x < width as usize {
+            let p_idx = prev_row + x * 4;
+            let n_idx = next_row + x * 4;
+            sum += u64::from(prev[p_idx].abs_diff(next[n_idx]));
+            sum += u64::from(prev[p_idx + 1].abs_diff(next[n_idx + 1]));
+            sum += u64::from(prev[p_idx + 2].abs_diff(next[n_idx + 2]));
+            count += 3;
+            x += stride_px;
+        }
+        y += row_step;
+    }
+
+    if count == 0 {
+        f64::INFINITY
+    } else {
+        sum as f64 / count as f64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_tall_page(w: u32, h: u32) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(w as usize * h as usize * 4);
+        for y in 0..h {
+            // Unique non-repeating pattern per row so alignment is unambiguous.
+            let r = ((y * 7) % 251) as u8;
+            let g = ((y * 13 + 40) % 251) as u8;
+            let b = ((y * 19 + 90) % 251) as u8;
+            for x in 0..w {
+                let dx = (x % 17) as u8;
+                buf.extend_from_slice(&[r.wrapping_add(dx), g, b, 255]);
+            }
+        }
+        buf
+    }
+
+    fn slice_frame(tall: &[u8], w: u32, y_offset: u32, frame_h: u32) -> RgbaImageData {
+        let row_bytes = w as usize * 4;
+        let start = y_offset as usize * row_bytes;
+        let end = start + frame_h as usize * row_bytes;
+        RgbaImageData {
+            size: PhysicalSize::new(w, frame_h),
+            rgba: tall[start..end].to_vec(),
+        }
+    }
+
+    #[test]
+    fn scroll_stitcher_aligns_overlapping_frames_and_rejects_duplicates() {
+        let tall = synthetic_tall_page(80, 260);
+        let f0 = slice_frame(&tall, 80, 0, 120);
+        let f1 = slice_frame(&tall, 80, 50, 120);
+        let f2 = slice_frame(&tall, 80, 110, 120);
+
+        let mut stitcher = ScrollStitcher::new(&f0);
+        assert_eq!(stitcher.append_frame(&f0), ScrollAppendOutcome::NoScroll);
+        assert_eq!(
+            stitcher.append_frame(&f1),
+            ScrollAppendOutcome::Stitched {
+                added_rows: 50,
+                total_height: 170,
+            }
+        );
+        assert_eq!(
+            stitcher.append_frame(&f2),
+            ScrollAppendOutcome::Stitched {
+                added_rows: 60,
+                total_height: 230,
+            }
+        );
+        assert_eq!(stitcher.frame_count(), 3);
+
+        let stitched = stitcher.into_image();
+        assert_eq!(stitched.size, PhysicalSize::new(80, 230));
+        assert_eq!(stitched.rgba, tall[..(230 * 80 * 4)]);
+    }
+}

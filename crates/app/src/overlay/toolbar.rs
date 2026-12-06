@@ -385,6 +385,19 @@ pub fn render_inline_toolbar(
             cx.listener(|this, _, _, cx| this.toggle_beautify(cx)),
         ))
         .child(toolbar_icon_btn(
+            "action-scroll",
+            "icons/chevrons-down.svg",
+            false,
+            true,
+            active_tip("action-scroll", t.tip_scroll),
+            primary_tip_below,
+            theme,
+            cx.listener(|this, hovered, _, cx| {
+                this.on_toolbar_btn_hover("action-scroll", *hovered, cx);
+            }),
+            cx.listener(|this, _, _, cx| this.start_scroll_capture(cx)),
+        ))
+        .child(toolbar_icon_btn(
             "action-pin",
             "icons/pin.svg",
             false,
@@ -694,14 +707,34 @@ pub fn render_inline_toolbar(
                 cx.listener(move |this, _, _, cx| this.set_beautify_padding(pad_val, cx)),
             ));
         }
-        pill = pill.child(toolbar_divider(theme)).child(toolbar_text_btn(
-            "beautify-shadow",
-            t.tb_beautify_shadow,
-            beautify.shadow,
-            true,
-            theme,
-            cx.listener(|this, _, _, cx| this.toggle_beautify_shadow(cx)),
-        ));
+        let radius_label = match beautify.corner_radius {
+            0 => "R0",
+            20 => "R20",
+            _ => "R12",
+        };
+        pill = pill
+            .child(toolbar_divider(theme))
+            .child(toolbar_spotlight_dim_btn(
+                "beautify-radius",
+                radius_label,
+                beautify.corner_radius > 0,
+                active_tip("beautify-radius", t.tip_beautify_radius),
+                secondary_tip_below,
+                theme,
+                cx.listener(|this, hovered, _, cx| {
+                    this.on_toolbar_btn_hover("beautify-radius", *hovered, cx);
+                }),
+                cx.listener(|this, _, _, cx| this.cycle_beautify_radius(cx)),
+            ))
+            .child(toolbar_divider(theme))
+            .child(toolbar_text_btn(
+                "beautify-shadow",
+                t.tb_beautify_shadow,
+                beautify.shadow,
+                true,
+                theme,
+                cx.listener(|this, _, _, cx| this.toggle_beautify_shadow(cx)),
+            ));
         Some(pill.with_animation(
             "captr-beautify-subbar-anim",
             fast_out_animation(motion::SUBBAR_ENTER_MS),
@@ -824,6 +857,7 @@ fn estimate_primary_toolbar_width(
         DIVIDER_OUTER_WIDTH,
         estimate_icon_label_btn_width(ocr_label),
         icon, // beautify
+        icon, // scroll
         icon, // pin
         icon, // save
         estimate_icon_label_btn_width(copy_label),
@@ -886,6 +920,8 @@ fn estimate_beautify_subbar_width(shadow_label: &str) -> f64 {
         dot,
         dot,
         dot,
+        DIVIDER_OUTER_WIDTH,
+        estimate_text_btn_width("R12"),
         DIVIDER_OUTER_WIDTH,
         estimate_text_btn_width(shadow_label),
     ])

@@ -27,7 +27,9 @@ use captr_core::annotation::{
     MosaicDrawMode, MosaicStyle, ShapeFillMode, composite_annotations, compute_loupe_layout,
     contrasting_ink,
 };
-use captr_core::beautify::{BeautifyConfig, BeautifyPreset, apply_beautify};
+use captr_core::beautify::{
+    BEAUTIFY_RADIUS_PRESETS, BeautifyConfig, BeautifyPreset, apply_beautify,
+};
 use captr_core::capture::{CapturePhase, CaptureSessionState, HANDLE_HIT_RADIUS};
 use captr_core::coords::{
     DisplayInfo, LogicalPoint, LogicalRect, LogicalSize, PhysicalPoint, PhysicalSize,
@@ -58,6 +60,7 @@ use self::toolbar::render_inline_toolbar;
 use crate::i18n::{fmt_copied_hex, fmt_copied_text, fmt_ocr_ready, resolve_language, strings};
 use crate::pin::registry::PinWindowRegistry;
 use crate::pin::spawn_smart_pin;
+use crate::scroll::{compute_scroll_hud_bounds, spawn_scroll_hud};
 use crate::settings::SharedSettings;
 use crate::tokens::{SurfaceTheme, floating_capsule_shadow_for};
 
@@ -812,6 +815,70 @@ impl CaptureOverlayView {
         self.beautify.shadow = !self.beautify.shadow;
         self.persist_beautify();
         cx.notify();
+    }
+
+    pub(super) fn cycle_beautify_radius(&mut self, cx: &mut Context<Self>) {
+        let next = match BEAUTIFY_RADIUS_PRESETS
+            .iter()
+            .position(|&r| r == self.beautify.corner_radius)
+        {
+            Some(idx) => BEAUTIFY_RADIUS_PRESETS[(idx + 1) % BEAUTIFY_RADIUS_PRESETS.len()],
+            None => BEAUTIFY_RADIUS_PRESETS[1],
+        };
+        self.beautify.corner_radius = next;
+        self.persist_beautify();
+        cx.notify();
+    }
+
+    pub(super) fn start_scroll_capture(&mut self, cx: &mut Context<Self>) {
+        self.commit_active_text_edit();
+        let Some(sel) = self.session.selection() else {
+            return;
+        };
+        let Some(phys_rect) = self.session.selection_physical_rect() else {
+            return;
+        };
+        let Some(source_image) = self.render_image.clone() else {
+            return;
+        };
+        let Some(bgra) = source_image.as_bytes(0) else {
+            return;
+        };
+        let Some(first_frame) = crop_to_rgba(bgra, self.frame_size, PixelFormat::Bgra8, phys_rect)
+        else {
+            return;
+        };
+
+        let sel_rect = sel.rect();
+        let display_id = self.display.id;
+        let scale_factor = self.display.scale_factor;
+        let global_origin = LogicalPoint::new(
+            self.display.bounds.x + sel_rect.x,
+            self.display.bounds.y + sel_rect.y,
+        );
+        let hud_bounds = compute_scroll_hud_bounds(self.display.bounds, sel_rect);
+        let services = self.services.clone();
+        let pin_registry = self.pin_registry.clone();
+        let settings = self.settings.clone();
+        let lang = self.session_lang;
+
+        self.close_session(cx);
+        cx.spawn(async move |_, cx| {
+            spawn_scroll_hud(
+                first_frame,
+                display_id,
+                phys_rect,
+                scale_factor,
+                global_origin,
+                hud_bounds,
+                services,
+                pin_registry,
+                settings,
+                lang,
+                cx,
+            );
+        })
+        .detach();
     }
 
     pub(super) fn undo(&mut self, cx: &mut Context<Self>) {
@@ -1757,6 +1824,9 @@ impl CaptureOverlayView {
             "b" if !cmd && self.session.phase() == CapturePhase::Selected => {
                 self.toggle_beautify(cx);
             }
+            "g" if !cmd && self.session.phase() == CapturePhase::Selected => {
+                self.start_scroll_capture(cx);
+            }
             "n" if !cmd && self.session.phase() == CapturePhase::Selected => {
                 self.toggle_tool(AnnotationTool::Numbered, cx);
             }
@@ -2203,7 +2273,28 @@ impl Render for CaptureOverlayView {
                 if !all_shapes.is_empty() {
                     paint_annotations(bounds, &all_shapes, window);
                 }
-                paint_dimmed_mask_and_guides(bounds, highlight, is_selected, show_handles, window);
+                let mask_highlight = if is_selected && beautify_for_canvas.enabled {
+                    highlight.map(|r| {
+                        let pad = f64::from(beautify_for_canvas.padding);
+                        let x = (r.x - pad).max(0.0);
+                        let y = (r.y - pad).max(0.0);
+                        LogicalRect::new(
+                            x,
+                            y,
+                            (r.max_x() + pad).min(display_size.width) - x,
+                            (r.max_y() + pad).min(display_size.height) - y,
+                        )
+                    })
+                } else {
+                    highlight
+                };
+                paint_dimmed_mask_and_guides(
+                    bounds,
+                    mask_highlight,
+                    is_selected,
+                    show_handles && !beautify_for_canvas.enabled,
+                    window,
+                );
                 if is_selected && let Some(sel_rect) = highlight {
                     paint_beautify_frame(bounds, sel_rect, &beautify_for_canvas, window);
                 }
@@ -2394,14 +2485,25 @@ impl Render for CaptureOverlayView {
         if let Some(rect) = highlight
             && !rect.is_empty()
         {
+            let badge_rect = if is_selected && self.beautify.enabled {
+                let pad = f64::from(self.beautify.padding);
+                LogicalRect::new(
+                    (rect.x - pad).max(0.0),
+                    (rect.y - pad).max(0.0),
+                    rect.width + pad * 2.0,
+                    rect.height + pad * 2.0,
+                )
+            } else {
+                rect
+            };
             let phys_w = (rect.width * self.display.scale_factor).round() as u32;
             let phys_h = (rect.height * self.display.scale_factor).round() as u32;
-            let badge_y = if rect.y >= 36.0 {
-                rect.y as f32 - 32.0
+            let badge_y = if badge_rect.y >= 36.0 {
+                badge_rect.y as f32 - 32.0
             } else {
-                rect.y as f32 + 10.0
+                badge_rect.y as f32 + 10.0
             };
-            let badge_x = (rect.x as f32).clamp(8.0, (display_w - 130.0).max(8.0));
+            let badge_x = (badge_rect.x as f32).clamp(8.0, (display_w - 130.0).max(8.0));
 
             root = root.child(
                 div()
@@ -2510,8 +2612,22 @@ impl Render for CaptureOverlayView {
             } else {
                 self.style
             };
+            let toolbar_anchor = if self.beautify.enabled {
+                let pad = f64::from(self.beautify.padding);
+                let r = sel.rect();
+                let x = (r.x - pad).max(0.0);
+                let y = (r.y - pad).max(0.0);
+                LogicalRect::new(
+                    x,
+                    y,
+                    (r.max_x() + pad).min(display_size.width) - x,
+                    (r.max_y() + pad).min(display_size.height) - y,
+                )
+            } else {
+                sel.rect()
+            };
             root = root.child(render_inline_toolbar(
-                sel.rect(),
+                toolbar_anchor,
                 display_size,
                 self.active_tool,
                 selected_shape_tool,
@@ -2609,7 +2725,7 @@ fn resize_handle_cursor(handle: ResizeHandle) -> CursorStyle {
     }
 }
 
-fn default_save_path(settings: &SharedSettings) -> PathBuf {
+pub(crate) fn default_save_path(settings: &SharedSettings) -> PathBuf {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())

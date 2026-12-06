@@ -114,6 +114,9 @@ impl Default for BeautifyConfig {
 /// Padding presets in logical points (`Compact`, `Standard`, `Spacious`).
 pub const BEAUTIFY_PADDING_PRESETS: [u32; 3] = [24, 40, 64];
 
+/// Corner-radius presets in logical points (`Sharp`, `Rounded`, `Soft`).
+pub const BEAUTIFY_RADIUS_PRESETS: [u32; 3] = [0, 12, 20];
+
 /// Composites `image` onto a beautified canvas with backdrop, padding,
 /// analytical SDF rounded corners, and soft drop shadow.
 #[must_use]

@@ -1,0 +1,472 @@
+//! Floating Scroll Capture HUD window that samples incremental frames from
+//! the underlying scrolling app and stitches them via `captr_core::scroll`.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use captr_core::coords::{LogicalPoint, LogicalRect, PhysicalRect};
+use captr_core::image::RgbaImageData;
+use captr_core::scroll::{ScrollAppendOutcome, ScrollStitcher};
+use captr_core::settings::ResolvedLanguage;
+use captr_platform::{OverlayWindowMode, PlatformServices, save_rgba_as_png};
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext, AsyncApp, Context, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
+    StatefulInteractiveElement, Styled, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowKind, WindowOptions, div, point, px, rgba, size, svg,
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+use crate::i18n::strings;
+use crate::overlay::canvas::build_render_image;
+use crate::overlay::default_save_path;
+use crate::pin::registry::PinWindowRegistry;
+use crate::pin::spawn_smart_pin;
+use crate::settings::SharedSettings;
+use crate::tokens::{SurfaceTheme, floating_capsule_shadow_for, metrics};
+
+const SCROLL_POLL_INTERVAL_MS: u64 = 180;
+const HUD_WIDTH: f64 = 380.0;
+const HUD_HEIGHT: f64 = 42.0;
+
+/// Floating borderless Scroll Capture control HUD.
+pub struct ScrollHudView {
+    stitcher: ScrollStitcher,
+    display_id: u32,
+    phys_rect: PhysicalRect,
+    scale_factor: f64,
+    global_origin: LogicalPoint,
+    services: PlatformServices,
+    pin_registry: PinWindowRegistry,
+    settings: SharedSettings,
+    lang: ResolvedLanguage,
+    surface_theme: SurfaceTheme,
+    focus_handle: FocusHandle,
+    guide_window: Option<AnyWindowHandle>,
+    active: bool,
+}
+
+struct ScrollGuideView;
+
+impl Render for ScrollGuideView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .border_2()
+            .border_color(rgba(0x0A84FFFF))
+            .rounded(px(2.0))
+    }
+}
+
+impl ScrollHudView {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        first_frame: RgbaImageData,
+        display_id: u32,
+        phys_rect: PhysicalRect,
+        scale_factor: f64,
+        global_origin: LogicalPoint,
+        services: PlatformServices,
+        pin_registry: PinWindowRegistry,
+        settings: SharedSettings,
+        lang: ResolvedLanguage,
+        guide_window: Option<AnyWindowHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let surface_theme = SurfaceTheme::resolve(settings.get().theme);
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+
+        let view = Self {
+            stitcher: ScrollStitcher::new(&first_frame),
+            display_id,
+            phys_rect,
+            scale_factor,
+            global_origin,
+            services,
+            pin_registry,
+            settings,
+            lang,
+            surface_theme,
+            focus_handle,
+            guide_window,
+            active: true,
+        };
+        view.start_sampling_loop(cx);
+        view
+    }
+
+    fn start_sampling_loop(&self, cx: &mut Context<Self>) {
+        let capturer = Arc::clone(&self.services.capturer);
+        let display_id = self.display_id;
+        let phys_rect = self.phys_rect;
+
+        cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(SCROLL_POLL_INTERVAL_MS))
+                    .await;
+
+                let should_continue = weak.read_with(cx, |hud, _| hud.active).unwrap_or(false);
+                if !should_continue {
+                    break;
+                }
+
+                let cap = Arc::clone(&capturer);
+                let frame_res = cx
+                    .background_executor()
+                    .spawn(async move { cap.capture_display_region(display_id, phys_rect) })
+                    .await;
+
+                if let Ok(frame) = frame_res {
+                    let _ = weak.update(cx, |hud, cx| {
+                        if !hud.active {
+                            return;
+                        }
+                        if matches!(
+                            hud.stitcher.append_frame(&frame),
+                            ScrollAppendOutcome::Stitched { .. }
+                        ) {
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn close_guide_and_hud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active = false;
+        if let Some(guide) = self.guide_window.take() {
+            let _ = guide.update(cx, |_, win, _| win.remove_window());
+        }
+        window.remove_window();
+    }
+
+    fn copy_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let image = self.stitcher.to_image();
+        let clipboard = Arc::clone(&self.services.clipboard);
+        cx.background_executor()
+            .spawn(async move {
+                let _ = clipboard.write_image_rgba(&image.rgba, image.size);
+            })
+            .detach();
+        self.close_guide_and_hud(window, cx);
+    }
+
+    fn save_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let image = self.stitcher.to_image();
+        let path = default_save_path(&self.settings);
+        cx.background_executor()
+            .spawn(async move {
+                let _ = save_rgba_as_png(&image.rgba, image.size, &path);
+            })
+            .detach();
+        self.close_guide_and_hud(window, cx);
+    }
+
+    fn pin_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let image = self.stitcher.to_image();
+        let display_id = self.display_id;
+        let scale = self.scale_factor.max(1.0);
+        let logical_w = f64::from(image.size.width) / scale;
+        let logical_h = f64::from(image.size.height) / scale;
+        let fit_scale = if logical_h > 720.0 {
+            720.0 / logical_h
+        } else {
+            1.0
+        };
+        let bounds = LogicalRect::new(
+            self.global_origin.x,
+            self.global_origin.y,
+            (logical_w * fit_scale).max(48.0),
+            (logical_h * fit_scale).max(48.0),
+        );
+        let services = self.services.clone();
+        let pin_registry = self.pin_registry.clone();
+        let lang = self.lang;
+        self.close_guide_and_hud(window, cx);
+
+        cx.spawn(async move |_, cx| {
+            let render_image = build_render_image(&image.rgba, image.size);
+            spawn_smart_pin(
+                image.rgba,
+                image.size,
+                render_image,
+                display_id,
+                bounds,
+                services,
+                pin_registry,
+                lang,
+                cx,
+            );
+        })
+        .detach();
+    }
+
+    fn cancel_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_guide_and_hud(window, cx);
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let cmd = event.keystroke.modifiers.platform;
+        match event.keystroke.key.as_str() {
+            "escape" => self.cancel_and_close(window, cx),
+            "enter" => self.copy_and_close(window, cx),
+            "s" if cmd => self.save_and_close(window, cx),
+            "p" if !cmd => self.pin_and_close(window, cx),
+            _ => {}
+        }
+    }
+}
+
+impl Focusable for ScrollHudView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for ScrollHudView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = strings(self.lang);
+        let theme = self.surface_theme;
+        let sz = self.stitcher.size();
+        let status = format!(
+            "{} × {} px · {}",
+            sz.width,
+            sz.height,
+            self.stitcher.frame_count()
+        );
+
+        div()
+            .id("captr-scroll-hud")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .w_full()
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(10.0))
+            .gap(px(8.0))
+            .rounded(px(metrics::CAPSULE_OUTER_RADIUS))
+            .bg(rgba(theme.bg))
+            .border_1()
+            .border_color(rgba(theme.hairline))
+            .shadow(floating_capsule_shadow_for(theme.is_dark))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .rounded_full()
+                            .bg(rgba(0xEF4444FF)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(theme.ink_primary))
+                            .whitespace_nowrap()
+                            .child(status),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(hud_icon_btn(
+                        "scroll-pin",
+                        "icons/pin.svg",
+                        theme,
+                        cx.listener(|this, _, window, cx| this.pin_and_close(window, cx)),
+                    ))
+                    .child(hud_icon_btn(
+                        "scroll-save",
+                        "icons/download.svg",
+                        theme,
+                        cx.listener(|this, _, window, cx| this.save_and_close(window, cx)),
+                    ))
+                    .child(hud_icon_btn(
+                        "scroll-cancel",
+                        "icons/x.svg",
+                        theme,
+                        cx.listener(|this, _, window, cx| this.cancel_and_close(window, cx)),
+                    ))
+                    .child(
+                        div()
+                            .id("scroll-copy")
+                            .h(px(metrics::CAPSULE_BTN_SIZE))
+                            .px(px(10.0))
+                            .rounded(px(metrics::CAPSULE_INNER_RADIUS))
+                            .bg(rgba(theme.cta_bg))
+                            .hover(move |s| s.bg(rgba(theme.cta_hover_bg)))
+                            .active(move |s| s.bg(rgba(theme.cta_press_bg)))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_xs()
+                            .text_color(rgba(theme.cta_ink))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.copy_and_close(window, cx);
+                            }))
+                            .child(t.tb_copy),
+                    ),
+            )
+    }
+}
+
+fn hud_icon_btn(
+    id: &'static str,
+    icon_path: &'static str,
+    theme: SurfaceTheme,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .w(px(metrics::CAPSULE_BTN_SIZE))
+        .h(px(metrics::CAPSULE_BTN_SIZE))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(metrics::CAPSULE_INNER_RADIUS))
+        .cursor_pointer()
+        .hover(move |s| s.bg(rgba(theme.hover_bg)))
+        .active(move |s| s.bg(rgba(theme.press_bg)))
+        .on_click(on_click)
+        .child(
+            svg()
+                .path(icon_path)
+                .size(px(14.0))
+                .text_color(rgba(theme.ink_primary)),
+        )
+}
+
+/// Computes a HUD position strictly outside `sel_rect` on `display_bounds`.
+#[must_use]
+pub fn compute_scroll_hud_bounds(
+    display_bounds: LogicalRect,
+    sel_rect: LogicalRect,
+) -> LogicalRect {
+    let x = (display_bounds.x + sel_rect.x + (sel_rect.width - HUD_WIDTH) * 0.5).clamp(
+        display_bounds.x + 8.0,
+        display_bounds.max_x() - HUD_WIDTH - 8.0,
+    );
+    let below_y = display_bounds.y + sel_rect.max_y() + 10.0;
+    let y = if below_y + HUD_HEIGHT + 8.0 <= display_bounds.max_y() {
+        below_y
+    } else {
+        (display_bounds.y + sel_rect.y - HUD_HEIGHT - 10.0).max(display_bounds.y + 8.0)
+    };
+    LogicalRect::new(x, y, HUD_WIDTH, HUD_HEIGHT)
+}
+
+/// Spawns the floating borderless Scroll Capture HUD window.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_scroll_hud(
+    first_frame: RgbaImageData,
+    display_id: u32,
+    phys_rect: PhysicalRect,
+    scale_factor: f64,
+    global_origin: LogicalPoint,
+    hud_bounds: LogicalRect,
+    services: PlatformServices,
+    pin_registry: PinWindowRegistry,
+    settings: SharedSettings,
+    lang: ResolvedLanguage,
+    cx: &mut AsyncApp,
+) {
+    let scale = scale_factor.max(1.0);
+    let guide_bounds = LogicalRect::new(
+        global_origin.x - 2.0,
+        global_origin.y - 2.0,
+        f64::from(phys_rect.width) / scale + 4.0,
+        f64::from(phys_rect.height) / scale + 4.0,
+    );
+    let guide_options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(gpui_kit::Bounds::new(
+            point(px(guide_bounds.x as f32), px(guide_bounds.y as f32)),
+            size(
+                px(guide_bounds.width as f32),
+                px(guide_bounds.height as f32),
+            ),
+        ))),
+        titlebar: None,
+        window_background: WindowBackgroundAppearance::Transparent,
+        focus: false,
+        show: true,
+        kind: WindowKind::PopUp,
+        is_movable: false,
+        is_resizable: false,
+        ..Default::default()
+    };
+    let overlay_ext = Arc::clone(&services.overlay);
+    let guide_window: Option<AnyWindowHandle> = cx
+        .open_window(guide_options, |window, cx| {
+            if let Ok(handle) = HasWindowHandle::window_handle(window) {
+                let raw: RawWindowHandle = handle.as_raw();
+                let _ = overlay_ext.configure_window(
+                    raw,
+                    OverlayWindowMode::ScrollGuide {
+                        bounds: guide_bounds,
+                    },
+                );
+            }
+            cx.new(|_| ScrollGuideView)
+        })
+        .ok()
+        .map(Into::into);
+
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(gpui_kit::Bounds::new(
+            point(px(hud_bounds.x as f32), px(hud_bounds.y as f32)),
+            size(px(hud_bounds.width as f32), px(hud_bounds.height as f32)),
+        ))),
+        titlebar: None,
+        window_background: WindowBackgroundAppearance::Transparent,
+        focus: true,
+        show: true,
+        kind: WindowKind::PopUp,
+        is_movable: true,
+        is_resizable: false,
+        ..Default::default()
+    };
+
+    let overlay_ext = Arc::clone(&services.overlay);
+    let _ = cx.open_window(options, |window, cx| {
+        if let Ok(handle) = HasWindowHandle::window_handle(window) {
+            let raw: RawWindowHandle = handle.as_raw();
+            let _ = overlay_ext.configure_window(
+                raw,
+                OverlayWindowMode::SmartPin {
+                    bounds: Some(hud_bounds),
+                    opacity: 1.0,
+                    make_key: true,
+                },
+            );
+        }
+        cx.new(|cx| {
+            ScrollHudView::new(
+                first_frame,
+                display_id,
+                phys_rect,
+                scale_factor,
+                global_origin,
+                services,
+                pin_registry,
+                settings,
+                lang,
+                guide_window,
+                window,
+                cx,
+            )
+        })
+    });
+}
