@@ -25,8 +25,8 @@ use objc2_core_graphics::{
 };
 use objc2_foundation::{NSArray, NSError};
 use objc2_screen_capture_kit::{
-    SCContentFilter, SCDisplay, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
-    SCWindow,
+    SCCaptureResolutionType, SCContentFilter, SCDisplay, SCScreenshotManager, SCShareableContent,
+    SCStreamConfiguration, SCWindow,
 };
 
 use crate::error::PlatformError;
@@ -372,6 +372,8 @@ fn dispatch_display_capture(
         let config = SCStreamConfiguration::new();
         config.setWidth(physical.width as usize);
         config.setHeight(physical.height as usize);
+        config.setScalesToFit(false);
+        config.setCaptureResolution(SCCaptureResolutionType::Best);
         config.setShowsCursor(false);
         (filter, config)
     };

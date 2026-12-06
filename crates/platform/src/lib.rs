@@ -27,3 +27,19 @@ pub use traits::{
     OverlayWindowMode, PermissionChecker, PermissionStatus, ScreenCapturer, TextRasterizer,
     TrayAction, TrayManager, UiElementDetector, WindowDetector, WindowOverlayExt,
 };
+
+/// Returns `true` when the user enabled the system "Reduce motion" preference.
+///
+/// Must be cheap enough to call while building animations. Returns `false` on
+/// platforms without a backend and when called off the main thread.
+#[must_use]
+pub fn prefers_reduced_motion() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::prefers_reduced_motion()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}

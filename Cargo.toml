@@ -57,6 +57,7 @@ objc2-app-kit = { version = "0.3", features = [
     "NSStringDrawing",
     "NSView",
     "NSWindow",
+    "NSWorkspace",
 ] }
 objc2-core-foundation = { version = "0.3", features = [
     "CFArray",
@@ -100,6 +101,11 @@ unsafe_op_in_unsafe_fn = "warn"
 all = { level = "warn", priority = -1 }
 unwrap_used = "warn"
 expect_used = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
 
 # Keep Captr workspace crates fast to compile in dev mode while optimizing
 # pixel/PNG codecs so `cargo run` feels near-release fast on Retina displays.

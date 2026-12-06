@@ -4,6 +4,7 @@
 
 use crate::coords::{LogicalPoint, LogicalRect, LogicalSize};
 use crate::image::{RgbaColor, RgbaImageData};
+use std::sync::Arc;
 
 /// Active inline annotation tool in the capture overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -948,9 +949,9 @@ fn point_to_segment_distance(p: LogicalPoint, a: LogicalPoint, b: LogicalPoint) 
 /// live property edits, text re-edits, and deletion.
 #[derive(Debug, Clone, Default)]
 pub struct AnnotationStack {
-    committed: Vec<AnnotationShape>,
-    undo_stack: Vec<Vec<AnnotationShape>>,
-    redo_stack: Vec<Vec<AnnotationShape>>,
+    committed: Arc<Vec<AnnotationShape>>,
+    undo_stack: Vec<Arc<Vec<AnnotationShape>>>,
+    redo_stack: Vec<Arc<Vec<AnnotationShape>>>,
 }
 
 impl AnnotationStack {
@@ -962,14 +963,14 @@ impl AnnotationStack {
 
     /// Saves a snapshot of the current annotations prior to an in-place edit.
     pub fn snapshot_for_edit(&mut self) {
-        self.undo_stack.push(self.committed.clone());
+        self.undo_stack.push(Arc::clone(&self.committed));
         self.redo_stack.clear();
     }
 
     /// Commits a new annotation and clears any redo history.
     pub fn push(&mut self, shape: AnnotationShape) {
         self.snapshot_for_edit();
-        self.committed.push(shape);
+        Arc::make_mut(&mut self.committed).push(shape);
     }
 
     /// Returns a reference to the annotation at `index`, if present.
@@ -981,7 +982,7 @@ impl AnnotationStack {
     /// Returns a mutable reference to the annotation at `index`, if present.
     #[must_use]
     pub fn get_mut(&mut self, index: usize) -> Option<&mut AnnotationShape> {
-        self.committed.get_mut(index)
+        Arc::make_mut(&mut self.committed).get_mut(index)
     }
 
     /// Updates `dim_opacity` on all committed [`AnnotationShape::Spotlight`]
@@ -996,7 +997,7 @@ impl AnnotationStack {
             return false;
         }
         self.snapshot_for_edit();
-        for shape in &mut self.committed {
+        for shape in Arc::make_mut(&mut self.committed).iter_mut() {
             shape.set_spotlight_dim(clamped);
         }
         true
@@ -1008,7 +1009,7 @@ impl AnnotationStack {
             return None;
         }
         self.snapshot_for_edit();
-        Some(self.committed.remove(index))
+        Some(Arc::make_mut(&mut self.committed).remove(index))
     }
 
     /// Hit-tests committed annotations from top-most (last drawn) to bottom-most.
@@ -1056,6 +1057,12 @@ impl AnnotationStack {
         !self.redo_stack.is_empty()
     }
 
+    /// Returns a cheap shared snapshot of the active annotations (no deep copy).
+    #[must_use]
+    pub fn shared_items(&self) -> Arc<Vec<AnnotationShape>> {
+        Arc::clone(&self.committed)
+    }
+
     /// Returns all currently active annotations in draw order.
     #[must_use]
     pub fn items(&self) -> &[AnnotationShape] {
@@ -1064,7 +1071,7 @@ impl AnnotationStack {
 
     /// Clears all annotations and undo/redo history.
     pub fn clear(&mut self) {
-        self.committed.clear();
+        self.committed = Arc::default();
         self.undo_stack.clear();
         self.redo_stack.clear();
     }

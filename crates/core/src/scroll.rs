@@ -19,14 +19,16 @@ pub enum ScrollAppendOutcome {
     Mismatch,
 }
 
-/// Incrementally stitches overlapping vertical scroll frames into one tall [`RgbaImageData`].
+/// Incrementally stitches overlapping vertical scroll frames (both downward and
+/// upward) into one tall [`RgbaImageData`].
 #[derive(Debug, Clone)]
 pub struct ScrollStitcher {
     width: u32,
     frame_height: u32,
     total_height: u32,
     rgba: Vec<u8>,
-    last_frame: Vec<u8>,
+    top_frame: Vec<u8>,
+    bottom_frame: Vec<u8>,
     frame_count: usize,
 }
 
@@ -39,7 +41,8 @@ impl ScrollStitcher {
             frame_height: first_frame.size.height,
             total_height: first_frame.size.height,
             rgba: first_frame.rgba.clone(),
-            last_frame: first_frame.rgba.clone(),
+            top_frame: first_frame.rgba.clone(),
+            bottom_frame: first_frame.rgba.clone(),
             frame_count: 1,
         }
     }
@@ -85,51 +88,90 @@ impl ScrollStitcher {
             return ScrollAppendOutcome::Mismatch;
         }
 
-        // Fast check: identical frame means user hasn't scrolled yet.
+        // Fast check: identical to either boundary frame means no new scroll edge.
         if row_band_mad(
-            &self.last_frame,
+            &self.bottom_frame,
             &next.rgba,
             self.width,
             self.frame_height,
             0,
         ) < 1.0
+            || row_band_mad(
+                &self.top_frame,
+                &next.rgba,
+                self.width,
+                self.frame_height,
+                0,
+            ) < 1.0
         {
             return ScrollAppendOutcome::NoScroll;
         }
 
         let max_dy = (self.frame_height * 4) / 5;
         let min_dy = 4.min(max_dy);
-        let mut best_dy = 0_u32;
-        let mut best_mad = f64::INFINITY;
 
+        // 1. Search downward scroll: `bottom_frame[y + dy] == next[y]`.
+        let mut best_down_dy = 0_u32;
+        let mut best_down_mad = f64::INFINITY;
         for dy in min_dy..=max_dy {
             let mad = row_band_mad(
-                &self.last_frame,
+                &self.bottom_frame,
                 &next.rgba,
                 self.width,
                 self.frame_height,
                 dy,
             );
-            if mad < best_mad {
-                best_mad = mad;
-                best_dy = dy;
+            if mad < best_down_mad {
+                best_down_mad = mad;
+                best_down_dy = dy;
             }
         }
 
-        if best_dy == 0 || best_mad > 18.0 {
-            return ScrollAppendOutcome::Mismatch;
+        // 2. Search upward scroll: `next[y + dy] == top_frame[y]`.
+        let mut best_up_dy = 0_u32;
+        let mut best_up_mad = f64::INFINITY;
+        for dy in min_dy..=max_dy {
+            let mad = row_band_mad(
+                &next.rgba,
+                &self.top_frame,
+                self.width,
+                self.frame_height,
+                dy,
+            );
+            if mad < best_up_mad {
+                best_up_mad = mad;
+                best_up_dy = dy;
+            }
         }
 
         let row_bytes = self.width as usize * 4;
-        let src_start = (self.frame_height - best_dy) as usize * row_bytes;
-        self.rgba.extend_from_slice(&next.rgba[src_start..]);
-        self.total_height += best_dy;
-        self.last_frame.clone_from(&next.rgba);
-        self.frame_count += 1;
+        if best_down_dy > 0 && best_down_mad <= 18.0 && best_down_mad <= best_up_mad {
+            let src_start = (self.frame_height - best_down_dy) as usize * row_bytes;
+            self.rgba.extend_from_slice(&next.rgba[src_start..]);
+            self.total_height += best_down_dy;
+            self.bottom_frame.clone_from(&next.rgba);
+            self.frame_count += 1;
 
-        ScrollAppendOutcome::Stitched {
-            added_rows: best_dy,
-            total_height: self.total_height,
+            ScrollAppendOutcome::Stitched {
+                added_rows: best_down_dy,
+                total_height: self.total_height,
+            }
+        } else if best_up_dy > 0 && best_up_mad <= 18.0 {
+            let new_top_bytes = best_up_dy as usize * row_bytes;
+            let mut combined = Vec::with_capacity(new_top_bytes + self.rgba.len());
+            combined.extend_from_slice(&next.rgba[..new_top_bytes]);
+            combined.extend_from_slice(&self.rgba);
+            self.rgba = combined;
+            self.total_height += best_up_dy;
+            self.top_frame.clone_from(&next.rgba);
+            self.frame_count += 1;
+
+            ScrollAppendOutcome::Stitched {
+                added_rows: best_up_dy,
+                total_height: self.total_height,
+            }
+        } else {
+            ScrollAppendOutcome::Mismatch
         }
     }
 }
@@ -236,5 +278,34 @@ mod tests {
         let stitched = stitcher.into_image();
         assert_eq!(stitched.size, PhysicalSize::new(80, 230));
         assert_eq!(stitched.rgba, tall[..(230 * 80 * 4)]);
+    }
+
+    #[test]
+    fn scroll_stitcher_supports_upward_and_downward_scrolling() {
+        let tall = synthetic_tall_page(80, 260);
+        // Start in the middle (y = 60..180), then scroll UP to y = 10..130 and DOWN to y = 110..230.
+        let mid = slice_frame(&tall, 80, 60, 120);
+        let up = slice_frame(&tall, 80, 10, 120);
+        let down = slice_frame(&tall, 80, 110, 120);
+
+        let mut stitcher = ScrollStitcher::new(&mid);
+        assert_eq!(
+            stitcher.append_frame(&up),
+            ScrollAppendOutcome::Stitched {
+                added_rows: 50,
+                total_height: 170,
+            }
+        );
+        assert_eq!(
+            stitcher.append_frame(&down),
+            ScrollAppendOutcome::Stitched {
+                added_rows: 50,
+                total_height: 220,
+            }
+        );
+
+        let stitched = stitcher.into_image();
+        assert_eq!(stitched.size, PhysicalSize::new(80, 220));
+        assert_eq!(stitched.rgba, tall[(10 * 80 * 4)..(230 * 80 * 4)]);
     }
 }

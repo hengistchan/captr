@@ -26,6 +26,16 @@ pub use permissions::MacPermissionChecker;
 pub use text::MacTextRasterizer;
 pub use windows::MacWindowDetector;
 
+/// Reads `NSWorkspace.accessibilityDisplayShouldReduceMotion`.
+#[must_use]
+pub fn prefers_reduced_motion() -> bool {
+    // AppKit workspace state is main-thread affine; treat other threads as "no".
+    if MainThreadMarker::new().is_none() {
+        return false;
+    }
+    objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+}
+
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};

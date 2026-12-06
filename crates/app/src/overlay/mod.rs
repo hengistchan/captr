@@ -953,7 +953,7 @@ impl CaptureOverlayView {
         self.show_persistent_toast(strings(self.session_lang).toast_recognizing, cx);
 
         let frame_size = self.frame_size;
-        let annotations = self.annotations.items().to_vec();
+        let annotations = self.annotations.shared_items();
         let selection_rect = sel.rect();
         let selection_origin = LogicalPoint::new(selection_rect.x, selection_rect.y);
         let scale_factor = self.display.scale_factor;
@@ -1069,7 +1069,7 @@ impl CaptureOverlayView {
         };
 
         let frame_size = self.frame_size;
-        let annotations = self.annotations.items().to_vec();
+        let annotations = self.annotations.shared_items();
         let sel_rect = sel.rect();
         let selection_origin = LogicalPoint::new(sel_rect.x, sel_rect.y);
         let scale_factor = self.display.scale_factor;
@@ -1888,7 +1888,7 @@ impl CaptureOverlayView {
         };
 
         let frame_size = self.frame_size;
-        let annotations = self.annotations.items().to_vec();
+        let annotations = self.annotations.shared_items();
         let selection_origin = LogicalPoint::new(sel.rect().x, sel.rect().y);
         let scale_factor = self.display.scale_factor;
         let beautify = self.beautify;
@@ -1952,7 +1952,7 @@ impl CaptureOverlayView {
         };
 
         let frame_size = self.frame_size;
-        let annotations = self.annotations.items().to_vec();
+        let annotations = self.annotations.shared_items();
         let selection_origin = LogicalPoint::new(sel.rect().x, sel.rect().y);
         let scale_factor = self.display.scale_factor;
         let beautify = self.beautify;

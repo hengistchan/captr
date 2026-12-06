@@ -2,6 +2,7 @@
 //! (centered icon toolbar tabs + right-aligned two-column form grid + minimal footer).
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use captr_core::settings::{
@@ -40,12 +41,26 @@ pub enum PreferencesTab {
     Shortcuts,
 }
 
+/// Writes `contents` to `path` atomically (temp file in the same directory + rename).
+fn write_atomic(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, contents)?;
+    std::fs::rename(&tmp, path)
+}
+
 /// Thread-safe, disk-backed settings container shared across overlay, Smart Pin,
 /// and Preferences views.
 #[derive(Clone)]
 pub struct SharedSettings {
     inner: Arc<RwLock<AppSettings>>,
     path: Option<PathBuf>,
+    /// Monotonic revision of the latest requested write (latest-wins).
+    revision: Arc<AtomicU64>,
+    /// Serializes background writers so the file is never written concurrently.
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl Default for SharedSettings {
@@ -61,6 +76,8 @@ impl SharedSettings {
         Self {
             inner: Arc::new(RwLock::new(settings)),
             path: None,
+            revision: Arc::default(),
+            write_lock: Arc::default(),
         }
     }
 
@@ -77,6 +94,8 @@ impl SharedSettings {
         Self {
             inner: Arc::new(RwLock::new(loaded)),
             path,
+            revision: Arc::default(),
+            write_lock: Arc::default(),
         }
     }
 
@@ -96,12 +115,24 @@ impl SharedSettings {
             Err(_) => return self.get(),
         };
         if let Some(path) = &self.path {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Err(err) = std::fs::write(path, updated.to_config_string()) {
-                tracing::warn!(error = %err, path = %path.display(), "failed to persist Captr settings");
-            }
+            let contents = updated.to_config_string();
+            let rev = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
+            let latest = Arc::clone(&self.revision);
+            let lock = Arc::clone(&self.write_lock);
+            let path = path.clone();
+            // Persist off the UI thread; superseded writes are skipped and the
+            // file is replaced atomically via a temp file + rename.
+            std::thread::spawn(move || {
+                let _guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if latest.load(Ordering::SeqCst) != rev {
+                    return;
+                }
+                if let Err(err) = write_atomic(&path, &contents) {
+                    tracing::warn!(error = %err, path = %path.display(), "failed to persist Captr settings");
+                }
+            });
         }
         updated
     }

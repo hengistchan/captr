@@ -254,5 +254,11 @@ pub fn fast_out_ease(t: f32) -> f32 {
 /// Creates a oneshot fast-out GPUI [`Animation`] with the specified millisecond duration.
 #[must_use]
 pub fn fast_out_animation(duration_ms: u64) -> Animation {
+    // Honour the system "Reduce motion" setting: finish the transition at once.
+    let duration_ms = if captr_platform::prefers_reduced_motion() {
+        1
+    } else {
+        duration_ms
+    };
     Animation::new(Duration::from_millis(duration_ms)).with_easing(fast_out_ease)
 }
