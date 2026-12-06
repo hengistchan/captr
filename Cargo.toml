@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.3"
+version = "0.0.4"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/captr-app/captr"
@@ -29,6 +29,7 @@ gpui-kit = { version = "0.12.0", default-features = false, features = ["componen
 # Platform integration crates
 block2 = "0.6"
 dispatch2 = "0.3"
+gif = "0.14"
 global-hotkey = "0.11"
 image = { version = "0.25", default-features = false }
 png = "0.18"
@@ -90,7 +91,17 @@ objc2-foundation = { version = "0.3", features = [
     "NSGeometry",
     "NSLocale",
     "NSString",
+    "NSURL",
     "NSUserDefaults",
+] }
+objc2-av-foundation = { version = "0.3.2", features = [
+    "AVAsset",
+    "AVAssetImageGenerator",
+    "AVCaptureDevice",
+    "AVMediaFormat",
+    "AVVideoSettings",
+    "objc2-core-graphics",
+    "objc2-core-media",
 ] }
 objc2-core-media = { version = "0.3.2", features = ["CMSampleBuffer", "CMTime"] }
 objc2-core-video = { version = "0.3.2", features = ["CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer"] }
