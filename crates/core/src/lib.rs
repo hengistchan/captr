@@ -5,6 +5,7 @@
 //! and Z-order hit-testing remain 100% unit-testable on any platform.
 
 pub mod annotation;
+pub mod beautify;
 pub mod capture;
 pub mod coords;
 pub mod error;

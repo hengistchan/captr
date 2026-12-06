@@ -749,9 +749,9 @@ fn e2e_stage_c_spotlight_and_adaptive_theme() {
     cx.run_until_parked();
 
     let copied = clipboard.last_image.lock().unwrap().take();
-    let (size, rgba) = copied.expect("spotlight selection copied to clipboard");
-    assert_eq!(size.width, 400);
-    assert_eq!(size.height, 300);
+    let (sel_size, rgba) = copied.expect("spotlight selection copied to clipboard");
+    assert_eq!(sel_size.width, 400);
+    assert_eq!(sel_size.height, 300);
 
     // Inside spotlight (relative to (100, 80), so (110, 110) -> desktop (210, 190))
     // must remain untouched vs `frame.pixels`, whereas outside spotlight (10, 10)
@@ -778,4 +778,45 @@ fn e2e_stage_c_spotlight_and_adaptive_theme() {
         dimmed_sum * 2 <= orig_sum,
         "expected outside spotlight pixel sum ({dimmed_sum}) to be dimmed to ~45% of original ({orig_sum})"
     );
+
+    // Also verify Beautify mode ('b') expands exported dimensions by 2 * padding.
+    let (srv2, cb2) = mock_services();
+    let win2: gpui_kit::AnyWindowHandle = cx
+        .open_offscreen_window(size(px(1280.0), px(800.0)), |window, cx| {
+            let (f2, s2) = synthetic_desktop_frame();
+            let r2 = build_render_image(&f2.pixels, f2.size);
+            let reg2 = OverlayWindowRegistry::default();
+            cx.new(|cx| {
+                CaptureOverlayView::new(
+                    f2.display,
+                    f2.size,
+                    r2,
+                    Arc::new(s2),
+                    srv2,
+                    reg2,
+                    PinWindowRegistry::default(),
+                    SharedSettings::in_memory(AppSettings::default()),
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("open Beautify overlay window")
+        .into();
+    cx.run_until_parked();
+    send_drag(&mut cx, win2, 100.0, 80.0, 500.0, 380.0);
+    cx.dispatch_keystroke(win2, Keystroke::parse("b").unwrap());
+    cx.run_until_parked();
+    maybe_save_snapshot(&mut cx, win2, "12_beautify_preview.png");
+    cx.dispatch_keystroke(win2, Keystroke::parse("enter").unwrap());
+    cx.run_until_parked();
+
+    let (b_size, _) = cb2
+        .last_image
+        .lock()
+        .unwrap()
+        .take()
+        .expect("beautified selection copied to clipboard");
+    assert_eq!(b_size.width, 480);
+    assert_eq!(b_size.height, 380);
 }

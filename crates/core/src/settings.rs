@@ -2,6 +2,7 @@
 //! config serialization.
 
 use crate::annotation::{AnnotationStyle, MosaicDrawMode, MosaicStyle, ShapeFillMode};
+use crate::beautify::{BeautifyConfig, BeautifyPreset};
 use crate::image::RgbaColor;
 
 /// Supported global capture shortcut presets.
@@ -264,6 +265,8 @@ pub struct AppSettings {
     pub ui_element_snap: bool,
     /// Persisted annotation style (color, stroke width, mosaic mode/size).
     pub annotation_style: AnnotationStyle,
+    /// Persisted inline Beautify backdrop, padding, and shadow preferences.
+    pub beautify: BeautifyConfig,
 }
 
 impl AppSettings {
@@ -271,7 +274,7 @@ impl AppSettings {
     #[must_use]
     pub fn to_config_string(&self) -> String {
         let mut out = format!(
-            "# Captr user settings\ncapture_hotkey={}\nsave_location={}\ntheme={}\nlanguage={}\nui_element_snap={}\nannotation_color={}\nannotation_stroke_width={}\nannotation_fill_mode={}\nhighlighter_width={}\nannotation_font_size={}\nmosaic_style={}\nmosaic_draw_mode={}\nmosaic_block_size={}\nmosaic_brush_radius={}\nspotlight_dim={}\n",
+            "# Captr user settings\ncapture_hotkey={}\nsave_location={}\ntheme={}\nlanguage={}\nui_element_snap={}\nannotation_color={}\nannotation_stroke_width={}\nannotation_fill_mode={}\nhighlighter_width={}\nannotation_font_size={}\nmosaic_style={}\nmosaic_draw_mode={}\nmosaic_block_size={}\nmosaic_brush_radius={}\nspotlight_dim={}\nbeautify_preset={}\nbeautify_padding={}\nbeautify_shadow={}\n",
             self.capture_hotkey.id(),
             self.save_location.id(),
             self.theme.id(),
@@ -287,6 +290,9 @@ impl AppSettings {
             self.annotation_style.mosaic_block_size,
             self.annotation_style.brush_radius,
             self.annotation_style.spotlight_dim,
+            self.beautify.preset.id(),
+            self.beautify.padding,
+            self.beautify.shadow,
         );
         if let Some(dir) = &self.custom_save_dir
             && !dir.trim().is_empty()
@@ -411,6 +417,23 @@ impl AppSettings {
                         settings.annotation_style.spotlight_dim = dim;
                     }
                 }
+                "beautify_preset" => {
+                    if let Some(preset) = BeautifyPreset::from_id(value) {
+                        settings.beautify.preset = preset;
+                    }
+                }
+                "beautify_padding" => {
+                    if let Ok(pad) = value.parse::<u32>()
+                        && (8..=128).contains(&pad)
+                    {
+                        settings.beautify.padding = pad;
+                    }
+                }
+                "beautify_shadow" => {
+                    if let Ok(parsed) = value.parse::<bool>() {
+                        settings.beautify.shadow = parsed;
+                    }
+                }
                 _ => {}
             }
         }
@@ -442,6 +465,13 @@ mod tests {
                 mosaic_block_size: 20,
                 brush_radius: 24.0,
                 spotlight_dim: 0.70,
+            },
+            beautify: BeautifyConfig {
+                enabled: false,
+                preset: BeautifyPreset::Sunset,
+                padding: 64,
+                corner_radius: 12,
+                shadow: false,
             },
         };
         let encoded = original.to_config_string();

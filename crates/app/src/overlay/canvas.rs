@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use captr_core::annotation::{AnnotationShape, ShapeFillMode, arrow_head_wings};
+use captr_core::beautify::BeautifyConfig;
 use captr_core::coords::{LogicalPoint, LogicalRect, PhysicalSize};
 use captr_core::image::{RgbaColor, rasterize_loupe_bgra_220, rgba_to_bgra};
 use captr_core::ocr::OcrLayerState;
@@ -710,6 +711,86 @@ pub fn paint_selected_annotation_overlay(
             rgba(0xFFFFFFFF),
             1.5,
             rgba(0x0284C7FF),
+            BorderStyle::Solid,
+        ));
+    }
+}
+
+/// Paints a live WYSIWYG Beautify padding/backdrop frame around `selection`.
+pub fn paint_beautify_frame(
+    bounds: Bounds<Pixels>,
+    selection: LogicalRect,
+    config: &BeautifyConfig,
+    window: &mut Window,
+) {
+    if !config.enabled {
+        return;
+    }
+    let pad = config.padding as f32;
+    let disp_w: f32 = bounds.size.width.into();
+    let disp_h: f32 = bounds.size.height.into();
+
+    let sx = selection.x as f32;
+    let sy = selection.y as f32;
+    let sw = selection.width as f32;
+    let sh = selection.height as f32;
+
+    let ox = (sx - pad).max(0.0);
+    let oy = (sy - pad).max(0.0);
+    let ox2 = (sx + sw + pad).min(disp_w);
+    let oy2 = (sy + sh + pad).min(disp_h);
+
+    let bg_color = match config.preset.gradient_colors() {
+        Some((c0, c1)) => {
+            let mid = RgbaColor::new(
+                ((u16::from(c0.r) + u16::from(c1.r)) / 2) as u8,
+                ((u16::from(c0.g) + u16::from(c1.g)) / 2) as u8,
+                ((u16::from(c0.b) + u16::from(c1.b)) / 2) as u8,
+                235,
+            );
+            rgba(pack_rgba(mid))
+        }
+        None => rgba(0xFFFFFF18),
+    };
+
+    // Paint 4 margin strips around `selection` so the 1:1 screenshot inside remains unobstructed.
+    let strips = [
+        // Top
+        (ox, oy, ox2 - ox, sy - oy),
+        // Bottom
+        (ox, sy + sh, ox2 - ox, oy2 - (sy + sh)),
+        // Left
+        (ox, sy, sx - ox, sh),
+        // Right
+        (sx + sw, sy, ox2 - (sx + sw), sh),
+    ];
+    for (x, y, w, h) in strips {
+        if w > 0.5 && h > 0.5 {
+            window.paint_quad(quad(
+                Bounds::new(
+                    point(bounds.origin.x + px(x), bounds.origin.y + px(y)),
+                    size(px(w), px(h)),
+                ),
+                0.0,
+                bg_color,
+                0.0,
+                rgba(0x00000000),
+                BorderStyle::Solid,
+            ));
+        }
+    }
+
+    // Subtle rounded inner frame indicator matching `corner_radius`.
+    if config.shadow {
+        window.paint_quad(quad(
+            Bounds::new(
+                point(bounds.origin.x + px(sx), bounds.origin.y + px(sy + 2.0)),
+                size(px(sw), px(sh)),
+            ),
+            config.corner_radius as f32,
+            rgba(0x00000000),
+            2.0,
+            rgba(0x00000040),
             BorderStyle::Solid,
         ));
     }
