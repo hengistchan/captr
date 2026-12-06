@@ -39,10 +39,11 @@ use captr_core::image::{
     sample_pixel_with_format,
 };
 use captr_core::ocr::{NormalizedTextBlock, OcrLayerState};
+use captr_core::recording::{RecordingFormat, RecordingOptions, VideoCodec};
 use captr_core::selection::{ResizeHandle, SelectionHit};
 use captr_core::settings::{ResolvedLanguage, ToolbarConfig};
 use captr_core::window::WindowSnapshot;
-use captr_platform::{PlatformServices, save_rgba_as_png};
+use captr_platform::{PermissionStatus, PlatformServices, save_rgba_as_png};
 use gpui_kit::{
     App, AppContext, Bounds, Context, CursorStyle, ElementInputHandler, Entity, EntityInputHandler,
     FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
@@ -63,6 +64,7 @@ use self::toolbar_view::{OverlayToolbarView, ToolbarSnapshot};
 use crate::i18n::{fmt_copied_hex, fmt_copied_text, fmt_ocr_ready, resolve_language, strings};
 use crate::pin::registry::PinWindowRegistry;
 use crate::pin::spawn_smart_pin;
+use crate::recording::{compute_recording_hud_bounds, spawn_recording_hud};
 use crate::scroll::{compute_scroll_hud_bounds, spawn_scroll_hud};
 use crate::settings::SharedSettings;
 use crate::tokens::{SurfaceTheme, floating_capsule_shadow_for};
@@ -263,8 +265,20 @@ impl ActiveTextEdit {
     }
 }
 
+/// Active capture overlay mode: static screenshot or screen recording selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverlayMode {
+    /// Standard screenshot mode with annotations, OCR, Smart Pin, and Scroll Capture.
+    #[default]
+    Screenshot,
+    /// Screen recording selection mode with Smart Snap and the Recording Setup Capsule.
+    Record,
+}
+
 /// Interactive capture overlay view mounted inside a single display's borderless window.
 pub struct CaptureOverlayView {
+    mode: OverlayMode,
+    recording_options: RecordingOptions,
     display: DisplayInfo,
     frame_size: PhysicalSize,
     /// Single full-display lossless BGRA8 pixel buffer shared between Metal
@@ -331,6 +345,8 @@ pub struct CaptureOverlayView {
     toolbar_view: Entity<OverlayToolbarView>,
     /// Isolated entity for the floating status toast.
     toast_view: Entity<OverlayToastView>,
+    /// True while a macOS Microphone authorization sheet is awaiting user input.
+    mic_permission_pending: bool,
 }
 
 impl CaptureOverlayView {
@@ -364,6 +380,8 @@ impl CaptureOverlayView {
         let toast_view = cx.new(|_| OverlayToastView::new(surface_theme, safe_area_top as f32));
 
         Self {
+            mode: OverlayMode::Screenshot,
+            recording_options: RecordingOptions::default(),
             display,
             frame_size,
             render_image: Some(render_image),
@@ -413,23 +431,39 @@ impl CaptureOverlayView {
             last_draft_cursor: None,
             toolbar_view,
             toast_view,
+            mic_permission_pending: false,
+        }
+    }
+
+    /// Switches the overlay between [`OverlayMode::Screenshot`] and [`OverlayMode::Record`].
+    pub fn set_mode(&mut self, mode: OverlayMode, cx: &mut Context<Self>) {
+        if self.mode != mode {
+            self.mode = mode;
+            if mode == OverlayMode::Record {
+                self.recording_options = RecordingOptions::default();
+            }
+            cx.notify();
         }
     }
 
     /// Re-initializes a pooled overlay view for a fresh capture session without
     /// recreating the native `NSWindow` or Metal swapchain.
+    #[allow(clippy::too_many_arguments)]
     pub fn reset_for_capture(
         &mut self,
         display: DisplayInfo,
         frame_size: PhysicalSize,
         render_image: Arc<RenderImage>,
         window_snapshot: Arc<WindowSnapshot>,
+        mode: OverlayMode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.clear_session_resources_inner(window, false, cx);
 
         let cfg = self.settings.get();
+        self.mode = mode;
+        self.recording_options = RecordingOptions::default();
         self.surface_theme = SurfaceTheme::resolve(cfg.theme);
         self.toolbar_config = Arc::new(cfg.toolbar.clone());
         self.display = display;
@@ -492,6 +526,7 @@ impl CaptureOverlayView {
         self.blur_preview_pending_force = false;
         self.ocr_active = false;
         self.ocr_loading = false;
+        self.mic_permission_pending = false;
         self.ocr_seq = self.ocr_seq.wrapping_add(1);
         self.ocr_layer = None;
         self.last_ui_probe = None;
@@ -1040,6 +1075,119 @@ impl CaptureOverlayView {
         }
         self.persist_annotation_style();
         cx.notify();
+    }
+
+    pub(super) fn set_recording_format(&mut self, format: RecordingFormat, cx: &mut Context<Self>) {
+        self.recording_options.set_format(format);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_recording_codec(&mut self, cx: &mut Context<Self>) {
+        self.recording_options.codec = match self.recording_options.codec {
+            VideoCodec::H264 => VideoCodec::Hevc,
+            VideoCodec::Hevc => VideoCodec::H264,
+        };
+        cx.notify();
+    }
+
+    pub(super) fn toggle_recording_fps(&mut self, cx: &mut Context<Self>) {
+        self.recording_options.fps = match self.recording_options.format {
+            RecordingFormat::Mp4 => {
+                if self.recording_options.fps >= 60 {
+                    30
+                } else {
+                    60
+                }
+            }
+            RecordingFormat::Gif => {
+                if self.recording_options.fps >= 15 {
+                    10
+                } else {
+                    15
+                }
+            }
+        };
+        cx.notify();
+    }
+
+    pub(super) fn toggle_recording_system_audio(&mut self, cx: &mut Context<Self>) {
+        self.recording_options.audio.capture_system_audio =
+            !self.recording_options.audio.capture_system_audio;
+        cx.notify();
+    }
+
+    pub(super) fn toggle_recording_mic(&mut self, cx: &mut Context<Self>) {
+        if self.recording_options.audio.capture_microphone {
+            self.recording_options.audio.capture_microphone = false;
+            cx.notify();
+            return;
+        }
+        if self.services.permissions.microphone_status() == PermissionStatus::Granted {
+            self.recording_options.audio.capture_microphone = true;
+            cx.notify();
+            return;
+        }
+        if self.mic_permission_pending {
+            return;
+        }
+        self.mic_permission_pending = true;
+        let permissions = self.services.permissions.clone();
+        cx.spawn(async move |this, cx| {
+            let granted = cx
+                .background_executor()
+                .spawn(async move { permissions.request_microphone().is_ok() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.mic_permission_pending = false;
+                if granted {
+                    if view.mode == OverlayMode::Record {
+                        view.recording_options.audio.capture_microphone = true;
+                        cx.notify();
+                    }
+                } else {
+                    view.show_toast(strings(view.session_lang).rec_mic_denied, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn start_recording_and_close(&mut self, cx: &mut Context<Self>) {
+        let Some(sel) = self.session.selection() else {
+            return;
+        };
+        let Some(phys_rect) = self.session.selection_physical_rect() else {
+            return;
+        };
+        let sel_rect = sel.rect();
+        let display_id = self.display.id;
+        let scale_factor = self.display.scale_factor;
+        let global_origin = LogicalPoint::new(
+            self.display.bounds.x + sel_rect.x,
+            self.display.bounds.y + sel_rect.y,
+        );
+        let hud_bounds = compute_recording_hud_bounds(self.display.bounds, sel_rect);
+        let options = self.recording_options;
+        let services = self.services.clone();
+        let settings = self.settings.clone();
+        let lang = self.session_lang;
+
+        self.close_session(cx);
+        cx.spawn(async move |_, cx| {
+            spawn_recording_hud(
+                display_id,
+                phys_rect,
+                scale_factor,
+                global_origin,
+                hud_bounds,
+                options,
+                services,
+                settings,
+                lang,
+                cx,
+            );
+        })
+        .detach();
     }
 
     pub(super) fn start_scroll_capture(&mut self, cx: &mut Context<Self>) {
@@ -1961,6 +2109,10 @@ impl CaptureOverlayView {
                     self.close_session(cx);
                 }
             }
+            "enter" if self.mode == OverlayMode::Record => {
+                self.start_recording_and_close(cx);
+            }
+            _ if self.mode == OverlayMode::Record => {}
             "backspace" | "delete" if self.selected_annotation.is_some() => {
                 if let Some(idx) = self.selected_annotation.take() {
                     self.annotation_drag = None;
@@ -2781,6 +2933,8 @@ impl Render for CaptureOverlayView {
                 self.style
             };
             Some(ToolbarSnapshot {
+                mode: self.mode,
+                recording_options: self.recording_options,
                 selection: sel.rect(),
                 display_size,
                 safe_area,

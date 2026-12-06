@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use captr_core::settings::{
-    AppSettings, CaptureHotkeyPreset, LanguagePreference, ResolvedLanguage, SaveLocation,
-    ThemePreference, ToolbarToolId,
+    AppSettings, CaptureHotkeyPreset, LanguagePreference, RecordHotkeyPreset, ResolvedLanguage,
+    SaveLocation, ThemePreference, ToolbarToolId,
 };
 use captr_platform::{PermissionStatus, PlatformServices};
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -339,6 +339,21 @@ impl PreferencesView {
         cx.notify();
     }
 
+    fn select_record_hotkey(&mut self, preset: RecordHotkeyPreset, cx: &mut Context<Self>) {
+        let lang = resolve_language(self.settings.get().language);
+        match self.services.overlay.set_record_hotkey(preset) {
+            Ok(()) => {
+                self.settings.update(|s| s.record_hotkey = preset);
+                self.status_note = Some(fmt_hotkey_updated(lang, preset.display_label()));
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to register record hotkey");
+                self.status_note = Some(fmt_hotkey_failed(lang, preset.display_label()));
+            }
+        }
+        cx.notify();
+    }
+
     fn select_save_location(&mut self, loc: SaveLocation, cx: &mut Context<Self>) {
         let lang = resolve_language(self.settings.get().language);
         self.save_menu_open = false;
@@ -505,6 +520,18 @@ impl PreferencesView {
             ));
         }
 
+        let mut record_hotkey_seg = mac_segmented_track(p);
+        for (idx, preset) in RecordHotkeyPreset::all().iter().copied().enumerate() {
+            let active = current.record_hotkey == preset;
+            record_hotkey_seg = record_hotkey_seg.child(mac_segment(
+                ("record-hotkey", idx),
+                preset.display_label(),
+                active,
+                p,
+                cx.listener(move |this, _, _, cx| this.select_record_hotkey(preset, cx)),
+            ));
+        }
+
         let save_display = format_save_display(current, lang, t);
         let mut save_row = div()
             .w_full()
@@ -664,6 +691,18 @@ impl PreferencesView {
                     .gap(px(5.0))
                     .child(hotkey_seg)
                     .child(caption_text(t.capture_shortcut_desc, p)),
+                p,
+            ))
+            .child(form_row(
+                t.record_shortcut,
+                t.colon,
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(5.0))
+                    .child(record_hotkey_seg)
+                    .child(caption_text(t.record_shortcut_desc, p)),
                 p,
             ))
             .child(form_row(t.save_location, t.colon, save_row, p))

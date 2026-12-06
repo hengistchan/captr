@@ -11,6 +11,7 @@ pub mod error;
 pub mod image;
 pub mod ocr;
 pub mod pin;
+pub mod recording;
 pub mod scroll;
 pub mod selection;
 pub mod settings;

@@ -73,6 +73,67 @@ impl CaptureHotkeyPreset {
     }
 }
 
+/// Supported global screen-recording shortcut presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RecordHotkeyPreset {
+    /// `Cmd + Shift + R` (default; avoids conflicting with macOS `Cmd+Shift+5`).
+    #[default]
+    CmdShiftR,
+    /// `Cmd + Shift + 5` (classic macOS screen recording shortcut).
+    CmdShift5,
+    /// `Option/Alt + Shift + R`.
+    AltShiftR,
+    /// `Control + Shift + R`.
+    CtrlShiftR,
+}
+
+impl RecordHotkeyPreset {
+    /// Returns all available recording hotkey presets in display order.
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[
+            Self::CmdShiftR,
+            Self::CmdShift5,
+            Self::AltShiftR,
+            Self::CtrlShiftR,
+        ]
+    }
+
+    /// Stable machine identifier persisted in config files.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::CmdShiftR => "cmd+shift+r",
+            Self::CmdShift5 => "cmd+shift+5",
+            Self::AltShiftR => "alt+shift+r",
+            Self::CtrlShiftR => "ctrl+shift+r",
+        }
+    }
+
+    /// Parses a preset from its persisted identifier.
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "cmd+shift+r" => Some(Self::CmdShiftR),
+            "cmd+shift+5" => Some(Self::CmdShift5),
+            "alt+shift+r" => Some(Self::AltShiftR),
+            "ctrl+shift+r" => Some(Self::CtrlShiftR),
+            _ => None,
+        }
+    }
+
+    /// Compact macOS-style shortcut badge (e.g. `"⌘⇧R"`).
+    #[must_use]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::CmdShiftR => "⌘⇧R",
+            Self::CmdShift5 => "⌘⇧5",
+            Self::AltShiftR => "⌥⇧R",
+            Self::CtrlShiftR => "⌃⇧R",
+        }
+    }
+}
+
 /// Appearance theme preference for Captr's outer chrome (Preferences window).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemePreference {
@@ -254,6 +315,8 @@ impl LanguagePreference {
 pub struct AppSettings {
     /// Global shortcut used to trigger capture.
     pub capture_hotkey: CaptureHotkeyPreset,
+    /// Global shortcut used to trigger screen recording.
+    pub record_hotkey: RecordHotkeyPreset,
     /// Default preset directory when saving PNG screenshots.
     pub save_location: SaveLocation,
     /// Optional user-chosen custom directory path overriding [`Self::save_location`].
@@ -461,8 +524,9 @@ impl AppSettings {
     #[must_use]
     pub fn to_config_string(&self) -> String {
         let mut out = format!(
-            "# Captr user settings\ncapture_hotkey={}\nsave_location={}\ntheme={}\nlanguage={}\nui_element_snap={}\nannotation_color={}\nannotation_stroke_width={}\nannotation_fill_mode={}\nhighlighter_width={}\nannotation_font_size={}\nmosaic_style={}\nmosaic_draw_mode={}\nmosaic_block_size={}\nmosaic_brush_radius={}\nspotlight_dim={}\ntoolbar_tools={}\n",
+            "# Captr user settings\ncapture_hotkey={}\nrecord_hotkey={}\nsave_location={}\ntheme={}\nlanguage={}\nui_element_snap={}\nannotation_color={}\nannotation_stroke_width={}\nannotation_fill_mode={}\nhighlighter_width={}\nannotation_font_size={}\nmosaic_style={}\nmosaic_draw_mode={}\nmosaic_block_size={}\nmosaic_brush_radius={}\nspotlight_dim={}\ntoolbar_tools={}\n",
             self.capture_hotkey.id(),
+            self.record_hotkey.id(),
             self.save_location.id(),
             self.theme.id(),
             self.language.id(),
@@ -508,6 +572,11 @@ impl AppSettings {
                 "capture_hotkey" => {
                     if let Some(preset) = CaptureHotkeyPreset::from_id(value) {
                         settings.capture_hotkey = preset;
+                    }
+                }
+                "record_hotkey" => {
+                    if let Some(preset) = RecordHotkeyPreset::from_id(value) {
+                        settings.record_hotkey = preset;
                     }
                 }
                 "save_location" => {
@@ -620,6 +689,7 @@ mod tests {
     fn settings_round_trip_and_tolerant_parsing() {
         let original = AppSettings {
             capture_hotkey: CaptureHotkeyPreset::CmdShiftA,
+            record_hotkey: RecordHotkeyPreset::AltShiftR,
             save_location: SaveLocation::Pictures,
             custom_save_dir: Some("/Users/test/Screenshots".to_string()),
             theme: ThemePreference::Light,

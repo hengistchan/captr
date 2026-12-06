@@ -25,7 +25,7 @@ use crate::overlay::default_save_path;
 use crate::pin::registry::PinWindowRegistry;
 use crate::pin::spawn_smart_pin;
 use crate::settings::SharedSettings;
-use crate::tokens::{SurfaceTheme, floating_capsule_shadow_for, metrics};
+use crate::tokens::{SurfaceTheme, metrics};
 
 const SCROLL_POLL_INTERVAL_MS: u64 = 90;
 const HUD_WIDTH: f64 = 380.0;
@@ -364,10 +364,10 @@ impl Render for ScrollHudView {
             .px(px(10.0))
             .gap(px(8.0))
             .rounded(px(metrics::CAPSULE_OUTER_RADIUS))
+            .overflow_hidden()
             .bg(rgba(theme.bg))
             .border_1()
             .border_color(rgba(theme.hairline))
-            .shadow(floating_capsule_shadow_for(theme.is_dark))
             .child(
                 div()
                     .flex()

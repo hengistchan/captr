@@ -10,7 +10,7 @@ use captr_platform::WindowOverlayExt;
 use gpui_kit::{AnyWindowHandle, App, RenderImage, WeakEntity};
 use raw_window_handle::RawWindowHandle;
 
-use super::CaptureOverlayView;
+use super::{CaptureOverlayView, OverlayMode};
 
 #[derive(Clone)]
 struct RegisteredOverlay {
@@ -109,6 +109,7 @@ impl OverlayWindowRegistry {
         frame_size: PhysicalSize,
         render_image: &Arc<RenderImage>,
         window_snapshot: &Arc<WindowSnapshot>,
+        mode: OverlayMode,
         cx: &mut App,
     ) -> Option<RawWindowHandle> {
         let candidate = {
@@ -136,6 +137,7 @@ impl OverlayWindowRegistry {
                         frame_size,
                         Arc::clone(render_image),
                         Arc::clone(window_snapshot),
+                        mode,
                         window,
                         cx,
                     );

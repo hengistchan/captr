@@ -15,18 +15,19 @@ use captr_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, LogicalSize, Ph
 use captr_core::settings::{AppSettings, LanguagePreference, ResolvedLanguage};
 use captr_core::window::{WindowInfo, WindowSnapshot};
 use captr_platform::{
-    CapturedFrame, ClipboardProvider, OcrBlock, OcrEngine, OverlayWindowMode, PermissionChecker,
-    PermissionStatus, PlatformError, PlatformServices, ScreenCapturer, TextRasterizer,
-    UiElementDetector, WindowDetector, WindowOverlayExt, save_rgba_as_png,
+    ActiveRecording, CapturedFrame, ClipboardProvider, OcrBlock, OcrEngine, OverlayWindowMode,
+    PermissionChecker, PermissionStatus, PlatformError, PlatformServices, RecordingRequest,
+    ScreenCapturer, ScreenRecorder, TextRasterizer, UiElementDetector, WindowDetector,
+    WindowOverlayExt, save_rgba_as_png,
 };
 use gpui_kit::{
     AppContext, Keystroke, Modifiers, MouseButton, VisualTestAppContext, point, px, size,
 };
 use raw_window_handle::RawWindowHandle;
 
-use captr_app::overlay::CaptureOverlayView;
 use captr_app::overlay::canvas::build_render_image;
 use captr_app::overlay::registry::OverlayWindowRegistry;
+use captr_app::overlay::{CaptureOverlayView, OverlayMode};
 use captr_app::pin::SmartPinView;
 use captr_app::pin::registry::PinWindowRegistry;
 use captr_app::settings::{
@@ -136,11 +137,46 @@ impl TextRasterizer for NoopPlatform {
     }
 }
 
+struct MockRecording {
+    output_path: PathBuf,
+}
+
+impl ActiveRecording for MockRecording {
+    fn stop(self: Box<Self>) -> Result<PathBuf, PlatformError> {
+        Ok(self.output_path)
+    }
+
+    fn cancel(self: Box<Self>) {}
+}
+
+#[derive(Default)]
+struct MockRecorder {
+    started: Mutex<Vec<RecordingRequest>>,
+}
+
+impl ScreenRecorder for MockRecorder {
+    fn start_recording(
+        &self,
+        request: RecordingRequest,
+    ) -> Result<Box<dyn ActiveRecording>, PlatformError> {
+        let path = request.output_path.clone();
+        self.started.lock().unwrap().push(request);
+        Ok(Box::new(MockRecording { output_path: path }))
+    }
+}
+
 fn mock_services() -> (PlatformServices, Arc<MockClipboard>) {
+    let (services, clipboard, _) = mock_services_with_recorder();
+    (services, clipboard)
+}
+
+fn mock_services_with_recorder() -> (PlatformServices, Arc<MockClipboard>, Arc<MockRecorder>) {
     let clipboard = Arc::new(MockClipboard::default());
+    let recorder = Arc::new(MockRecorder::default());
     let noop = Arc::new(NoopPlatform);
     let services = PlatformServices {
         capturer: noop.clone(),
+        recorder: recorder.clone(),
         windows: noop.clone(),
         ui_elements: noop.clone(),
         ocr: Arc::new(MockOcrEngine),
@@ -149,7 +185,7 @@ fn mock_services() -> (PlatformServices, Arc<MockClipboard>) {
         overlay: noop.clone(),
         permissions: noop,
     };
-    (services, clipboard)
+    (services, clipboard, recorder)
 }
 
 /// Generates a realistic 1280x800 desktop wallpaper + two mock app windows so
@@ -305,6 +341,7 @@ fn main() {
         e2e_stage4_ocr_and_smart_pin_flows();
         e2e_stage_c_spotlight_and_adaptive_theme();
         e2e_stage_d_performance_regressions();
+        e2e_stage_e_screen_recording_flow();
     }
 }
 
@@ -1049,4 +1086,69 @@ fn e2e_stage_d_performance_regressions() {
         stitch_avg_ms < 25.0,
         "ScrollStitcher regressed: {stitch_avg_ms:.2} ms/frame (budget < 25.0 ms)"
     );
+}
+
+#[cfg(target_os = "macos")]
+fn e2e_stage_e_screen_recording_flow() {
+    let platform = gpui_kit::platform::current_platform(false);
+    let mut cx = VisualTestAppContext::new(platform);
+    cx.update(gpui_kit::init);
+
+    let (frame, snapshot) = synthetic_desktop_frame();
+    let render_image = build_render_image(&frame.pixels, frame.size);
+    let (services, _, recorder) = mock_services_with_recorder();
+    let registry = OverlayWindowRegistry::default();
+    let settings = SharedSettings::in_memory(AppSettings::default());
+    let display_id = frame.display.id;
+
+    let win: gpui_kit::AnyWindowHandle = cx
+        .open_offscreen_window(size(px(1280.0), px(800.0)), |window, cx| {
+            cx.new(|cx| {
+                let mut v = CaptureOverlayView::new(
+                    frame.display,
+                    frame.size,
+                    render_image,
+                    Arc::new(snapshot),
+                    services.clone(),
+                    registry.clone(),
+                    PinWindowRegistry::default(),
+                    settings.clone(),
+                    window,
+                    cx,
+                );
+                v.set_mode(OverlayMode::Record, cx);
+                v
+            })
+        })
+        .expect("open offscreen Record overlay window")
+        .into();
+    registry.register(display_id, win, None);
+    cx.run_until_parked();
+
+    // Smart Snap click on Mock Window 1 (140, 110, 620, 440) locks recording region.
+    cx.simulate_mouse_move(win, point(px(300.0), px(250.0)), None, Modifiers::none());
+    cx.run_until_parked();
+    send_click(&mut cx, win, 300.0, 250.0);
+    maybe_save_snapshot(&mut cx, win, "14_record_setup_bar.png");
+
+    // Pressing Enter in Record mode starts recording via ScreenRecorder.
+    cx.dispatch_keystroke(win, Keystroke::parse("enter").unwrap());
+    cx.run_until_parked();
+
+    let started = recorder.started.lock().unwrap();
+    assert_eq!(
+        started.len(),
+        1,
+        "expected Enter in Record mode to start a recording session"
+    );
+    let req = &started[0];
+    assert_eq!(req.phys_rect.width, 620);
+    assert_eq!(req.phys_rect.height, 440);
+    assert_eq!(
+        req.options.format,
+        captr_core::recording::RecordingFormat::Mp4
+    );
+    assert_eq!(req.options.fps, 60);
+    assert!(req.options.audio.capture_system_audio);
+    assert!(!req.options.audio.capture_microphone);
 }

@@ -97,16 +97,46 @@ pub struct MacRegionStream {
 unsafe impl Send for MacRegionStream {}
 
 impl MacRegionStream {
-    /// Starts a live `SCStream` scoped to `phys_rect` on `display`.
+    /// Starts a live `SCStream` scoped to `phys_rect` on `display` at native
+    /// resolution (30fps, cursor hidden — ideal for Scroll Capture).
     pub(crate) fn start(
         display: &SCDisplay,
         excluding_windows: &NSArray<SCWindow>,
         phys_rect: PhysicalRect,
         scale_factor: f64,
     ) -> Result<Self, PlatformError> {
-        if phys_rect.width == 0 || phys_rect.height == 0 {
+        Self::start_configured(
+            display,
+            excluding_windows,
+            phys_rect,
+            scale_factor,
+            PhysicalSize::new(phys_rect.width, phys_rect.height),
+            30,
+            false,
+        )
+    }
+
+    /// Starts a live `SCStream` with explicit hardware output dimensions
+    /// (`setScalesToFit` when downscaling), frame rate, and cursor visibility.
+    ///
+    /// Offloads Retina-to-GIF downscaling directly to Apple Silicon's GPU /
+    /// IOSurface compositor instead of running software scaling on the CPU.
+    pub(crate) fn start_configured(
+        display: &SCDisplay,
+        excluding_windows: &NSArray<SCWindow>,
+        phys_rect: PhysicalRect,
+        scale_factor: f64,
+        output_size: PhysicalSize,
+        fps: u32,
+        shows_cursor: bool,
+    ) -> Result<Self, PlatformError> {
+        if phys_rect.width == 0
+            || phys_rect.height == 0
+            || output_size.width == 0
+            || output_size.height == 0
+        {
             return Err(PlatformError::Backend(
-                "scroll capture region was empty".to_string(),
+                "stream capture region was empty".to_string(),
             ));
         }
         let scale = scale_factor.max(1.0);
@@ -120,6 +150,8 @@ impl MacRegionStream {
                 f64::from(phys_rect.height) / scale,
             ),
         );
+        let needs_scale =
+            output_size.width != phys_rect.width || output_size.height != phys_rect.height;
 
         let (tx, rx) = mpsc::sync_channel::<RgbaImageData>(3);
         let stopped = Arc::new(AtomicBool::new(false));
@@ -135,19 +167,19 @@ impl MacRegionStream {
             );
             let config = SCStreamConfiguration::new();
             config.setSourceRect(source_rect);
-            config.setWidth(phys_rect.width as usize);
-            config.setHeight(phys_rect.height as usize);
-            config.setScalesToFit(false);
+            config.setWidth(output_size.width as usize);
+            config.setHeight(output_size.height as usize);
+            config.setScalesToFit(needs_scale);
             config.setCaptureResolution(SCCaptureResolutionType::Best);
             config.setPixelFormat(kCVPixelFormatType_32BGRA);
             config.setMinimumFrameInterval(CMTime {
                 value: 1,
-                timescale: 30,
+                timescale: fps.clamp(5, 60) as i32,
                 flags: CMTimeFlags::Valid,
                 epoch: 0,
             });
             config.setQueueDepth(3);
-            config.setShowsCursor(false);
+            config.setShowsCursor(shows_cursor);
             config.setColorSpaceName(kCGColorSpaceSRGB);
 
             let stream = SCStream::initWithFilter_configuration_delegate(

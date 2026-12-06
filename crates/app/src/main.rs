@@ -26,9 +26,9 @@ use raw_window_handle::HasWindowHandle;
 use tracing_subscriber::EnvFilter;
 
 use captr_app::i18n::resolve_language;
-use captr_app::overlay::CaptureOverlayView;
 use captr_app::overlay::canvas::build_render_image_owned_bgra;
 use captr_app::overlay::registry::OverlayWindowRegistry;
+use captr_app::overlay::{CaptureOverlayView, OverlayMode};
 use captr_app::pin::registry::PinWindowRegistry;
 use captr_app::settings::{PreferencesWindowRegistry, SharedSettings, apply_theme_preference};
 
@@ -65,6 +65,7 @@ fn bootstrap_app(cx: &mut App) {
     let active_pins = PinWindowRegistry::default();
     let prefs_window = PreferencesWindowRegistry::default();
     let initial_hotkey = settings.get().capture_hotkey;
+    let initial_record_hotkey = settings.get().record_hotkey;
     let initial_lang = resolve_language(settings.get().language);
 
     // Prewarm ScreenCaptureKit display metadata off the main thread once
@@ -87,9 +88,14 @@ fn bootstrap_app(cx: &mut App) {
             .await;
 
         let shell_handle = cx.update(|_| {
-            init_platform_shell(initial_hotkey, initial_lang, move |event| {
-                let _ = tx.try_send(event);
-            })
+            init_platform_shell(
+                initial_hotkey,
+                initial_record_hotkey,
+                initial_lang,
+                move |event| {
+                    let _ = tx.try_send(event);
+                },
+            )
         });
         let _keep_shell = match shell_handle {
             Ok(handle) => handle,
@@ -113,7 +119,33 @@ fn bootstrap_app(cx: &mut App) {
                     let prefs = prefs_window.clone();
                     let settings = settings.clone();
                     cx.update(|cx| {
-                        start_capture_session(services, registry, pins, prefs, settings, cx);
+                        start_capture_session(
+                            services,
+                            registry,
+                            pins,
+                            prefs,
+                            settings,
+                            OverlayMode::Screenshot,
+                            cx,
+                        );
+                    });
+                }
+                ShellEvent::RecordScreen => {
+                    let services = services.clone();
+                    let registry = active_overlays.clone();
+                    let pins = active_pins.clone();
+                    let prefs = prefs_window.clone();
+                    let settings = settings.clone();
+                    cx.update(|cx| {
+                        start_capture_session(
+                            services,
+                            registry,
+                            pins,
+                            prefs,
+                            settings,
+                            OverlayMode::Record,
+                            cx,
+                        );
                     });
                 }
                 ShellEvent::CancelCapture => {
@@ -144,6 +176,7 @@ fn start_capture_session(
     pin_registry: PinWindowRegistry,
     prefs_window: PreferencesWindowRegistry,
     settings: SharedSettings,
+    mode: OverlayMode,
     cx: &mut App,
 ) {
     let session_started = Instant::now();
@@ -241,6 +274,7 @@ fn start_capture_session(
                     phys_size,
                     &render_image,
                     &window_snapshot,
+                    mode,
                     cx,
                 ) {
                     reused_count += 1;
@@ -288,7 +322,7 @@ fn start_capture_session(
                         raw_handle = Some(handle.as_raw());
                     }
                     let view = cx.new(|cx| {
-                        CaptureOverlayView::new(
+                        let mut v = CaptureOverlayView::new(
                             display,
                             phys_size,
                             render_image,
@@ -299,7 +333,9 @@ fn start_capture_session(
                             cfg,
                             window,
                             cx,
-                        )
+                        );
+                        v.set_mode(mode, cx);
+                        v
                     });
                     weak_view = Some(view.downgrade());
                     view

@@ -4,6 +4,9 @@ use std::ffi::c_void;
 use std::process::Command;
 use std::ptr;
 
+use block2::RcBlock;
+use objc2::runtime::Bool;
+use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFRetained, CFString};
 use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
 
@@ -68,6 +71,69 @@ impl PermissionChecker for MacPermissionChecker {
             );
             Err(PlatformError::PermissionDenied("Accessibility"))
         }
+    }
+
+    fn microphone_status(&self) -> PermissionStatus {
+        // SAFETY: `AVMediaTypeAudio` is a static Apple constant and
+        // `authorizationStatusForMediaType:` is a thread-safe class getter.
+        let status = unsafe {
+            let Some(media_type) = AVMediaTypeAudio else {
+                return PermissionStatus::Denied;
+            };
+            AVCaptureDevice::authorizationStatusForMediaType(media_type)
+        };
+        if status == AVAuthorizationStatus::Authorized {
+            PermissionStatus::Granted
+        } else {
+            PermissionStatus::Denied
+        }
+    }
+
+    fn request_microphone(&self) -> Result<(), PlatformError> {
+        if self.microphone_status() == PermissionStatus::Granted {
+            return Ok(());
+        }
+        // SAFETY: Queries AVFoundation microphone authorization status; safe to
+        // call from any thread.
+        let (media_type, current) = unsafe {
+            let Some(media_type) = AVMediaTypeAudio else {
+                return Err(PlatformError::PermissionDenied("Microphone"));
+            };
+            (
+                media_type,
+                AVCaptureDevice::authorizationStatusForMediaType(media_type),
+            )
+        };
+
+        if current == AVAuthorizationStatus::NotDetermined {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
+            let tx_slot = std::sync::Mutex::new(Some(tx));
+            let block = RcBlock::new(move |granted: Bool| {
+                if let Ok(mut guard) = tx_slot.lock()
+                    && let Some(sender) = guard.take()
+                {
+                    let _ = sender.send(granted.as_bool());
+                }
+            });
+            // SAFETY: Requests microphone access via AVFoundation's standard
+            // async permission sheet; the completion handler fires on an
+            // arbitrary dispatch queue with the user's Allow/Deny decision.
+            unsafe {
+                AVCaptureDevice::requestAccessForMediaType_completionHandler(media_type, &block);
+            }
+            if rx.recv().unwrap_or(false) {
+                return Ok(());
+            }
+            return Err(PlatformError::PermissionDenied("Microphone"));
+        }
+
+        if current == AVAuthorizationStatus::Denied || current == AVAuthorizationStatus::Restricted
+        {
+            open_system_settings_pane(
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
+            );
+        }
+        Err(PlatformError::PermissionDenied("Microphone"))
     }
 }
 

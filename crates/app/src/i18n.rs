@@ -129,6 +129,26 @@ pub struct Strings {
     pub pin_ocr_loading: &'static str,
     pub pin_no_text: &'static str,
     pub pin_copied_image: &'static str,
+
+    // Screen Recording
+    pub record_shortcut: &'static str,
+    pub record_shortcut_desc: &'static str,
+    pub rec_start: &'static str,
+    pub rec_stop: &'static str,
+    pub rec_cancel: &'static str,
+    pub rec_sys_audio: &'static str,
+    pub rec_mic: &'static str,
+    pub rec_mic_denied: &'static str,
+    pub rec_saving: &'static str,
+    pub rec_preview_title: &'static str,
+    pub rec_preview_loading: &'static str,
+    pub rec_preview_ready: &'static str,
+    pub rec_play: &'static str,
+    pub rec_pause: &'static str,
+    pub rec_open_player: &'static str,
+    pub rec_discard: &'static str,
+    pub rec_copy_file: &'static str,
+    pub rec_save_local: &'static str,
 }
 
 const EN: Strings = Strings {
@@ -238,6 +258,25 @@ const EN: Strings = Strings {
     pin_ocr_loading: "OCR…",
     pin_no_text: "No text detected",
     pin_copied_image: "Copied image",
+
+    record_shortcut: "Record shortcut",
+    record_shortcut_desc: "Global hotkey to start screen recording",
+    rec_start: "Record",
+    rec_stop: "Stop",
+    rec_cancel: "Cancel recording (Esc)",
+    rec_sys_audio: "System Audio",
+    rec_mic: "Mic",
+    rec_mic_denied: "Grant Microphone permission in System Settings",
+    rec_saving: "Saving…",
+    rec_preview_title: "Recording Preview",
+    rec_preview_loading: "Loading preview…",
+    rec_preview_ready: "Recording ready",
+    rec_play: "Play",
+    rec_pause: "Pause",
+    rec_open_player: "Open in Player",
+    rec_discard: "Discard",
+    rec_copy_file: "Copy to Clipboard",
+    rec_save_local: "Save to Disk",
 };
 
 const ZH_CN: Strings = Strings {
@@ -347,6 +386,25 @@ const ZH_CN: Strings = Strings {
     pin_ocr_loading: "识别中…",
     pin_no_text: "未检测到文字",
     pin_copied_image: "已复制图片",
+
+    record_shortcut: "录屏快捷键",
+    record_shortcut_desc: "随时唤起区域/窗口录屏的全局快捷键",
+    rec_start: "开始录制",
+    rec_stop: "停止",
+    rec_cancel: "取消录制 (Esc)",
+    rec_sys_audio: "系统音频",
+    rec_mic: "麦克风",
+    rec_mic_denied: "请在系统设置中授予麦克风权限",
+    rec_saving: "正在保存…",
+    rec_preview_title: "录屏预览",
+    rec_preview_loading: "正在加载预览…",
+    rec_preview_ready: "录制已完成",
+    rec_play: "播放",
+    rec_pause: "暂停",
+    rec_open_player: "用播放器打开",
+    rec_discard: "丢弃",
+    rec_copy_file: "复制到剪贴板",
+    rec_save_local: "保存到本地",
 };
 
 /// Returns the static localized [`Strings`] table for `lang`.

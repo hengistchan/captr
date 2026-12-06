@@ -1,9 +1,12 @@
 //! Cross-platform OS capability traits and DTOs.
 
+use std::path::PathBuf;
+
 use captr_core::annotation::AnnotationShape;
 use captr_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalRect, PhysicalSize};
 use captr_core::image::{PixelFormat, RgbaImageData, crop_to_rgba, swap_red_blue_in_place};
-use captr_core::settings::{CaptureHotkeyPreset, ResolvedLanguage};
+use captr_core::recording::RecordingOptions;
+use captr_core::settings::{CaptureHotkeyPreset, RecordHotkeyPreset, ResolvedLanguage};
 use captr_core::window::WindowSnapshot;
 use raw_window_handle::RawWindowHandle;
 
@@ -110,6 +113,54 @@ pub trait ScreenCapturer: Send + Sync {
     }
 }
 
+/// Parameters for starting a screen recording session (MP4 or GIF).
+#[derive(Debug, Clone)]
+pub struct RecordingRequest {
+    /// Target display identifier.
+    pub display_id: u32,
+    /// Display-local physical pixel region to record.
+    pub phys_rect: PhysicalRect,
+    /// Backing scale factor of the target display.
+    pub scale_factor: f64,
+    /// Output format (MP4 / GIF), FPS, audio toggles, and cursor visibility.
+    pub options: RecordingOptions,
+    /// Destination file path (`.mp4` or `.gif`).
+    pub output_path: PathBuf,
+    /// Optional PID whose windows (e.g. Captr's Recording HUD & border) should
+    /// be excluded from the recording.
+    pub exclude_pid: Option<i32>,
+}
+
+/// A single decoded RGBA8 preview frame with display duration for the
+/// post-recording preview player.
+#[derive(Debug, Clone)]
+pub struct PreviewFrame {
+    /// Physical pixel dimensions of this preview frame.
+    pub size: PhysicalSize,
+    /// Tightly packed RGBA8 pixel data.
+    pub rgba: Vec<u8>,
+    /// How long to display this frame before advancing (milliseconds).
+    pub delay_ms: u64,
+}
+
+/// Handle to an active in-progress screen recording session.
+pub trait ActiveRecording: Send {
+    /// Stops recording, flushes the output file to disk, and returns its path.
+    fn stop(self: Box<Self>) -> Result<PathBuf, PlatformError>;
+
+    /// Stops recording and deletes any partial output file.
+    fn cancel(self: Box<Self>);
+}
+
+/// Starts hardware-accelerated MP4 or animated GIF screen recordings.
+pub trait ScreenRecorder: Send + Sync {
+    /// Starts recording the requested display region and returns an active session handle.
+    fn start_recording(
+        &self,
+        request: RecordingRequest,
+    ) -> Result<Box<dyn ActiveRecording>, PlatformError>;
+}
+
 /// Snapshots Z-ordered desktop window geometry at capture trigger time.
 pub trait WindowDetector: Send + Sync {
     /// Returns a front-to-back snapshot of visible desktop windows.
@@ -169,6 +220,12 @@ pub trait ClipboardProvider: Send + Sync {
 
     /// Copies UTF-8 plain text to the system clipboard.
     fn write_text(&self, text: &str) -> Result<(), PlatformError>;
+
+    /// Copies a local file URL (e.g. recorded `.mp4` or `.gif`) to the OS
+    /// clipboard so it can be pasted directly into Finder, chat apps, or PRs.
+    fn write_file_url(&self, _path: &std::path::Path) -> Result<(), PlatformError> {
+        Err(PlatformError::Unimplemented("clipboard file URL"))
+    }
 }
 
 /// Platform-agnostic global hotkey specification.
@@ -316,6 +373,12 @@ pub trait WindowOverlayExt: Send + Sync {
         Ok(())
     }
 
+    /// Re-registers the system-wide screen-recording shortcut live (and updates
+    /// the menu-bar label) without restarting Captr.
+    fn set_record_hotkey(&self, _preset: RecordHotkeyPreset) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
     /// Updates native OS shell labels (e.g. menu-bar dropdown items) live when
     /// the user changes the display language.
     fn set_shell_language(&self, _lang: ResolvedLanguage) -> Result<(), PlatformError> {
@@ -353,4 +416,20 @@ pub trait PermissionChecker: Send + Sync {
     /// Explicitly prompts for Accessibility permission (called only when the
     /// user enables UI-element Smart Snap in Preferences).
     fn request_accessibility(&self) -> Result<(), PlatformError>;
+
+    /// Checks Microphone permission without prompting.
+    fn microphone_status(&self) -> PermissionStatus {
+        PermissionStatus::Denied
+    }
+
+    /// Explicitly prompts for Microphone permission (called only when the user
+    /// toggles Microphone recording ON).
+    ///
+    /// On first prompt this may block waiting for the user's response in the
+    /// system authorization sheet, so callers should invoke it off the UI
+    /// thread. Returns `Ok(())` if granted, or `Err(PlatformError::PermissionDenied)`
+    /// if denied or restricted.
+    fn request_microphone(&self) -> Result<(), PlatformError> {
+        Ok(())
+    }
 }

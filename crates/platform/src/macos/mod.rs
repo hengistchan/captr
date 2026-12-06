@@ -14,6 +14,7 @@ pub mod clipboard;
 pub mod ocr;
 pub mod overlay;
 pub mod permissions;
+pub mod recorder;
 pub mod stream;
 pub mod text;
 pub mod windows;
@@ -24,6 +25,7 @@ pub use clipboard::MacClipboardProvider;
 pub use ocr::MacVisionOcrEngine;
 pub use overlay::MacWindowOverlayExt;
 pub use permissions::MacPermissionChecker;
+pub use recorder::MacScreenRecorder;
 pub use text::MacTextRasterizer;
 pub use windows::MacWindowDetector;
 
@@ -42,7 +44,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use captr_core::coords::PhysicalSize;
-use captr_core::settings::{CaptureHotkeyPreset, ResolvedLanguage};
+use captr_core::settings::{CaptureHotkeyPreset, RecordHotkeyPreset, ResolvedLanguage};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager as NativeHotKeyManager, HotKeyState};
 use objc2::rc::Retained;
@@ -66,6 +68,7 @@ pub struct MacShellGuard {
 }
 
 static ACTIVE_CAPTURE_HOTKEY_ID: AtomicU32 = AtomicU32::new(0);
+static ACTIVE_RECORD_HOTKEY_ID: AtomicU32 = AtomicU32::new(0);
 static STARTUP_HOTKEY_FAILED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -79,8 +82,11 @@ struct LiveCaptureHotkey {
     manager: NativeHotKeyManager,
     current: HotKey,
     current_preset: CaptureHotkeyPreset,
+    current_record: HotKey,
+    current_record_preset: RecordHotkeyPreset,
     current_lang: ResolvedLanguage,
     capture_menu_item: MenuItem,
+    record_menu_item: MenuItem,
     preferences_item: MenuItem,
     quit_item: MenuItem,
 }
@@ -88,15 +94,18 @@ struct LiveCaptureHotkey {
 fn tray_labels(
     lang: ResolvedLanguage,
     preset: CaptureHotkeyPreset,
-) -> (String, &'static str, &'static str) {
+    record_preset: RecordHotkeyPreset,
+) -> (String, String, &'static str, &'static str) {
     match lang {
         ResolvedLanguage::En => (
             format!("Capture Area ({})", preset.display_label()),
+            format!("Record Screen ({})", record_preset.display_label()),
             "Preferences…",
             "Quit Captr",
         ),
         ResolvedLanguage::ZhCn => (
             format!("截取区域 ({})", preset.display_label()),
+            format!("录制屏幕 ({})", record_preset.display_label()),
             "偏好设置…",
             "退出 Captr",
         ),
@@ -130,6 +139,23 @@ fn preset_to_hotkey(preset: CaptureHotkeyPreset) -> HotKey {
     }
 }
 
+fn record_preset_to_hotkey(preset: RecordHotkeyPreset) -> HotKey {
+    match preset {
+        RecordHotkeyPreset::CmdShiftR => {
+            HotKey::new(Some(Modifiers::META | Modifiers::SHIFT), Code::KeyR)
+        }
+        RecordHotkeyPreset::CmdShift5 => {
+            HotKey::new(Some(Modifiers::META | Modifiers::SHIFT), Code::Digit5)
+        }
+        RecordHotkeyPreset::AltShiftR => {
+            HotKey::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyR)
+        }
+        RecordHotkeyPreset::CtrlShiftR => {
+            HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyR)
+        }
+    }
+}
+
 /// Re-registers the global capture shortcut live on the macOS main thread and
 /// updates the menu-bar `"Capture Area (...)"` label.
 pub(crate) fn set_capture_hotkey(preset: CaptureHotkeyPreset) -> Result<(), PlatformError> {
@@ -153,12 +179,46 @@ pub(crate) fn set_capture_hotkey(preset: CaptureHotkeyPreset) -> Result<(), Plat
         live.current = next;
         live.current_preset = preset;
         ACTIVE_CAPTURE_HOTKEY_ID.store(next.id(), Ordering::Release);
-        let (capture_text, _, _) = tray_labels(live.current_lang, preset);
+        let (capture_text, _, _, _) =
+            tray_labels(live.current_lang, preset, live.current_record_preset);
         live.capture_menu_item.set_text(capture_text);
         tracing::info!(
             hotkey = preset.display_label(),
             hotkey_id = next.id(),
             "updated global capture hotkey live"
+        );
+        Ok(())
+    })
+}
+
+/// Re-registers the global screen-recording shortcut live on the macOS main
+/// thread and updates the menu-bar `"Record Screen (...)"` label.
+pub(crate) fn set_record_hotkey(preset: RecordHotkeyPreset) -> Result<(), PlatformError> {
+    let _mtm = MainThreadMarker::new().ok_or(PlatformError::NotMainThread)?;
+    let next = record_preset_to_hotkey(preset);
+
+    LIVE_CAPTURE_HOTKEY.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(live) = guard.as_mut() else {
+            return Ok(());
+        };
+        if live.current_record.id() == next.id() {
+            return Ok(());
+        }
+        let _ = live.manager.unregister(live.current_record);
+        if let Err(err) = live.manager.register(next) {
+            let _ = live.manager.register(live.current_record);
+            return Err(PlatformError::Hotkey(err.to_string()));
+        }
+        live.current_record = next;
+        live.current_record_preset = preset;
+        ACTIVE_RECORD_HOTKEY_ID.store(next.id(), Ordering::Release);
+        let (_, record_text, _, _) = tray_labels(live.current_lang, live.current_preset, preset);
+        live.record_menu_item.set_text(record_text);
+        tracing::info!(
+            hotkey = preset.display_label(),
+            hotkey_id = next.id(),
+            "updated global record hotkey live"
         );
         Ok(())
     })
@@ -174,8 +234,10 @@ pub(crate) fn set_shell_language(lang: ResolvedLanguage) -> Result<(), PlatformE
             return Ok(());
         };
         live.current_lang = lang;
-        let (capture_text, prefs_text, quit_text) = tray_labels(lang, live.current_preset);
+        let (capture_text, record_text, prefs_text, quit_text) =
+            tray_labels(lang, live.current_preset, live.current_record_preset);
         live.capture_menu_item.set_text(capture_text);
+        live.record_menu_item.set_text(record_text);
         live.preferences_item.set_text(prefs_text);
         live.quit_item.set_text(quit_text);
         Ok(())
@@ -223,12 +285,13 @@ pub(crate) fn set_capture_escape_hotkey_enabled(enabled: bool) -> Result<(), Pla
 /// menu callbacks (0% idle CPU, sub-millisecond trigger latency).
 pub fn init_macos_shell(
     initial_hotkey: CaptureHotkeyPreset,
+    initial_record_hotkey: RecordHotkeyPreset,
     initial_language: ResolvedLanguage,
     on_event: Arc<dyn Fn(ShellEvent) + Send + Sync>,
 ) -> Result<MacShellGuard, PlatformError> {
     configure_menu_bar_only_app()?;
 
-    let tray = MacTrayManager::new(initial_hotkey, initial_language)?;
+    let tray = MacTrayManager::new(initial_hotkey, initial_record_hotkey, initial_language)?;
 
     let live_manager =
         NativeHotKeyManager::new().map_err(|err| PlatformError::Hotkey(err.to_string()))?;
@@ -250,7 +313,24 @@ pub fn init_macos_shell(
         );
     }
 
+    let initial_record = record_preset_to_hotkey(initial_record_hotkey);
+    if let Err(err) = live_manager.register(initial_record) {
+        tracing::warn!(
+            error = %err,
+            hotkey = initial_record_hotkey.display_label(),
+            "failed to register initial global record hotkey"
+        );
+    } else {
+        ACTIVE_RECORD_HOTKEY_ID.store(initial_record.id(), Ordering::Release);
+        tracing::info!(
+            hotkey = initial_record_hotkey.display_label(),
+            hotkey_id = initial_record.id(),
+            "registered global record hotkey"
+        );
+    }
+
     let capture_menu_item = tray.capture_item.clone();
+    let record_menu_item = tray.record_item.clone();
     let preferences_item = tray.preferences_item.clone();
     let quit_item = tray.quit_item.clone();
     LIVE_CAPTURE_HOTKEY.with(|cell| {
@@ -258,8 +338,11 @@ pub fn init_macos_shell(
             manager: live_manager,
             current: initial,
             current_preset: initial_hotkey,
+            current_record: initial_record,
+            current_record_preset: initial_record_hotkey,
             current_lang: initial_language,
             capture_menu_item,
+            record_menu_item,
             preferences_item,
             quit_item,
         });
@@ -273,19 +356,25 @@ pub fn init_macos_shell(
             return;
         }
         let active_capture_id = ACTIVE_CAPTURE_HOTKEY_ID.load(Ordering::Acquire);
+        let active_record_id = ACTIVE_RECORD_HOTKEY_ID.load(Ordering::Acquire);
         if active_capture_id != 0 && event.id() == active_capture_id {
             hotkey_cb(ShellEvent::Capture);
+        } else if active_record_id != 0 && event.id() == active_record_id {
+            hotkey_cb(ShellEvent::RecordScreen);
         } else if event.id() == escape_hotkey_id {
             hotkey_cb(ShellEvent::CancelCapture);
         }
     }));
 
     let capture_id = tray.capture_id.clone();
+    let record_id = tray.record_id.clone();
     let preferences_id = tray.preferences_id.clone();
     let quit_id = tray.quit_id.clone();
     MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
         if event.id == capture_id {
             on_event(ShellEvent::Capture);
+        } else if event.id == record_id {
+            on_event(ShellEvent::RecordScreen);
         } else if event.id == preferences_id {
             on_event(ShellEvent::OpenPreferences);
         } else if event.id == quit_id {
@@ -440,9 +529,11 @@ pub struct MacTrayManager {
     _click_target: Option<Retained<StatusItemClickTarget>>,
     _menu: Menu,
     capture_item: MenuItem,
+    record_item: MenuItem,
     preferences_item: MenuItem,
     quit_item: MenuItem,
     capture_id: MenuId,
+    record_id: MenuId,
     preferences_id: MenuId,
     quit_id: MenuId,
 }
@@ -459,24 +550,34 @@ impl MacTrayManager {
     /// Must be called on the macOS main thread after `NSApplication` is initialized.
     pub fn new(
         initial_hotkey: CaptureHotkeyPreset,
+        initial_record_hotkey: RecordHotkeyPreset,
         initial_language: ResolvedLanguage,
     ) -> Result<Self, PlatformError> {
         let mtm = MainThreadMarker::new().ok_or(PlatformError::NotMainThread)?;
 
-        let (capture_text, prefs_text, quit_text) = tray_labels(initial_language, initial_hotkey);
+        let (capture_text, record_text, prefs_text, quit_text) =
+            tray_labels(initial_language, initial_hotkey, initial_record_hotkey);
 
         let menu = Menu::new();
         let capture_item = MenuItem::new(capture_text, true, None);
+        let record_item = MenuItem::new(record_text, true, None);
         let preferences_item = MenuItem::new(prefs_text, true, None);
         let separator = PredefinedMenuItem::separator();
         let quit_item = MenuItem::new(quit_text, true, None);
 
         let capture_id = capture_item.id().clone();
+        let record_id = record_item.id().clone();
         let preferences_id = preferences_item.id().clone();
         let quit_id = quit_item.id().clone();
 
-        menu.append_items(&[&capture_item, &preferences_item, &separator, &quit_item])
-            .map_err(|err| PlatformError::Tray(err.to_string()))?;
+        menu.append_items(&[
+            &capture_item,
+            &record_item,
+            &preferences_item,
+            &separator,
+            &quit_item,
+        ])
+        .map_err(|err| PlatformError::Tray(err.to_string()))?;
 
         let status_bar = NSStatusBar::systemStatusBar();
         let status_item = status_bar.statusItemWithLength(NSSquareStatusItemLength);
@@ -513,9 +614,11 @@ impl MacTrayManager {
             _click_target: click_target,
             _menu: menu,
             capture_item,
+            record_item,
             preferences_item,
             quit_item,
             capture_id,
+            record_id,
             preferences_id,
             quit_id,
         })

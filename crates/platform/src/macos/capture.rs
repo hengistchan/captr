@@ -71,7 +71,7 @@ impl MacScreenCapturer {
         Self::default()
     }
 
-    fn get_or_fetch_shareable(
+    pub(crate) fn get_or_fetch_shareable(
         &self,
         signature: &[(CGDirectDisplayID, u32, u32)],
         force_refresh: bool,
@@ -365,7 +365,7 @@ impl ScreenCapturer for MacScreenCapturer {
     }
 }
 
-fn excluding_windows_for_pid(
+pub(crate) fn excluding_windows_for_pid(
     shareable: &SCShareableContent,
     exclude_pid: Option<i32>,
 ) -> Retained<NSArray<SCWindow>> {
@@ -445,7 +445,9 @@ fn dispatch_region_capture(
     rx
 }
 
-fn compute_display_signature(displays: &[DisplayInfo]) -> Result<DisplaySignature, PlatformError> {
+pub(crate) fn compute_display_signature(
+    displays: &[DisplayInfo],
+) -> Result<DisplaySignature, PlatformError> {
     let mut sig = Vec::with_capacity(displays.len());
     for info in displays {
         let physical = info
@@ -587,7 +589,10 @@ fn dispatch_display_capture(
 /// macOS `SCScreenshotManager` format), copies raw pixel bytes directly from
 /// `CGDataProvider` with zero colorspace redraw. Otherwise falls back to a
 /// lossless BGRA8 `CGBitmapContext` render.
-fn cg_image_to_bgra(image: &CGImage, size: PhysicalSize) -> Result<(Vec<u8>, bool), PlatformError> {
+pub(crate) fn cg_image_to_bgra(
+    image: &CGImage,
+    size: PhysicalSize,
+) -> Result<(Vec<u8>, bool), PlatformError> {
     let width = size.width as usize;
     let height = size.height as usize;
     let row_bytes = width

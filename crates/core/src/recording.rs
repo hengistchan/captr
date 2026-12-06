@@ -1,0 +1,335 @@
+//! Pure-Rust domain models and helpers for Screen Recording (MP4 & GIF).
+
+use crate::coords::PhysicalSize;
+
+/// Supported screen-recording output container/codec formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RecordingFormat {
+    /// Hardware-accelerated H.264 MPEG-4 video (`SCRecordingOutput` on macOS 15+).
+    #[default]
+    Mp4,
+    /// Animated GIF (palette-quantized, no audio, ideal for PRs & chat).
+    Gif,
+}
+
+impl RecordingFormat {
+    /// File extension without leading dot.
+    #[must_use]
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Gif => "gif",
+        }
+    }
+
+    /// Compact uppercase UI badge label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Mp4 => "MP4",
+            Self::Gif => "GIF",
+        }
+    }
+
+    /// Recommended default frame rate for this format.
+    #[must_use]
+    pub const fn default_fps(self) -> u32 {
+        match self {
+            Self::Mp4 => 60,
+            Self::Gif => 15,
+        }
+    }
+
+    /// Returns `true` when this format supports audio tracks.
+    #[must_use]
+    pub const fn supports_audio(self) -> bool {
+        matches!(self, Self::Mp4)
+    }
+}
+
+/// Pre-recording audio source toggles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RecordingAudioConfig {
+    /// Record desktop / application system audio.
+    pub capture_system_audio: bool,
+    /// Record microphone input (progressive permission requested only when enabled).
+    pub capture_microphone: bool,
+}
+
+/// Supported MP4 video codecs for hardware-accelerated `SCRecordingOutput`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VideoCodec {
+    /// Universal H.264 hardware encoding (broadest compatibility).
+    #[default]
+    H264,
+    /// Apple Silicon HEVC (H.265) hardware encoding (sharper UI text, ~35–45% smaller).
+    Hevc,
+}
+
+impl VideoCodec {
+    /// Compact UI badge label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::Hevc => "HEVC",
+        }
+    }
+}
+
+/// Complete recording options configured in the Recording Setup Capsule before
+/// starting capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordingOptions {
+    /// Output format (`MP4` or `GIF`).
+    pub format: RecordingFormat,
+    /// Video codec used when `format == RecordingFormat::Mp4`.
+    pub codec: VideoCodec,
+    /// Target frame rate (`10`, `15`, `30`, or `60`).
+    pub fps: u32,
+    /// Audio source selections (ignored automatically when `format == Gif`).
+    pub audio: RecordingAudioConfig,
+    /// Whether the mouse cursor is included in the recorded video.
+    pub shows_cursor: bool,
+}
+
+impl Default for RecordingOptions {
+    fn default() -> Self {
+        Self {
+            format: RecordingFormat::Mp4,
+            codec: VideoCodec::H264,
+            fps: RecordingFormat::Mp4.default_fps(),
+            audio: RecordingAudioConfig {
+                capture_system_audio: true,
+                capture_microphone: false,
+            },
+            shows_cursor: true,
+        }
+    }
+}
+
+impl RecordingOptions {
+    /// Switches the output format and updates the FPS to that format's default.
+    pub fn set_format(&mut self, format: RecordingFormat) {
+        if self.format != format {
+            self.format = format;
+            self.fps = format.default_fps();
+        }
+    }
+
+    /// Effective audio configuration taking format capabilities into account
+    /// (GIF never records audio).
+    #[must_use]
+    pub const fn effective_audio(self) -> RecordingAudioConfig {
+        if self.format.supports_audio() {
+            self.audio
+        } else {
+            RecordingAudioConfig {
+                capture_system_audio: false,
+                capture_microphone: false,
+            }
+        }
+    }
+}
+
+/// Rounds physical pixel dimensions down to even numbers (`>= 16×16`) as
+/// required by hardware H.264 / VideoToolbox encoders.
+#[must_use]
+pub fn even_physical_dimensions(size: PhysicalSize) -> PhysicalSize {
+    let w = (size.width & !1).max(16);
+    let h = (size.height & !1).max(16);
+    PhysicalSize::new(w, h)
+}
+
+/// Formats an elapsed recording duration in seconds as `MM:SS` (or `H:MM:SS`
+/// once >= 1 hour).
+#[must_use]
+pub fn format_recording_duration(total_secs: u64) -> String {
+    let hours = total_secs / 3600;
+    let minutes = (total_secs % 3600) / 60;
+    let seconds = total_secs % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
+}
+
+/// Generates a timestamped default output filename for a screen recording.
+#[must_use]
+pub fn default_recording_filename(format: RecordingFormat, unix_secs: u64) -> String {
+    format!("Captr-Recording-{unix_secs}.{}", format.extension())
+}
+
+/// Minimal changed sub-rectangle between two consecutive GIF RGBA8 frames.
+///
+/// Unchanged pixels inside the sub-rectangle have their alpha channel set to
+/// `0` (transparent) so the GIF encoder (`DisposalMethod::Keep`) can compress
+/// static UI regions away, cutting file size by 60–85% on desktop recordings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GifDeltaPatch {
+    /// Left X offset in pixels.
+    pub left: u16,
+    /// Top Y offset in pixels.
+    pub top: u16,
+    /// Sub-rectangle width in pixels (`>= 1`).
+    pub width: u16,
+    /// Sub-rectangle height in pixels (`>= 1`).
+    pub height: u16,
+    /// Tightly packed RGBA8 buffer (`width * height * 4`) with unchanged pixels
+    /// marked transparent (`alpha = 0`).
+    pub rgba: Vec<u8>,
+}
+
+/// Computes the tight changed sub-rectangle between `prev` and `curr` (both
+/// tightly packed `width × height` RGBA8 buffers).
+///
+/// Returns `None` when every pixel's per-channel RGB difference is `<= threshold`
+/// (static frame), allowing the caller to extend the previous frame's delay
+/// without writing any bytes.
+#[must_use]
+pub fn compute_gif_delta_patch(
+    prev: &[u8],
+    curr: &[u8],
+    width: u32,
+    height: u32,
+    threshold: u8,
+) -> Option<GifDeltaPatch> {
+    let w = width as usize;
+    let h = height as usize;
+    let expected = w.checked_mul(h)?.checked_mul(4)?;
+    if prev.len() < expected || curr.len() < expected || w == 0 || h == 0 {
+        return None;
+    }
+
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+
+    for y in 0..h {
+        let row_off = y * w * 4;
+        for x in 0..w {
+            let i = row_off + x * 4;
+            if curr[i].abs_diff(prev[i]) > threshold
+                || curr[i + 1].abs_diff(prev[i + 1]) > threshold
+                || curr[i + 2].abs_diff(prev[i + 2]) > threshold
+            {
+                if x < min_x {
+                    min_x = x;
+                }
+                if x > max_x {
+                    max_x = x;
+                }
+                if y < min_y {
+                    min_y = y;
+                }
+                if y > max_y {
+                    max_y = y;
+                }
+            }
+        }
+    }
+
+    if min_x > max_x || min_y > max_y {
+        return None;
+    }
+
+    let dirty_w = max_x - min_x + 1;
+    let dirty_h = max_y - min_y + 1;
+    let mut rgba = Vec::with_capacity(dirty_w * dirty_h * 4);
+
+    for y in min_y..=max_y {
+        let row_off = y * w * 4;
+        for x in min_x..=max_x {
+            let i = row_off + x * 4;
+            let changed = curr[i].abs_diff(prev[i]) > threshold
+                || curr[i + 1].abs_diff(prev[i + 1]) > threshold
+                || curr[i + 2].abs_diff(prev[i + 2]) > threshold;
+            if changed {
+                rgba.extend_from_slice(&[curr[i], curr[i + 1], curr[i + 2], 255]);
+            } else {
+                rgba.extend_from_slice(&[0, 0, 0, 0]);
+            }
+        }
+    }
+
+    Some(GifDeltaPatch {
+        left: min_x as u16,
+        top: min_y as u16,
+        width: dirty_w as u16,
+        height: dirty_h as u16,
+        rgba,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recording_options_format_switching_and_audio_rules() {
+        let mut opts = RecordingOptions::default();
+        assert_eq!(opts.format, RecordingFormat::Mp4);
+        assert_eq!(opts.fps, 60);
+        assert!(opts.effective_audio().capture_system_audio);
+        assert!(!opts.effective_audio().capture_microphone);
+
+        opts.audio.capture_microphone = true;
+        opts.set_format(RecordingFormat::Gif);
+        assert_eq!(opts.fps, 15);
+        assert!(!opts.effective_audio().capture_system_audio);
+        assert!(!opts.effective_audio().capture_microphone);
+
+        opts.set_format(RecordingFormat::Mp4);
+        assert_eq!(opts.fps, 60);
+        assert!(opts.effective_audio().capture_microphone);
+    }
+
+    #[test]
+    fn even_dimensions_and_duration_formatting() {
+        assert_eq!(
+            even_physical_dimensions(PhysicalSize::new(1921, 1081)),
+            PhysicalSize::new(1920, 1080)
+        );
+        assert_eq!(
+            even_physical_dimensions(PhysicalSize::new(5, 7)),
+            PhysicalSize::new(16, 16)
+        );
+        assert_eq!(format_recording_duration(0), "00:00");
+        assert_eq!(format_recording_duration(65), "01:05");
+        assert_eq!(format_recording_duration(3661), "1:01:01");
+        assert_eq!(
+            default_recording_filename(RecordingFormat::Mp4, 12345),
+            "Captr-Recording-12345.mp4"
+        );
+        assert_eq!(
+            default_recording_filename(RecordingFormat::Gif, 12345),
+            "Captr-Recording-12345.gif"
+        );
+    }
+
+    #[test]
+    fn gif_delta_patch_detects_static_and_crops_dirty_region() {
+        let prev = vec![100u8; 8 * 8 * 4];
+        let mut curr = prev.clone();
+        // Identical frame -> None (0 bytes written).
+        assert!(compute_gif_delta_patch(&prev, &curr, 8, 8, 4).is_none());
+
+        // Modify two pixels at (2, 3) and (5, 6).
+        for (x, y) in [(2usize, 3usize), (5, 6)] {
+            let idx = (y * 8 + x) * 4;
+            curr[idx] = 220;
+            curr[idx + 1] = 40;
+            curr[idx + 2] = 10;
+        }
+        let patch = compute_gif_delta_patch(&prev, &curr, 8, 8, 4).expect("dirty patch");
+        assert_eq!(patch.left, 2);
+        assert_eq!(patch.top, 3);
+        assert_eq!(patch.width, 4);
+        assert_eq!(patch.height, 4);
+        // Top-left pixel (2,3) is changed -> opaque; (3,3) is unchanged -> transparent.
+        assert_eq!(patch.rgba[3], 255);
+        assert_eq!(patch.rgba[7], 0);
+    }
+}

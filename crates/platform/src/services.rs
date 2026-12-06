@@ -6,12 +6,12 @@
 
 use std::sync::Arc;
 
-use captr_core::settings::{CaptureHotkeyPreset, ResolvedLanguage};
+use captr_core::settings::{CaptureHotkeyPreset, RecordHotkeyPreset, ResolvedLanguage};
 
 use crate::error::PlatformError;
 use crate::traits::{
-    ClipboardProvider, OcrEngine, PermissionChecker, ScreenCapturer, TextRasterizer,
-    UiElementDetector, WindowDetector, WindowOverlayExt,
+    ClipboardProvider, OcrEngine, PermissionChecker, ScreenCapturer, ScreenRecorder,
+    TextRasterizer, UiElementDetector, WindowDetector, WindowOverlayExt,
 };
 
 /// High-level events pushed immediately by native OS hotkey and tray callbacks.
@@ -19,6 +19,8 @@ use crate::traits::{
 pub enum ShellEvent {
     /// Global capture shortcut or tray "Capture" item triggered.
     Capture,
+    /// Global record shortcut or tray "Record Screen" item triggered.
+    RecordScreen,
     /// System-wide `Esc` pressed while a capture overlay session is active.
     CancelCapture,
     /// Tray "Preferences" item clicked.
@@ -39,6 +41,8 @@ pub struct PlatformShellHandle {
 pub struct PlatformServices {
     /// Captures frozen display frames at native physical resolution.
     pub capturer: Arc<dyn ScreenCapturer>,
+    /// Records selected display regions to hardware-encoded MP4 or animated GIF.
+    pub recorder: Arc<dyn ScreenRecorder>,
     /// Snapshots Z-ordered desktop windows into memory.
     pub windows: Arc<dyn WindowDetector>,
     /// Optional UI-element detector (gracefully degrades when unauthorized).
@@ -59,8 +63,11 @@ pub struct PlatformServices {
 pub fn default_services() -> Result<PlatformServices, PlatformError> {
     #[cfg(target_os = "macos")]
     {
+        let capturer = Arc::new(crate::macos::MacScreenCapturer::new());
+        let recorder = Arc::new(crate::macos::MacScreenRecorder::new(Arc::clone(&capturer)));
         Ok(PlatformServices {
-            capturer: Arc::new(crate::macos::MacScreenCapturer::new()),
+            capturer,
+            recorder,
             windows: Arc::new(crate::macos::MacWindowDetector),
             ui_elements: Arc::new(crate::macos::MacUiElementDetector),
             ocr: Arc::new(crate::macos::MacVisionOcrEngine),
@@ -83,19 +90,29 @@ pub fn default_services() -> Result<PlatformServices, PlatformError> {
 /// global hotkey listener, pushing [`ShellEvent`]s immediately to `on_event`.
 pub fn init_platform_shell(
     initial_hotkey: CaptureHotkeyPreset,
+    initial_record_hotkey: RecordHotkeyPreset,
     initial_language: ResolvedLanguage,
     on_event: impl Fn(ShellEvent) + Send + Sync + 'static,
 ) -> Result<PlatformShellHandle, PlatformError> {
     #[cfg(target_os = "macos")]
     {
-        let _macos_shell =
-            crate::macos::init_macos_shell(initial_hotkey, initial_language, Arc::new(on_event))?;
+        let _macos_shell = crate::macos::init_macos_shell(
+            initial_hotkey,
+            initial_record_hotkey,
+            initial_language,
+            Arc::new(on_event),
+        )?;
         Ok(PlatformShellHandle { _macos_shell })
     }
 
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (initial_hotkey, initial_language, on_event);
+        let _ = (
+            initial_hotkey,
+            initial_record_hotkey,
+            initial_language,
+            on_event,
+        );
         Err(PlatformError::Unimplemented(
             "platform shell not yet implemented for this OS",
         ))

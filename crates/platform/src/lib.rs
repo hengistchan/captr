@@ -23,9 +23,10 @@ pub use services::{
     system_locale,
 };
 pub use traits::{
-    CapturedFrame, ClipboardProvider, GlobalHotkeyManager, HotkeySpec, OcrBlock, OcrEngine,
-    OverlayWindowMode, PermissionChecker, PermissionStatus, RegionFrameStream, ScreenCapturer,
-    TextRasterizer, TrayAction, TrayManager, UiElementDetector, WindowDetector, WindowOverlayExt,
+    ActiveRecording, CapturedFrame, ClipboardProvider, GlobalHotkeyManager, HotkeySpec, OcrBlock,
+    OcrEngine, OverlayWindowMode, PermissionChecker, PermissionStatus, PreviewFrame,
+    RecordingRequest, RegionFrameStream, ScreenCapturer, ScreenRecorder, TextRasterizer,
+    TrayAction, TrayManager, UiElementDetector, WindowDetector, WindowOverlayExt,
 };
 
 /// Returns `true` when the user enabled the system "Reduce motion" preference.
@@ -54,5 +55,59 @@ pub fn startup_hotkey_failed() -> bool {
     #[cfg(not(target_os = "macos"))]
     {
         false
+    }
+}
+
+/// Streams up to `max_frames` decoded preview frames from a recorded `.mp4` or
+/// `.gif` file via `on_frame` so Frame 0 displays immediately (< 100ms).
+pub fn load_recording_preview_stream(
+    path: &std::path::Path,
+    max_width: u32,
+    max_frames: usize,
+    on_frame: impl FnMut(PreviewFrame) -> bool,
+) -> Result<(), PlatformError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::recorder::load_recording_preview_stream(path, max_width, max_frames, on_frame)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (path, max_width, max_frames, on_frame);
+        Err(PlatformError::Unimplemented("recording preview decoding"))
+    }
+}
+
+/// Decodes up to `max_frames` preview frames from a recorded `.mp4` or `.gif`
+/// file so the post-recording preview window can play it smoothly.
+pub fn load_recording_preview_frames(
+    path: &std::path::Path,
+    max_width: u32,
+    max_frames: usize,
+) -> Result<Vec<PreviewFrame>, PlatformError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::recorder::load_recording_preview_frames(path, max_width, max_frames)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (path, max_width, max_frames);
+        Err(PlatformError::Unimplemented("recording preview decoding"))
+    }
+}
+
+/// Opens a recorded file in the OS default viewer (e.g. QuickTime / Preview on macOS).
+pub fn open_file_in_default_app(path: &std::path::Path) -> Result<(), PlatformError> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| PlatformError::Backend(format!("failed to open file: {e}")))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        Err(PlatformError::Unimplemented("open file in default app"))
     }
 }

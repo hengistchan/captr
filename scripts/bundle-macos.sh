@@ -62,9 +62,11 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSScreenCaptureUsageDescription</key>
-    <string>Captr needs Screen Recording permission to freeze displays and capture crisp Retina screenshots.</string>
+    <string>Captr needs Screen Recording permission to freeze displays, capture Retina screenshots, and record screen videos.</string>
     <key>NSAccessibilityUsageDescription</key>
     <string>Captr optionally uses Accessibility permission for fine-grained UI-element Smart Snap.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Captr optionally uses the Microphone when you enable microphone audio during screen recording.</string>
 </dict>
 </plist>
 EOF

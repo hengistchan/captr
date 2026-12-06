@@ -12,11 +12,12 @@ use captr_core::annotation::{
 };
 use captr_core::coords::{LogicalRect, LogicalSize, SafeAreaInsets};
 use captr_core::image::RgbaColor;
+use captr_core::recording::{RecordingFormat, RecordingOptions};
 use captr_core::settings::{ResolvedLanguage, ToolbarConfig};
 use gpui_kit::{Context, IntoElement, Render, WeakEntity, Window, div};
 
-use super::CaptureOverlayView;
-use super::toolbar::render_inline_toolbar;
+use super::toolbar::{render_inline_toolbar, render_recording_setup_bar};
+use super::{CaptureOverlayView, OverlayMode};
 use crate::tokens::SurfaceTheme;
 
 const TOOLTIP_HOVER_DELAY_MS: u64 = 320;
@@ -24,6 +25,8 @@ const TOOLTIP_HOVER_DELAY_MS: u64 = 320;
 /// Value snapshot of all external inputs that affect the toolbar's layout or visuals.
 #[derive(Clone, PartialEq)]
 pub(super) struct ToolbarSnapshot {
+    pub mode: OverlayMode,
+    pub recording_options: RecordingOptions,
     pub selection: LogicalRect,
     pub display_size: LogicalSize,
     pub safe_area: SafeAreaInsets,
@@ -190,6 +193,27 @@ impl OverlayToolbarView {
     pub(super) fn set_spotlight_dim(&mut self, dim: f64, cx: &mut Context<Self>) {
         self.with_parent(cx, |o, cx| o.set_spotlight_dim(dim, cx));
     }
+    pub(super) fn set_recording_format(&mut self, format: RecordingFormat, cx: &mut Context<Self>) {
+        self.with_parent(cx, |o, cx| o.set_recording_format(format, cx));
+    }
+    pub(super) fn toggle_recording_codec(&mut self, cx: &mut Context<Self>) {
+        self.with_parent(cx, |o, cx| o.toggle_recording_codec(cx));
+    }
+    pub(super) fn toggle_recording_fps(&mut self, cx: &mut Context<Self>) {
+        self.with_parent(cx, |o, cx| o.toggle_recording_fps(cx));
+    }
+    pub(super) fn toggle_recording_system_audio(&mut self, cx: &mut Context<Self>) {
+        self.with_parent(cx, |o, cx| o.toggle_recording_system_audio(cx));
+    }
+    pub(super) fn toggle_recording_mic(&mut self, cx: &mut Context<Self>) {
+        self.with_parent(cx, |o, cx| o.toggle_recording_mic(cx));
+    }
+    pub(super) fn start_recording_and_close(&mut self, cx: &mut Context<Self>) {
+        self.with_parent(cx, |o, cx| o.start_recording_and_close(cx));
+    }
+    pub(super) fn close_session(&mut self, cx: &mut Context<Self>) {
+        self.with_parent(cx, |o, cx| o.close_session(cx));
+    }
 }
 
 impl Render for OverlayToolbarView {
@@ -197,6 +221,18 @@ impl Render for OverlayToolbarView {
         let Some(snap) = self.snapshot.clone() else {
             return div().into_any_element();
         };
+        if snap.mode == OverlayMode::Record {
+            return render_recording_setup_bar(
+                snap.selection,
+                snap.display_size,
+                snap.safe_area,
+                snap.recording_options,
+                snap.lang,
+                snap.theme,
+                cx,
+            )
+            .into_any_element();
+        }
         let active_tooltip_id = self.hover_tip_visible.then_some(self.hovered_btn).flatten();
         render_inline_toolbar(
             snap.selection,
