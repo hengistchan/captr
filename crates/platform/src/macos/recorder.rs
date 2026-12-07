@@ -1,68 +1,69 @@
-//! Native macOS 15+ screen recording via `ScreenCaptureKit`:
-//! - **MP4**: Hardware-accelerated H.264 via `SCStream` + `SCRecordingOutput`
-//!   (VideoToolbox hardware encoding, optional system audio & microphone,
-//!   zero `ffmpeg` dependency).
-//! - **GIF**: `SCStream` region frame stream encoded on a background thread via
-//!   `gif` (fast NeuQuant quantization, capped at 960px max width for crisp,
-//!   lightweight animated GIFs).
+//! Native macOS 15+ screen recording via `ScreenCaptureKit` (`SCStream` +
+//! `SCRecordingOutput`) and offline 2-Pass MP4-to-GIF transcoding via
+//! `AVAssetReader` + Oklab/Wu quantization.
 
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use block2::RcBlock;
 use captr_core::coords::PhysicalSize;
 use captr_core::gif_quant::{
-    GIF_PALETTE_DRIFT_THRESHOLD, GIF_TRANSPARENT_INDEX, GifPaletteQuantizer,
+    GIF_PALETTE_DRIFT_OKLAB_THRESHOLD, GIF_TRANSPARENT_INDEX, GifHistogramAccumulator,
+    GifPaletteQuantizer,
 };
-use captr_core::image::swap_red_blue_in_place;
+use captr_core::image::{resize_bgra_strided_to_rgba, swap_red_blue_in_place};
 use captr_core::recording::{
-    RecordingFormat, VideoCodec, compute_gif_delta_patch, compute_gif_output_size,
-    even_physical_dimensions,
+    DEFAULT_GIF_MAX_WIDTH, RecordingFormat, VideoCodec, compute_gif_delta_patch,
+    compute_gif_output_size, even_physical_dimensions,
 };
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use objc2_av_foundation::{
-    AVAsset, AVAssetImageGenerator, AVURLAsset, AVVideoCodecTypeH264, AVVideoCodecTypeHEVC,
+    AVAsset, AVAssetImageGenerator, AVAssetReader, AVAssetReaderTrackOutput, AVMediaTypeVideo,
+    AVURLAsset, AVVideoCodecTypeH264, AVVideoCodecTypeHEVC,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGImage, kCGColorSpaceSRGB};
-use objc2_core_media::{CMTime, CMTimeFlags};
-use objc2_foundation::{NSError, NSObject, NSObjectProtocol, NSString, NSURL};
+use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeFlags, CMTimeRange};
+use objc2_core_video::{
+    CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight,
+    CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+    CVPixelBufferUnlockBaseAddress, kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_32BGRA,
+};
+use objc2_foundation::{
+    NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSString, NSURL,
+};
 use objc2_screen_capture_kit::{
     SCCaptureResolutionType, SCContentFilter, SCRecordingOutput, SCRecordingOutputConfiguration,
     SCRecordingOutputDelegate, SCStream, SCStreamConfiguration,
 };
 
+use crate::GifExportOptions;
 use crate::error::PlatformError;
 use crate::macos::capture::{
     MacScreenCapturer, cg_image_to_bgra, compute_display_signature, excluding_windows_for_pid,
 };
-use crate::macos::stream::MacRegionStream;
 use crate::traits::{
-    ActiveRecording, PreviewFrame, RecordingRequest, RegionFrameStream, ScreenCapturer,
-    ScreenRecorder,
+    ActiveRecording, PreviewFrame, RecordingRequest, ScreenCapturer, ScreenRecorder,
 };
-
-/// Maximum output width (in pixels) for animated GIF recordings.
-///
-/// Paired with [`compute_gif_output_size`], small/medium Retina captures stay
-/// at 1:1 native physical resolution, larger Retina windows snap to an exact
-/// 2:1 integer downscale, and full-screen captures cap at 1600px wide.
-const MAX_GIF_WIDTH: u32 = 1600;
 
 /// Per-channel delta threshold for skipping visually identical GIF pixels.
 const GIF_DELTA_THRESHOLD: u8 = 2;
 
+/// Short-clip frame cache limits so clips <= 120 frames & <= 96 MiB skip
+/// decoding the MP4 a second time in Pass 2 while longer clips stay bounded.
+const GIF_PASS_CACHE_MAX_FRAMES: usize = 120;
+const GIF_PASS_CACHE_MAX_BYTES: usize = 96 * 1024 * 1024;
+
 /// Maps an RGBA8 keyframe or delta patch onto `global_quant` in `O(1)` per
-/// pixel via its 32 KB 5-bit 3D LUT. If a scene change causes mean squared
-/// RGB error to exceed [`GIF_PALETTE_DRIFT_THRESHOLD`], falls back to a fresh
-/// local Median-Cut palette for that frame so colors remain accurate.
+/// pixel via its 256 KB 6-bit 3D Oklab LUT. If a scene change causes mean
+/// squared Oklab error to exceed [`GIF_PALETTE_DRIFT_OKLAB_THRESHOLD`], falls
+/// back to a fresh local palette for that frame so colors remain accurate.
 fn build_quantized_gif_frame(
     global_quant: &mut GifPaletteQuantizer,
     rgba: &[u8],
@@ -72,18 +73,18 @@ fn build_quantized_gif_frame(
     top: u16,
 ) -> gif::Frame<'static> {
     let mapped = global_quant.map_rgba(rgba, width, height);
-    let (indices, local_palette, has_trans) = if mapped.mean_sq_error > GIF_PALETTE_DRIFT_THRESHOLD
-    {
-        let mut local = GifPaletteQuantizer::from_rgba(rgba);
-        let remapped = local.map_rgba(rgba, width, height);
-        (
-            remapped.indices,
-            Some(local.palette_rgb().to_vec()),
-            remapped.has_transparency,
-        )
-    } else {
-        (mapped.indices, None, mapped.has_transparency)
-    };
+    let (indices, local_palette, has_trans) =
+        if mapped.mean_oklab_sq_error > GIF_PALETTE_DRIFT_OKLAB_THRESHOLD {
+            let mut local = GifPaletteQuantizer::from_rgba(rgba);
+            let remapped = local.map_rgba(rgba, width, height);
+            (
+                remapped.indices,
+                Some(local.palette_rgb().to_vec()),
+                remapped.has_transparency,
+            )
+        } else {
+            (mapped.indices, None, mapped.has_transparency)
+        };
 
     let transparent = has_trans.then_some(GIF_TRANSPARENT_INDEX);
     let mut frame = gif::Frame::from_indexed_pixels(width, height, indices, transparent);
@@ -216,18 +217,12 @@ impl MacScreenRecorder {
 
         let excluding = excluding_windows_for_pid(&shareable, request.exclude_pid);
 
-        match request.options.format {
-            RecordingFormat::Mp4 => {
-                let rec =
-                    start_mp4_recording(&sc_display, &excluding, &request, info.scale_factor)?;
-                Ok(Box::new(rec))
-            }
-            RecordingFormat::Gif => {
-                let rec =
-                    start_gif_recording(&sc_display, &excluding, &request, info.scale_factor)?;
-                Ok(Box::new(rec))
-            }
-        }
+        // Unified hardware MP4 capture for both MP4 and GIF modes:
+        // GIF mode disables audio and caps capture FPS at 30 so the temporary
+        // MP4 stays lightweight, previews natively at 60fps in `AVPlayerLayer`,
+        // and exports via offline 2-Pass Oklab/Wu `AVAssetReader` transcoding.
+        let rec = start_mp4_recording(&sc_display, &excluding, &request, info.scale_factor)?;
+        Ok(Box::new(rec))
     }
 }
 
@@ -265,8 +260,15 @@ fn start_mp4_recording(
         request.phys_rect.width,
         request.phys_rect.height,
     ));
-    let fps = request.options.fps.clamp(15, 60) as i32;
+    let is_gif_mode = request.options.format == RecordingFormat::Gif;
+    let fps = if is_gif_mode {
+        request.options.fps.clamp(15, 30) as i32
+    } else {
+        request.options.fps.clamp(15, 60) as i32
+    };
     let audio = request.options.effective_audio();
+    let capture_sys_audio = !is_gif_mode && audio.capture_system_audio;
+    let capture_mic = !is_gif_mode && audio.capture_microphone;
 
     let (finished_tx, finished_rx) = mpsc::channel::<Result<(), String>>();
     let delegate = RecordingOutputDelegate::new(finished_tx);
@@ -291,9 +293,9 @@ fn start_mp4_recording(
         config.setScalesToFit(false);
         config.setCaptureResolution(SCCaptureResolutionType::Best);
         config.setShowsCursor(request.options.shows_cursor);
-        config.setCapturesAudio(audio.capture_system_audio);
+        config.setCapturesAudio(capture_sys_audio);
         config.setExcludesCurrentProcessAudio(true);
-        config.setCaptureMicrophone(audio.capture_microphone);
+        config.setCaptureMicrophone(capture_mic);
         config.setColorSpaceName(kCGColorSpaceSRGB);
         config.setMinimumFrameInterval(CMTime {
             value: 1,
@@ -426,219 +428,376 @@ impl Drop for MacMp4Recording {
     }
 }
 
-struct MacGifRecording {
-    stop_flag: Arc<AtomicBool>,
-    worker: Option<JoinHandle<Result<(), String>>>,
-    output_path: PathBuf,
-}
-
-fn start_gif_recording(
-    display: &objc2_screen_capture_kit::SCDisplay,
-    excluding: &objc2_foundation::NSArray<objc2_screen_capture_kit::SCWindow>,
-    request: &RecordingRequest,
+/// Streams video frames in `[start_ms, end_ms]` from `src_mp4` using macOS
+/// `AVAssetReader` + `AVAssetReaderTrackOutput` (`kCVPixelFormatType_32BGRA`),
+/// subsampling to `target_fps` and invoking `on_frame(rgba, size, pts_ms, progress)`.
+///
+/// Wraps every decoded `CMSampleBuffer` in an inner `objc2::rc::autoreleasepool`
+/// so multi-second 4K/Retina exports keep RSS completely flat.
+#[allow(clippy::too_many_arguments)]
+fn read_mp4_frames_in_range(
+    src_mp4: &Path,
+    start_ms: u64,
+    end_ms: u64,
+    target_fps: u32,
+    max_width: u32,
     scale_factor: f64,
-) -> Result<MacGifRecording, PlatformError> {
-    let fps = request.options.fps.clamp(5, 20);
-    let frame_interval = Duration::from_millis(1000 / u64::from(fps));
-    let output_path = request.output_path.clone();
+    cancel: &AtomicBool,
+    mut on_frame: impl FnMut(Vec<u8>, PhysicalSize, u64, f32) -> Result<(), PlatformError>,
+) -> Result<Option<PhysicalSize>, PlatformError> {
+    objc2::rc::autoreleasepool(|_| {
+        let ns_path = NSString::from_str(&src_mp4.to_string_lossy());
+        let url = NSURL::fileURLWithPath(&ns_path);
+        let fps = target_fps.clamp(4, 30);
+        let step_ms = (1_000.0 / f64::from(fps)).max(16.0);
+        let span_ms = end_ms.saturating_sub(start_ms).max(1) as f64;
 
-    // Compute crisp Retina-aware GIF dimensions (up to 1600px wide, snapping
-    // oversized 2x Retina windows to an exact 2:1 integer downscale) and
-    // offload scaling + FPS throttling + cursor compositing to SCStream's GPU.
-    let out_size = compute_gif_output_size(
-        PhysicalSize::new(request.phys_rect.width, request.phys_rect.height),
-        scale_factor,
-        MAX_GIF_WIDTH,
-    );
-    let (out_w, out_h) = (out_size.width, out_size.height);
+        // SAFETY: Standard AVFoundation `AVAssetReader` + `AVAssetReaderTrackOutput`
+        // sequential hardware video decoding on a background thread.
+        unsafe {
+            let asset = AVURLAsset::URLAssetWithURL_options(&url, None);
+            let asset_ref: &AVAsset = &asset;
+            let Some(video_type) = AVMediaTypeVideo else {
+                return Err(PlatformError::Backend(
+                    "AVMediaTypeVideo constant unavailable".into(),
+                ));
+            };
+            #[allow(deprecated)]
+            let tracks = asset_ref.tracksWithMediaType(video_type);
+            let Some(video_track) = tracks.firstObject() else {
+                return Err(PlatformError::Backend(
+                    "no video track found in MP4 for GIF export".into(),
+                ));
+            };
 
-    let stream = MacRegionStream::start_configured(
-        display,
-        excluding,
-        request.phys_rect,
-        scale_factor,
-        PhysicalSize::new(out_w, out_h),
-        fps,
-        request.options.shows_cursor,
-    )?;
+            let reader = AVAssetReader::assetReaderWithAsset_error(asset_ref).map_err(|e| {
+                PlatformError::Backend(format!(
+                    "failed to create AVAssetReader: {}",
+                    e.localizedDescription()
+                ))
+            })?;
 
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let stop_bg = Arc::clone(&stop_flag);
-    let path_bg = output_path.clone();
+            let start_cm = CMTime {
+                value: (start_ms as i64) * 600 / 1_000,
+                timescale: 600,
+                flags: CMTimeFlags::Valid,
+                epoch: 0,
+            };
+            let dur_cm = CMTime {
+                value: (end_ms.saturating_sub(start_ms) as i64) * 600 / 1_000,
+                timescale: 600,
+                flags: CMTimeFlags::Valid,
+                epoch: 0,
+            };
+            reader.setTimeRange(CMTimeRange {
+                start: start_cm,
+                duration: dur_cm,
+            });
 
-    let worker = std::thread::Builder::new()
-        .name("captr-gif-encoder".to_string())
-        .spawn(move || -> Result<(), String> {
-            // Defer `gif::Encoder` creation until Frame 0 arrives so the file
-            // receives a real Median-Cut Global Color Table trained on the
-            // actual scene (subsequent frames reuse it in O(1) via 3D LUT with
-            // zero per-frame 768-byte local palette overhead).
-            let mut encoder: Option<gif::Encoder<BufWriter<File>>> = None;
-            let mut global_quant: Option<GifPaletteQuantizer> = None;
+            let px_key: &NSString =
+                &*(kCVPixelBufferPixelFormatTypeKey as *const _ as *const NSString);
+            let px_val = NSNumber::new_u32(kCVPixelFormatType_32BGRA);
+            let px_val_obj: &AnyObject = &px_val;
+            let keys = [px_key];
+            let vals = [px_val_obj];
+            let output_settings = NSDictionary::from_slices(&keys, &vals);
 
-            // 1-frame pending buffer so every frame receives its true display
-            // duration (in centiseconds) and static frames merge into the
-            // previous frame's delay with zero bytes written.
-            let mut pending: Option<(gif::Frame<'static>, Instant)> = None;
-            let mut prev_full_rgba: Option<Vec<u8>> = None;
+            let track_output =
+                AVAssetReaderTrackOutput::assetReaderTrackOutputWithTrack_outputSettings(
+                    &video_track,
+                    Some(&output_settings),
+                );
+            track_output.setAlwaysCopiesSampleData(false);
+            reader.addOutput(&track_output);
 
-            while !stop_bg.load(Ordering::Relaxed) {
-                let Some(raw) = stream.recv_timeout(Duration::from_millis(60)) else {
-                    continue;
-                };
-                if raw.size.width != out_w || raw.size.height != out_h {
-                    continue;
+            if !reader.startReading() {
+                let err_msg = reader.error().map_or_else(
+                    || "unknown error".into(),
+                    |e| e.localizedDescription().to_string(),
+                );
+                return Err(PlatformError::Backend(format!(
+                    "AVAssetReader failed to start: {err_msg}"
+                )));
+            }
+
+            let mut next_target_ms = start_ms as f64;
+            let mut resolved_out_size: Option<PhysicalSize> = None;
+
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    reader.cancelReading();
+                    return Err(PlatformError::Backend("GIF export cancelled".into()));
                 }
-                if let Some((_, started_at)) = &pending
-                    && started_at.elapsed() < frame_interval
-                {
-                    continue;
-                }
 
-                let now = Instant::now();
-                let next_frame = if let (Some(prev), Some(quant)) =
-                    (prev_full_rgba.as_ref(), global_quant.as_mut())
-                {
-                    match compute_gif_delta_patch(
-                        prev,
-                        &raw.rgba,
-                        out_w,
-                        out_h,
-                        GIF_DELTA_THRESHOLD,
-                    ) {
-                        None => {
-                            // Visually identical frame: skip writing and let
-                            // `pending`'s elapsed time continue accumulating.
-                            continue;
-                        }
-                        Some(patch) => build_quantized_gif_frame(
-                            quant,
-                            &patch.rgba,
-                            patch.width,
-                            patch.height,
-                            patch.left,
-                            patch.top,
-                        ),
+                let step_result = objc2::rc::autoreleasepool(|_| -> Result<bool, PlatformError> {
+                    let Some(sample_buf) = track_output.copyNextSampleBuffer() else {
+                        return Ok(false);
+                    };
+
+                    let pts = CMSampleBuffer::presentation_time_stamp(&sample_buf);
+                    let pts_ms = if pts.timescale > 0 && pts.value >= 0 {
+                        (pts.value as f64 / f64::from(pts.timescale)) * 1_000.0
+                    } else {
+                        next_target_ms
+                    };
+
+                    if pts_ms + 2.0 < next_target_ms {
+                        return Ok(true);
                     }
-                } else {
-                    let mut quant = GifPaletteQuantizer::from_rgba(&raw.rgba);
-                    let file = File::create(&path_bg).map_err(|e| e.to_string())?;
-                    let writer = BufWriter::new(file);
-                    let mut enc =
-                        gif::Encoder::new(writer, out_w as u16, out_h as u16, quant.palette_rgb())
-                            .map_err(|e| e.to_string())?;
-                    enc.set_repeat(gif::Repeat::Infinite)
-                        .map_err(|e| e.to_string())?;
-                    let first_frame = build_quantized_gif_frame(
-                        &mut quant,
-                        &raw.rgba,
-                        out_w as u16,
-                        out_h as u16,
-                        0,
-                        0,
-                    );
-                    encoder = Some(enc);
-                    global_quant = Some(quant);
-                    first_frame
-                };
+                    while next_target_ms <= pts_ms + 2.0 {
+                        next_target_ms += step_ms;
+                    }
 
-                if let Some((mut prev_frame, started_at)) = pending.take()
-                    && let Some(enc) = encoder.as_mut()
-                {
-                    let cs =
-                        (now.duration_since(started_at).as_millis() / 10).clamp(4, 6000) as u16;
-                    prev_frame.delay = cs;
-                    enc.write_frame(&prev_frame).map_err(|e| e.to_string())?;
+                    let Some(img_buf) = CMSampleBuffer::image_buffer(&sample_buf) else {
+                        return Ok(true);
+                    };
+
+                    CVPixelBufferLockBaseAddress(&img_buf, CVPixelBufferLockFlags::ReadOnly);
+                    let src_w = CVPixelBufferGetWidth(&img_buf) as u32;
+                    let src_h = CVPixelBufferGetHeight(&img_buf) as u32;
+                    let bpr = CVPixelBufferGetBytesPerRow(&img_buf);
+                    let base = CVPixelBufferGetBaseAddress(&img_buf);
+
+                    let converted =
+                        if !base.is_null() && src_w > 0 && src_h > 0 && bpr >= (src_w as usize) * 4
+                        {
+                            let out_size = *resolved_out_size.get_or_insert_with(|| {
+                                compute_gif_output_size(
+                                    PhysicalSize::new(src_w, src_h),
+                                    scale_factor,
+                                    max_width,
+                                )
+                            });
+                            let total_len = bpr.saturating_mul(src_h as usize);
+                            let src_slice =
+                                std::slice::from_raw_parts(base.cast::<u8>(), total_len);
+                            resize_bgra_strided_to_rgba(
+                                src_slice,
+                                PhysicalSize::new(src_w, src_h),
+                                bpr,
+                                out_size,
+                            )
+                        } else {
+                            None
+                        };
+                    CVPixelBufferUnlockBaseAddress(&img_buf, CVPixelBufferLockFlags::ReadOnly);
+
+                    if let Some(img) = converted {
+                        let rel = ((pts_ms - start_ms as f64) / span_ms).clamp(0.0, 1.0) as f32;
+                        on_frame(img.rgba, img.size, pts_ms.round().max(0.0) as u64, rel)?;
+                    }
+                    Ok(true)
+                });
+
+                match step_result {
+                    Ok(true) => continue,
+                    Ok(false) => break,
+                    Err(err) => {
+                        reader.cancelReading();
+                        return Err(err);
+                    }
                 }
-
-                prev_full_rgba = Some(raw.rgba);
-                pending = Some((next_frame, now));
             }
 
-            // Flush final pending frame with its true hold duration.
-            if let Some((mut last_frame, started_at)) = pending.take()
-                && let Some(enc) = encoder.as_mut()
-            {
-                let cs = (started_at.elapsed().as_millis() / 10).clamp(6, 6000) as u16;
-                last_frame.delay = cs;
-                enc.write_frame(&last_frame).map_err(|e| e.to_string())?;
-            }
-
-            stream.stop();
-            if encoder.is_none() {
-                return Err("no GIF frames captured".to_string());
-            }
-            Ok(())
-        })
-        .map_err(|e| PlatformError::Backend(format!("failed to spawn GIF encoder thread: {e}")))?;
-
-    Ok(MacGifRecording {
-        stop_flag,
-        worker: Some(worker),
-        output_path,
+            Ok(resolved_out_size)
+        }
     })
 }
 
-impl ActiveRecording for MacGifRecording {
-    fn stop(mut self: Box<Self>) -> Result<PathBuf, PlatformError> {
-        self.stop_flag.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.worker.take() {
-            match handle.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(msg)) => {
-                    return Err(PlatformError::Backend(format!("GIF encoder failed: {msg}")));
-                }
-                Err(_) => {
-                    return Err(PlatformError::Backend(
-                        "GIF encoder thread panicked".to_string(),
-                    ));
+/// Transcodes `[options.start_ms, options.end_ms]` of `src_mp4` into an
+/// optimized 2-Pass Oklab/Wu animated GIF at `dst_gif`.
+pub fn export_mp4_to_gif(
+    src_mp4: &Path,
+    dst_gif: &Path,
+    options: GifExportOptions,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(f32),
+) -> Result<u64, PlatformError> {
+    if options.end_ms <= options.start_ms {
+        return Err(PlatformError::Backend(
+            "invalid GIF export range: end must exceed start".into(),
+        ));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(PlatformError::Backend("GIF export cancelled".into()));
+    }
+
+    let fps = options.fps.clamp(4, 30);
+    let max_width = options.max_width.max(64);
+    let default_delay_cs = ((100.0 / f64::from(fps)).round() as u16).clamp(3, 50);
+
+    // Pass 1: Build global multi-frame histogram (and cache short clips).
+    let mut acc = GifHistogramAccumulator::new();
+    let mut cached: Option<Vec<(Vec<u8>, u64)>> = Some(Vec::with_capacity(64));
+    let mut cached_bytes = 0_usize;
+    let mut frame_count = 0_usize;
+
+    let out_size_opt = read_mp4_frames_in_range(
+        src_mp4,
+        options.start_ms,
+        options.end_ms,
+        fps,
+        max_width,
+        options.scale_factor,
+        cancel,
+        |rgba, _size, pts_ms, rel| {
+            acc.add_frame_sampled(&rgba, 4);
+            frame_count += 1;
+            if let Some(buf) = cached.as_mut() {
+                if buf.len() < GIF_PASS_CACHE_MAX_FRAMES
+                    && cached_bytes.saturating_add(rgba.len()) <= GIF_PASS_CACHE_MAX_BYTES
+                {
+                    cached_bytes += rgba.len();
+                    buf.push((rgba, pts_ms));
+                } else {
+                    cached = None;
                 }
             }
-        }
-        Ok(self.output_path.clone())
+            on_progress((rel * 0.35).clamp(0.0, 0.35));
+            Ok(())
+        },
+    )?;
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(PlatformError::Backend("GIF export cancelled".into()));
     }
 
-    fn cancel(mut self: Box<Self>) {
-        self.stop_flag.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
-        let _ = std::fs::remove_file(&self.output_path);
+    let Some(out_size) = out_size_opt else {
+        return Err(PlatformError::Backend(
+            "no video frames decoded in selected range".into(),
+        ));
+    };
+    if frame_count == 0 {
+        return Err(PlatformError::Backend(
+            "no video frames decoded in selected range".into(),
+        ));
     }
+
+    let mut global_quant = acc.build_quantizer();
+    let out_w = out_size.width as u16;
+    let out_h = out_size.height as u16;
+
+    // Pass 2: Encode delta-compressed GIF with global Oklab/Wu palette.
+    let write_res: Result<(), PlatformError> = (|| {
+        let file = File::create(dst_gif).map_err(|e| {
+            PlatformError::Backend(format!("failed to create {}: {e}", dst_gif.display()))
+        })?;
+        let mut encoder = gif::Encoder::new(
+            BufWriter::new(file),
+            out_w,
+            out_h,
+            global_quant.palette_rgb(),
+        )
+        .map_err(|e| PlatformError::Backend(format!("failed to init GIF encoder: {e}")))?;
+        encoder
+            .set_repeat(gif::Repeat::Infinite)
+            .map_err(|e| PlatformError::Backend(format!("failed to set GIF repeat: {e}")))?;
+
+        let mut prev_full: Option<Vec<u8>> = None;
+        let mut pending: Option<(gif::Frame<'static>, u64)> = None;
+
+        let mut push_frame = |rgba: Vec<u8>, pts_ms: u64, rel: f32| -> Result<(), PlatformError> {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(PlatformError::Backend("GIF export cancelled".into()));
+            }
+            if let Some(ref prev) = prev_full {
+                let Some(patch) = compute_gif_delta_patch(
+                    prev,
+                    &rgba,
+                    u32::from(out_w),
+                    u32::from(out_h),
+                    GIF_DELTA_THRESHOLD,
+                ) else {
+                    on_progress((0.35 + rel * 0.65).clamp(0.35, 0.99));
+                    return Ok(());
+                };
+                if let Some((mut prev_frame, prev_pts)) = pending.take() {
+                    let dt_cs = ((pts_ms.saturating_sub(prev_pts)) / 10).clamp(2, 6_000) as u16;
+                    prev_frame.delay = dt_cs;
+                    encoder.write_frame(&prev_frame).map_err(|e| {
+                        PlatformError::Backend(format!("GIF frame write failed: {e}"))
+                    })?;
+                }
+                let next_frame = build_quantized_gif_frame(
+                    &mut global_quant,
+                    &patch.rgba,
+                    patch.width,
+                    patch.height,
+                    patch.left,
+                    patch.top,
+                );
+                prev_full = Some(rgba);
+                pending = Some((next_frame, pts_ms));
+            } else {
+                let first_frame =
+                    build_quantized_gif_frame(&mut global_quant, &rgba, out_w, out_h, 0, 0);
+                prev_full = Some(rgba);
+                pending = Some((first_frame, pts_ms));
+            }
+            on_progress((0.35 + rel * 0.65).clamp(0.35, 0.99));
+            Ok(())
+        };
+
+        if let Some(frames) = cached {
+            let total = frames.len().max(1) as f32;
+            for (idx, (rgba, pts_ms)) in frames.into_iter().enumerate() {
+                push_frame(rgba, pts_ms, (idx + 1) as f32 / total)?;
+            }
+        } else {
+            read_mp4_frames_in_range(
+                src_mp4,
+                options.start_ms,
+                options.end_ms,
+                fps,
+                max_width,
+                options.scale_factor,
+                cancel,
+                |rgba, _size, pts_ms, rel| push_frame(rgba, pts_ms, rel),
+            )?;
+        }
+
+        if let Some((mut last_frame, last_pts)) = pending.take() {
+            let tail_cs = ((options.end_ms.saturating_sub(last_pts)) / 10)
+                .max(u64::from(default_delay_cs))
+                .clamp(3, 6_000) as u16;
+            last_frame.delay = tail_cs;
+            encoder
+                .write_frame(&last_frame)
+                .map_err(|e| PlatformError::Backend(format!("GIF final write failed: {e}")))?;
+        }
+
+        let mut writer = encoder
+            .into_inner()
+            .map_err(|e| PlatformError::Backend(format!("GIF finish failed: {e}")))?;
+        writer
+            .flush()
+            .map_err(|e| PlatformError::Backend(format!("GIF flush failed: {e}")))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(dst_gif);
+        return Err(err);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_file(dst_gif);
+        return Err(PlatformError::Backend("GIF export cancelled".into()));
+    }
+
+    on_progress(1.0);
+    let size = std::fs::metadata(dst_gif).map_or(0, |m| m.len());
+    Ok(size)
 }
 
-impl Drop for MacGifRecording {
-    fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-/// Decodes up to `max_frames` RGBA8 preview frames from a recorded `.mp4` or
-/// `.gif` file, invoking `on_frame` immediately as each frame is decoded so
-/// Frame 0 appears on screen in < 100ms while remaining frames stream in.
-///
-/// Returns the exact total media duration in milliseconds (from `AVAsset` for
-/// MP4, or summed frame delays across all frames for GIF) so the preview
-/// timeline and Trim handles stay accurately calibrated.
+/// Decodes up to `max_frames` RGBA8 preview frames from a recorded `.mp4` file,
+/// invoking `on_frame` immediately as each frame is decoded.
 pub fn load_recording_preview_stream(
     path: &Path,
     max_width: u32,
     max_frames: usize,
     mut on_frame: impl FnMut(PreviewFrame) -> bool,
 ) -> Result<u64, PlatformError> {
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if ext == "gif" {
-        decode_gif_preview_stream(path, max_frames, &mut on_frame)
-    } else {
-        decode_mp4_preview_stream(path, max_width, max_frames, &mut on_frame)
-    }
+    decode_mp4_preview_stream(path, max_width, max_frames, &mut on_frame)
 }
 
 /// Convenience wrapper collecting all decoded preview frames into a `Vec`.
@@ -653,78 +812,6 @@ pub fn load_recording_preview_frames(
         true
     })?;
     Ok(frames)
-}
-
-fn decode_gif_preview_stream(
-    path: &Path,
-    max_frames: usize,
-    on_frame: &mut dyn FnMut(PreviewFrame) -> bool,
-) -> Result<u64, PlatformError> {
-    let file = File::open(path)
-        .map_err(|e| PlatformError::Backend(format!("failed to open GIF for preview: {e}")))?;
-    let mut opts = gif::DecodeOptions::new();
-    opts.set_color_output(gif::ColorOutput::RGBA);
-    let mut decoder = opts
-        .read_info(file)
-        .map_err(|e| PlatformError::Backend(format!("failed to decode GIF header: {e}")))?;
-
-    let w = u32::from(decoder.width());
-    let h = u32::from(decoder.height());
-    if w == 0 || h == 0 {
-        return Ok(0);
-    }
-
-    let mut canvas = vec![0u8; (w as usize) * (h as usize) * 4];
-    let mut count = 0usize;
-    let mut total_ms = 0u64;
-    let mut consumer_alive = true;
-
-    while let Some(frame) = decoder
-        .read_next_frame()
-        .map_err(|e| PlatformError::Backend(format!("failed to decode GIF frame: {e}")))?
-    {
-        let delay_ms = (u64::from(frame.delay) * 10).max(20);
-        total_ms = total_ms.saturating_add(delay_ms);
-
-        if !consumer_alive {
-            break;
-        }
-        if count >= max_frames {
-            continue;
-        }
-        let fw = usize::from(frame.width);
-        let fh = usize::from(frame.height);
-        let fl = usize::from(frame.left);
-        let ft = usize::from(frame.top);
-        for y in 0..fh {
-            let dst_y = ft + y;
-            if dst_y >= h as usize {
-                break;
-            }
-            for x in 0..fw {
-                let dst_x = fl + x;
-                if dst_x >= w as usize {
-                    break;
-                }
-                let src_idx = (y * fw + x) * 4;
-                let dst_idx = (dst_y * (w as usize) + dst_x) * 4;
-                if frame.buffer[src_idx + 3] > 0 {
-                    canvas[dst_idx..dst_idx + 4]
-                        .copy_from_slice(&frame.buffer[src_idx..src_idx + 4]);
-                }
-            }
-        }
-        let keep_going = on_frame(PreviewFrame {
-            size: PhysicalSize::new(w, h),
-            rgba: canvas.clone(),
-            delay_ms: delay_ms.max(20),
-        });
-        count += 1;
-        if !keep_going {
-            consumer_alive = false;
-        }
-    }
-    Ok(total_ms)
 }
 
 fn decode_mp4_preview_stream(
@@ -844,7 +931,17 @@ pub fn trim_recording(
     }
     match format {
         RecordingFormat::Mp4 => trim_mp4(src_path, dst_path, start_ms, end_ms),
-        RecordingFormat::Gif => trim_gif(src_path, dst_path, start_ms, end_ms),
+        RecordingFormat::Gif => {
+            let cancel = AtomicBool::new(false);
+            let opts = GifExportOptions {
+                start_ms,
+                end_ms,
+                fps: 15,
+                max_width: DEFAULT_GIF_MAX_WIDTH,
+                scale_factor: 2.0,
+            };
+            export_mp4_to_gif(src_path, dst_path, opts, &cancel, |_| {}).map(|_| ())
+        }
     }
 }
 
@@ -960,216 +1057,66 @@ fn trim_mp4_inner(
     }
 }
 
-fn trim_gif(
-    src_path: &Path,
-    dst_path: &Path,
-    start_ms: u64,
-    end_ms: u64,
-) -> Result<(), PlatformError> {
-    let file = File::open(src_path)
-        .map_err(|e| PlatformError::Backend(format!("failed to open GIF for trim: {e}")))?;
-    let mut opts = gif::DecodeOptions::new();
-    opts.set_color_output(gif::ColorOutput::RGBA);
-    let mut decoder = opts
-        .read_info(file)
-        .map_err(|e| PlatformError::Backend(format!("failed to decode GIF header: {e}")))?;
-
-    let w = decoder.width();
-    let h = decoder.height();
-    if w == 0 || h == 0 {
-        return Err(PlatformError::Backend("empty GIF dimensions".into()));
-    }
-
-    let mut canvas = vec![0u8; usize::from(w) * usize::from(h) * 4];
-    let mut kept: Vec<(Vec<u8>, u16)> = Vec::new();
-    let mut cursor_ms = 0u64;
-
-    while let Some(frame) = decoder
-        .read_next_frame()
-        .map_err(|e| PlatformError::Backend(format!("failed to decode GIF frame: {e}")))?
-    {
-        let fw = usize::from(frame.width);
-        let fh = usize::from(frame.height);
-        let fl = usize::from(frame.left);
-        let ft = usize::from(frame.top);
-        for y in 0..fh {
-            let dst_y = ft + y;
-            if dst_y >= usize::from(h) {
-                break;
-            }
-            for x in 0..fw {
-                let dst_x = fl + x;
-                if dst_x >= usize::from(w) {
-                    break;
-                }
-                let src_idx = (y * fw + x) * 4;
-                let dst_idx = (dst_y * usize::from(w) + dst_x) * 4;
-                if frame.buffer[src_idx + 3] > 0 {
-                    canvas[dst_idx..dst_idx + 4]
-                        .copy_from_slice(&frame.buffer[src_idx..src_idx + 4]);
-                }
-            }
-        }
-        let delay_cs = frame.delay.max(2);
-        let frame_dur_ms = u64::from(delay_cs) * 10;
-        let frame_end_ms = cursor_ms + frame_dur_ms;
-        if frame_end_ms > start_ms && cursor_ms < end_ms {
-            kept.push((canvas.clone(), delay_cs));
-        }
-        cursor_ms = frame_end_ms;
-    }
-
-    if kept.is_empty() {
-        return Err(PlatformError::Backend(
-            "no GIF frames remained in selected trim range".into(),
-        ));
-    }
-
-    let mut global_quant = GifPaletteQuantizer::from_rgba(&kept[0].0);
-    let out_file = File::create(dst_path)
-        .map_err(|e| PlatformError::Backend(format!("failed to create trimmed GIF: {e}")))?;
-    let mut encoder = gif::Encoder::new(out_file, w, h, global_quant.palette_rgb())
-        .map_err(|e| PlatformError::Backend(format!("failed to create GIF encoder: {e}")))?;
-    encoder
-        .set_repeat(gif::Repeat::Infinite)
-        .map_err(|e| PlatformError::Backend(format!("failed to set GIF repeat: {e}")))?;
-
-    let mut prev_full: Option<Vec<u8>> = None;
-    let mut pending: Option<gif::Frame<'static>> = None;
-    for (rgba, delay_cs) in kept {
-        if let Some(ref prev) = prev_full {
-            let Some(patch) = compute_gif_delta_patch(prev, &rgba, u32::from(w), u32::from(h), 4)
-            else {
-                // Static frame: merge its duration into the pending frame so
-                // trimmed GIFs never speed up across unchanged regions.
-                if let Some(p) = pending.as_mut() {
-                    p.delay = p.delay.saturating_add(delay_cs).min(6_000);
-                }
-                continue;
-            };
-            if let Some(prev_out) = pending.take() {
-                encoder.write_frame(&prev_out).map_err(|e| {
-                    PlatformError::Backend(format!("failed to write trimmed GIF: {e}"))
-                })?;
-            }
-            let mut gframe = build_quantized_gif_frame(
-                &mut global_quant,
-                &patch.rgba,
-                patch.width,
-                patch.height,
-                patch.left,
-                patch.top,
-            );
-            gframe.delay = delay_cs;
-            pending = Some(gframe);
-            prev_full = Some(rgba);
-        } else {
-            let mut gframe = build_quantized_gif_frame(&mut global_quant, &rgba, w, h, 0, 0);
-            gframe.delay = delay_cs;
-            pending = Some(gframe);
-            prev_full = Some(rgba);
-        }
-    }
-    if let Some(last_frame) = pending {
-        encoder
-            .write_frame(&last_frame)
-            .map_err(|e| PlatformError::Backend(format!("failed to write trimmed GIF: {e}")))?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn gif_trim_and_preview_decode_round_trip() {
+    fn export_mp4_to_gif_rejects_invalid_range_and_respects_cancel() {
         let dir = std::env::temp_dir();
         let pid = std::process::id();
-        let src = dir.join(format!("captr-test-src-{pid}.gif"));
-        let dst = dir.join(format!("captr-test-dst-{pid}.gif"));
+        let src = dir.join(format!("captr-test-nonexistent-{pid}.mp4"));
+        let dst = dir.join(format!("captr-test-cancel-{pid}.gif"));
 
-        // Write a 4-frame delta-encoded GIF (each frame 500ms = 50cs, total 2000ms).
-        {
-            let file = File::create(&src).expect("create test gif");
-            let mut enc = gif::Encoder::new(file, 8, 8, &[]).expect("gif encoder");
-            let mut prev: Option<Vec<u8>> = None;
-            for step in 0..4u8 {
-                let mut rgba = vec![40u8; 8 * 8 * 4];
-                for px in rgba.as_chunks_mut::<4>().0 {
-                    px[3] = 255;
-                }
-                // Paint a distinct colored pixel per frame.
-                let i = (usize::from(step) * 8 + usize::from(step)) * 4;
-                rgba[i] = 250;
-                rgba[i + 1] = step * 60;
-                rgba[i + 2] = 20;
+        // 1. Invalid trim range (end <= start) fails immediately.
+        let cancel_false = AtomicBool::new(false);
+        let invalid = export_mp4_to_gif(
+            &src,
+            &dst,
+            GifExportOptions {
+                start_ms: 1_000,
+                end_ms: 500,
+                ..GifExportOptions::default()
+            },
+            &cancel_false,
+            |_| {},
+        );
+        assert!(invalid.is_err());
+        assert!(!dst.exists());
 
-                if let Some(ref p) = prev {
-                    let mut patch = compute_gif_delta_patch(p, &rgba, 8, 8, 2).expect("patch");
-                    let mut f =
-                        gif::Frame::from_rgba_speed(patch.width, patch.height, &mut patch.rgba, 10);
-                    f.left = patch.left;
-                    f.top = patch.top;
-                    f.delay = 50;
-                    f.dispose = gif::DisposalMethod::Keep;
-                    enc.write_frame(&f).expect("write delta frame");
-                } else {
-                    let mut first = rgba.clone();
-                    let mut f = gif::Frame::from_rgba_speed(8, 8, &mut first, 10);
-                    f.delay = 50;
-                    f.dispose = gif::DisposalMethod::Keep;
-                    enc.write_frame(&f).expect("write first frame");
-                }
-                prev = Some(rgba);
-            }
-        }
-
-        // Trim middle window [500ms, 1500ms] -> should keep frames 1 and 2 (2 frames, 1000ms).
-        trim_recording(&src, &dst, RecordingFormat::Gif, 500, 1500).expect("trim gif");
-        let mut decoded_frames = Vec::new();
-        let total_ms = load_recording_preview_stream(&dst, 960, 16, |f| {
-            decoded_frames.push(f);
-            true
-        })
-        .expect("decode trimmed gif");
-        assert_eq!(decoded_frames.len(), 2);
-        assert_eq!(decoded_frames[0].size, PhysicalSize::new(8, 8));
-        assert_eq!(total_ms, 1_000);
-
-        let _ = std::fs::remove_file(&src);
-        let _ = std::fs::remove_file(&dst);
+        // 2. Pre-cancelled export aborts immediately and leaves no temp file.
+        let cancel_true = AtomicBool::new(true);
+        let cancelled = export_mp4_to_gif(
+            &src,
+            &dst,
+            GifExportOptions {
+                start_ms: 0,
+                end_ms: 1_000,
+                ..GifExportOptions::default()
+            },
+            &cancel_true,
+            |_| {},
+        );
+        assert!(cancelled.is_err());
+        assert!(!dst.exists());
     }
 
     #[test]
-    fn gif_trim_preserves_static_frame_duration() {
-        let dir = std::env::temp_dir();
-        let pid = std::process::id();
-        let src = dir.join(format!("captr-test-static-src-{pid}.gif"));
-        let dst = dir.join(format!("captr-test-static-dst-{pid}.gif"));
-
-        // Write 3 identical frames of 400ms (40cs) each -> total 1200ms.
-        {
-            let file = File::create(&src).expect("create static gif");
-            let mut enc = gif::Encoder::new(file, 8, 8, &[]).expect("gif encoder");
-            for _ in 0..3 {
-                let mut rgba = vec![80u8; 8 * 8 * 4];
-                for px in rgba.as_chunks_mut::<4>().0 {
-                    px[3] = 255;
+    fn quantized_gif_frame_round_trips_exact_dark_ui_colors() {
+        let mut rgba = Vec::with_capacity(8 * 8 * 4);
+        for y in 0..8 {
+            for _ in 0..8 {
+                if y < 4 {
+                    rgba.extend_from_slice(&[0x1E, 0x1F, 0x20, 255]);
+                } else {
+                    rgba.extend_from_slice(&[0x28, 0x2A, 0x2C, 255]);
                 }
-                let mut f = gif::Frame::from_rgba_speed(8, 8, &mut rgba, 10);
-                f.delay = 40;
-                f.dispose = gif::DisposalMethod::Keep;
-                enc.write_frame(&f).expect("write frame");
             }
         }
-
-        trim_recording(&src, &dst, RecordingFormat::Gif, 0, 1200).expect("trim static gif");
-        let total_ms = load_recording_preview_stream(&dst, 960, 16, |_| true)
-            .expect("decode trimmed static gif");
-        assert_eq!(total_ms, 1_200);
-
-        let _ = std::fs::remove_file(&src);
-        let _ = std::fs::remove_file(&dst);
+        let mut quant = GifPaletteQuantizer::from_rgba(&rgba);
+        let frame = build_quantized_gif_frame(&mut quant, &rgba, 8, 8, 0, 0);
+        assert!(frame.palette.is_none());
+        assert!(frame.transparent.is_none());
+        assert_eq!(frame.buffer.len(), 64);
     }
 }

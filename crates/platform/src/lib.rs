@@ -117,6 +117,56 @@ pub fn load_recording_preview_frames(
     }
 }
 
+/// Configuration for offline 2-Pass MP4-to-GIF transcoding via `AVAssetReader`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GifExportOptions {
+    /// Trim start offset in milliseconds.
+    pub start_ms: u64,
+    /// Trim end offset in milliseconds (`end_ms > start_ms`).
+    pub end_ms: u64,
+    /// Target output frame rate (e.g. `12` or `15`).
+    pub fps: u32,
+    /// Maximum output width in pixels (default `1920`).
+    pub max_width: u32,
+    /// Originating display's backing scale factor (used for exact 2:1 downscale).
+    pub scale_factor: f64,
+}
+
+impl Default for GifExportOptions {
+    fn default() -> Self {
+        Self {
+            start_ms: 0,
+            end_ms: 0,
+            fps: 15,
+            max_width: captr_core::recording::DEFAULT_GIF_MAX_WIDTH,
+            scale_factor: 2.0,
+        }
+    }
+}
+
+/// Transcodes `[options.start_ms, options.end_ms]` of `src_mp4` into an
+/// optimized 2-Pass Oklab/Wu animated GIF at `dst_gif`.
+///
+/// Periodically checks `cancel` and invokes `on_progress` with `0.0..=1.0`.
+/// Returns the final GIF file size in bytes on success.
+pub fn export_mp4_to_gif(
+    src_mp4: &std::path::Path,
+    dst_gif: &std::path::Path,
+    options: GifExportOptions,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_progress: impl FnMut(f32),
+) -> Result<u64, PlatformError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::recorder::export_mp4_to_gif(src_mp4, dst_gif, options, cancel, on_progress)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (src_mp4, dst_gif, options, cancel, on_progress);
+        Err(PlatformError::Unimplemented("MP4-to-GIF export"))
+    }
+}
+
 /// Trims a recorded `.mp4` or `.gif` file to `[start_ms, end_ms]` and writes
 /// the result to `dst_path`.
 pub fn trim_recording(
