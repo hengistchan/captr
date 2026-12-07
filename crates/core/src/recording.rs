@@ -167,6 +167,12 @@ pub fn default_recording_filename(format: RecordingFormat, unix_secs: u64) -> St
     format!("Captr-Recording-{unix_secs}.{}", format.extension())
 }
 
+/// Default maximum output width (in pixels) for exported animated GIFs.
+///
+/// Covers 16" MacBook Pro (logical 1728×1117), 14"/15" MacBook Pro, and 1080p
+/// displays at an exact 2:1 integer downscale so Retina text stays crisp.
+pub const DEFAULT_GIF_MAX_WIDTH: u32 = 1_920;
+
 /// Computes crisp, Retina-aware output dimensions for an animated GIF.
 ///
 /// - When `phys_size.width <= max_width`, preserves 1:1 native physical

@@ -288,6 +288,209 @@ pub fn bgra_to_rgba(bgra: &[u8]) -> Vec<u8> {
     rgba_to_bgra(bgra)
 }
 
+/// Single-pass exact 2:1 box-average downsampler from tightly packed **BGRA8**
+/// to tightly packed **RGBA8** (`(w/2, h/2)`, clamping odd trailing edges).
+///
+/// Averages each 2×2 physical pixel block in integer arithmetic while swapping
+/// B↔R on the fly, producing equivalent 4:4:4 chroma from 4:2:0 H.264 frames
+/// with zero intermediate full-resolution copy.
+#[must_use]
+pub fn downsample_bgra_2x_box(src_bgra: &[u8], src_size: PhysicalSize) -> Option<RgbaImageData> {
+    let stride = (src_size.width as usize).checked_mul(4)?;
+    downsample_bgra_2x_box_strided(src_bgra, src_size, stride)
+}
+
+/// Strided variant of [`downsample_bgra_2x_box`] for row-padded pixel buffers
+/// (e.g. macOS `CVPixelBuffer` from `AVAssetReader`).
+#[must_use]
+pub fn downsample_bgra_2x_box_strided(
+    src_bgra: &[u8],
+    src_size: PhysicalSize,
+    src_bytes_per_row: usize,
+) -> Option<RgbaImageData> {
+    let sw = src_size.width as usize;
+    let sh = src_size.height as usize;
+    let min_row_bytes = sw.checked_mul(4)?;
+    if sw == 0 || sh == 0 || src_bytes_per_row < min_row_bytes {
+        return None;
+    }
+    let required = (sh - 1)
+        .checked_mul(src_bytes_per_row)?
+        .checked_add(min_row_bytes)?;
+    if src_bgra.len() < required {
+        return None;
+    }
+
+    let dw = (sw / 2).max(1);
+    let dh = (sh / 2).max(1);
+    let mut out = vec![0_u8; dw * dh * 4];
+
+    for dy in 0..dh {
+        let sy0 = (dy * 2).min(sh - 1);
+        let sy1 = (sy0 + 1).min(sh - 1);
+        let row0 = &src_bgra[sy0 * src_bytes_per_row..sy0 * src_bytes_per_row + min_row_bytes];
+        let row1 = &src_bgra[sy1 * src_bytes_per_row..sy1 * src_bytes_per_row + min_row_bytes];
+        let dst_row = &mut out[dy * dw * 4..(dy + 1) * dw * 4];
+
+        for dx in 0..dw {
+            let sx0 = (dx * 2).min(sw - 1) * 4;
+            let sx1 = (dx * 2 + 1).min(sw - 1) * 4;
+            let o = dx * 4;
+            // BGRA8 -> RGBA8 while averaging the 2×2 block.
+            let b = u32::from(row0[sx0])
+                + u32::from(row0[sx1])
+                + u32::from(row1[sx0])
+                + u32::from(row1[sx1])
+                + 2;
+            let g = u32::from(row0[sx0 + 1])
+                + u32::from(row0[sx1 + 1])
+                + u32::from(row1[sx0 + 1])
+                + u32::from(row1[sx1 + 1])
+                + 2;
+            let r = u32::from(row0[sx0 + 2])
+                + u32::from(row0[sx1 + 2])
+                + u32::from(row1[sx0 + 2])
+                + u32::from(row1[sx1 + 2])
+                + 2;
+            let a = u32::from(row0[sx0 + 3])
+                + u32::from(row0[sx1 + 3])
+                + u32::from(row1[sx0 + 3])
+                + u32::from(row1[sx1 + 3])
+                + 2;
+            dst_row[o] = (r >> 2) as u8;
+            dst_row[o + 1] = (g >> 2) as u8;
+            dst_row[o + 2] = (b >> 2) as u8;
+            dst_row[o + 3] = (a >> 2) as u8;
+        }
+    }
+
+    Some(RgbaImageData {
+        size: PhysicalSize::new(dw as u32, dh as u32),
+        rgba: out,
+    })
+}
+
+/// Fast single-pass bilinear resizer from row-padded **BGRA8** directly to
+/// tightly packed **RGBA8** (`dst_size`), handling 1:1 copy, exact 2:1 box
+/// downscale, or arbitrary downscale ratios cleanly.
+#[must_use]
+pub fn resize_bgra_strided_to_rgba(
+    src_bgra: &[u8],
+    src_size: PhysicalSize,
+    src_bytes_per_row: usize,
+    dst_size: PhysicalSize,
+) -> Option<RgbaImageData> {
+    let sw = src_size.width as usize;
+    let sh = src_size.height as usize;
+    let dw = dst_size.width as usize;
+    let dh = dst_size.height as usize;
+    let min_row_bytes = sw.checked_mul(4)?;
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src_bytes_per_row < min_row_bytes {
+        return None;
+    }
+    let required = (sh - 1)
+        .checked_mul(src_bytes_per_row)?
+        .checked_add(min_row_bytes)?;
+    if src_bgra.len() < required {
+        return None;
+    }
+
+    // Fast path 1: 1:1 native copy with B<->R swap.
+    if sw == dw && sh == dh {
+        let mut out = vec![0_u8; dw * dh * 4];
+        for y in 0..dh {
+            let src_row = &src_bgra[y * src_bytes_per_row..y * src_bytes_per_row + min_row_bytes];
+            let dst_row = &mut out[y * dw * 4..(y + 1) * dw * 4];
+            for (s, d) in src_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+            {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = s[3];
+            }
+        }
+        return Some(RgbaImageData {
+            size: dst_size,
+            rgba: out,
+        });
+    }
+
+    // Fast path 2: Exact 2:1 integer box average.
+    if (sw / 2).max(1) == dw && (sh / 2).max(1) == dh {
+        return downsample_bgra_2x_box_strided(src_bgra, src_size, src_bytes_per_row);
+    }
+
+    // General path: fixed-point bilinear resize with BGRA -> RGBA swap.
+    let scale_x = sw as f64 / dw as f64;
+    let mut x_lut: Vec<(usize, usize, u32)> = Vec::with_capacity(dw);
+    for dx in 0..dw {
+        let sx_f = ((dx as f64 + 0.5) * scale_x - 0.5).clamp(0.0, (sw - 1) as f64);
+        let x0 = sx_f.floor() as usize;
+        let x1 = (x0 + 1).min(sw - 1);
+        let fx = ((sx_f - x0 as f64) * 256.0).round() as u32;
+        x_lut.push((x0 * 4, x1 * 4, fx));
+    }
+
+    let scale_y = sh as f64 / dh as f64;
+    let mut out = vec![0_u8; dw * dh * 4];
+    for dy in 0..dh {
+        let sy_f = ((dy as f64 + 0.5) * scale_y - 0.5).clamp(0.0, (sh - 1) as f64);
+        let y0 = sy_f.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let fy = ((sy_f - y0 as f64) * 256.0).round() as u32;
+        let inv_fy = 256 - fy;
+        let row0 = &src_bgra[y0 * src_bytes_per_row..y0 * src_bytes_per_row + min_row_bytes];
+        let row1 = &src_bgra[y1 * src_bytes_per_row..y1 * src_bytes_per_row + min_row_bytes];
+        let dst_row = &mut out[dy * dw * 4..(dy + 1) * dw * 4];
+
+        for (dx, &(x0_off, x1_off, fx)) in x_lut.iter().enumerate() {
+            let inv_fx = 256 - fx;
+            let w00 = inv_fx * inv_fy;
+            let w10 = fx * inv_fy;
+            let w01 = inv_fx * fy;
+            let w11 = fx * fy;
+            let o = dx * 4;
+            let b = (u32::from(row0[x0_off]) * w00
+                + u32::from(row0[x1_off]) * w10
+                + u32::from(row1[x0_off]) * w01
+                + u32::from(row1[x1_off]) * w11
+                + 32_768)
+                >> 16;
+            let g = (u32::from(row0[x0_off + 1]) * w00
+                + u32::from(row0[x1_off + 1]) * w10
+                + u32::from(row1[x0_off + 1]) * w01
+                + u32::from(row1[x1_off + 1]) * w11
+                + 32_768)
+                >> 16;
+            let r = (u32::from(row0[x0_off + 2]) * w00
+                + u32::from(row0[x1_off + 2]) * w10
+                + u32::from(row1[x0_off + 2]) * w01
+                + u32::from(row1[x1_off + 2]) * w11
+                + 32_768)
+                >> 16;
+            let a = (u32::from(row0[x0_off + 3]) * w00
+                + u32::from(row0[x1_off + 3]) * w10
+                + u32::from(row1[x0_off + 3]) * w01
+                + u32::from(row1[x1_off + 3]) * w11
+                + 32_768)
+                >> 16;
+            dst_row[o] = r as u8;
+            dst_row[o + 1] = g as u8;
+            dst_row[o + 2] = b as u8;
+            dst_row[o + 3] = a as u8;
+        }
+    }
+
+    Some(RgbaImageData {
+        size: dst_size,
+        rgba: out,
+    })
+}
+
 /// High-quality separable Lanczos-3 downsampler for RGBA8 buffers (used to
 /// produce crisp 0.5x mipmaps for downscaled Smart Pin windows without GPU
 /// bilinear aliasing).
@@ -628,5 +831,34 @@ mod tests {
         .unwrap();
         let expected = crop_rgba(&rgba, size, PhysicalRect::new(1, 1, 10, 2)).unwrap();
         assert_eq!(cropped, expected);
+    }
+
+    #[test]
+    fn downsample_bgra_2x_box_handles_even_and_odd_sizes_accurately() {
+        // Even 4x2 BGRA8 -> 2x1 RGBA8 with exact 2x2 averaging and B<->R swap.
+        let mut bgra = Vec::new();
+        // Top row: (B=10, G=20, R=100) x2, (B=200, G=100, R=40) x2
+        for _ in 0..2 {
+            bgra.extend_from_slice(&[10, 20, 100, 255]);
+        }
+        for _ in 0..2 {
+            bgra.extend_from_slice(&[200, 100, 40, 255]);
+        }
+        // Bottom row: (B=30, G=40, R=120) x2, (B=200, G=100, R=40) x2
+        for _ in 0..2 {
+            bgra.extend_from_slice(&[30, 40, 120, 255]);
+        }
+        for _ in 0..2 {
+            bgra.extend_from_slice(&[200, 100, 40, 255]);
+        }
+        let out = downsample_bgra_2x_box(&bgra, PhysicalSize::new(4, 2)).unwrap();
+        assert_eq!(out.size, PhysicalSize::new(2, 1));
+        assert_eq!(out.rgba, vec![110, 30, 20, 255, 40, 100, 200, 255]);
+
+        // Odd 5x3 BGRA8 -> 2x1 RGBA8 without panicking or out-of-bounds.
+        let odd = vec![80_u8; 5 * 3 * 4];
+        let out_odd = downsample_bgra_2x_box(&odd, PhysicalSize::new(5, 3)).unwrap();
+        assert_eq!(out_odd.size, PhysicalSize::new(2, 1));
+        assert_eq!(out_odd.rgba, vec![80, 80, 80, 80, 80, 80, 80, 80]);
     }
 }
