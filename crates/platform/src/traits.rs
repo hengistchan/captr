@@ -503,3 +503,32 @@ pub trait ImageFilterBackend: Send + Sync {
         annotations: &[AnnotationShape],
     ) -> Result<bool, PlatformError>;
 }
+
+/// Native hardware-accelerated video player attached to a preview window's
+/// stage region (e.g. macOS `AVPlayer` + `AVPlayerLayer` subview).
+///
+/// Delivers native 60fps hardware decoding with synchronized audio and zero
+/// GPUI Metal Texture Atlas uploads.
+pub trait NativeVideoPlayer {
+    /// Repositions and resizes the native player subview to match the painted
+    /// GPUI stage bounds (top-left logical coordinates relative to the window).
+    fn set_stage_bounds(&self, bounds: LogicalRect);
+
+    /// Starts or resumes video + audio playback.
+    fn play(&self);
+
+    /// Pauses playback.
+    fn pause(&self);
+
+    /// Seeks accurately to `position_ms`.
+    fn seek_ms(&self, position_ms: u64);
+
+    /// Returns the current playback timestamp in milliseconds.
+    fn current_time_ms(&self) -> u64;
+
+    /// Returns the exact total media duration in milliseconds.
+    fn duration_ms(&self) -> u64;
+
+    /// Stops playback and detaches the native subview/layer from the host window.
+    fn detach(&self);
+}

@@ -565,6 +565,9 @@ fn start_gif_recording(
             }
 
             stream.stop();
+            if encoder.is_none() {
+                return Err("no GIF frames captured".to_string());
+            }
             Ok(())
         })
         .map_err(|e| PlatformError::Backend(format!("failed to spawn GIF encoder thread: {e}")))?;
@@ -714,7 +717,7 @@ fn decode_gif_preview_stream(
         let keep_going = on_frame(PreviewFrame {
             size: PhysicalSize::new(w, h),
             rgba: canvas.clone(),
-            delay_ms: delay_ms.max(50),
+            delay_ms: delay_ms.max(20),
         });
         count += 1;
         if !keep_going {

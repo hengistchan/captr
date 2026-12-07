@@ -25,10 +25,10 @@ pub use services::{
 pub use traits::{
     ActiveRecording, CapturedFrame, ClipboardProvider, GlobalHotkeyManager, HotkeySpec,
     ImageFilterBackend, InputActivityEvent, InputActivityMonitor, InputMonitorGuard,
-    LaunchAtLoginProvider, OcrBlock, OcrEngine, OverlayWindowMode, PermissionChecker,
-    PermissionStatus, PreviewFrame, RecordingRequest, RegionFrameStream, ScreenCapturer,
-    ScreenRecorder, TextRasterizer, TrayAction, TrayManager, UiElementDetector, WindowDetector,
-    WindowOverlayExt,
+    LaunchAtLoginProvider, NativeVideoPlayer, OcrBlock, OcrEngine, OverlayWindowMode,
+    PermissionChecker, PermissionStatus, PreviewFrame, RecordingRequest, RegionFrameStream,
+    ScreenCapturer, ScreenRecorder, TextRasterizer, TrayAction, TrayManager, UiElementDetector,
+    WindowDetector, WindowOverlayExt,
 };
 
 /// Returns `true` when the user enabled the system "Reduce motion" preference.
@@ -57,6 +57,25 @@ pub fn startup_hotkey_failed() -> bool {
     #[cfg(not(target_os = "macos"))]
     {
         false
+    }
+}
+
+/// Attaches a native hardware-accelerated video player (`AVPlayer` +
+/// `AVPlayerLayer` on macOS) to the preview window's content view for smooth
+/// 60fps MP4 playback with synchronized audio and zero GPU atlas uploads.
+pub fn attach_native_video_player(
+    raw_window: raw_window_handle::RawWindowHandle,
+    path: &std::path::Path,
+    initial_bounds: captr_core::coords::LogicalRect,
+) -> Result<Box<dyn NativeVideoPlayer>, PlatformError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::player::attach_native_video_player(raw_window, path, initial_bounds)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (raw_window, path, initial_bounds);
+        Err(PlatformError::Unimplemented("native video player"))
     }
 }
 

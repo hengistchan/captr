@@ -12,13 +12,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use captr_core::coords::LogicalRect;
 use captr_core::recording::{
     RecordingFormat, TrimRange, default_recording_filename, format_recording_duration,
     format_trim_time_ms,
 };
 use captr_core::settings::ResolvedLanguage;
 use captr_platform::{
-    PlatformServices, load_recording_preview_stream, open_file_in_default_app, trim_recording,
+    NativeVideoPlayer, PlatformServices, attach_native_video_player, load_recording_preview_stream,
+    open_file_in_default_app, trim_recording,
 };
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::{
@@ -28,6 +30,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, StyledImage, TitlebarOptions, Window, WindowBounds,
     WindowOptions, canvas as gpui_canvas, div, img, point, px, rgba, size, svg,
 };
+use raw_window_handle::HasWindowHandle;
 
 use crate::i18n::strings;
 use crate::overlay::canvas::build_render_image_bounded;
@@ -36,6 +39,8 @@ use crate::tokens::SurfaceTheme;
 
 const PREVIEW_W: f32 = 660.0;
 const PREVIEW_H: f32 = 500.0;
+/// Maximum GIF frames decoded into the preview buffer (up to ~40–60s at 10–15fps).
+const MAX_GIF_PREVIEW_FRAMES: usize = 600;
 
 struct DecodedFrame {
     image: Arc<RenderImage>,
@@ -64,7 +69,13 @@ pub struct RecordingPreviewView {
     lang: ResolvedLanguage,
     focus_handle: FocusHandle,
     frames: Vec<DecodedFrame>,
+    /// Native hardware-accelerated video player (`AVPlayerLayer` on macOS) used
+    /// for MP4 playback (60fps, audio, zero GPU atlas uploads).
+    native_player: Option<Rc<Box<dyn NativeVideoPlayer>>>,
+    /// Current playback timestamp (ms) when driven by `native_player`.
+    native_pos_ms: u64,
     loading: bool,
+    decoding_done: bool,
     playing: bool,
     current_frame: usize,
     alive: Arc<AtomicBool>,
@@ -79,6 +90,9 @@ pub struct RecordingPreviewView {
 impl Drop for RecordingPreviewView {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::SeqCst);
+        if let Some(player) = self.native_player.take() {
+            player.detach();
+        }
         if !self.keep_temp_file {
             let _ = std::fs::remove_file(&self.temp_path);
         }
@@ -106,12 +120,37 @@ impl RecordingPreviewView {
         });
         let file_size_bytes = std::fs::metadata(&temp_path).map_or(0, |m| m.len());
         let alive = Arc::new(AtomicBool::new(true));
-        let total_ms = duration_secs.max(1) * 1_000;
+
+        // Plan A for MP4: attach native hardware-accelerated `AVPlayerLayer`
+        // (60fps + system/mic audio + zero GPU atlas uploads).
+        let native_player = if format == RecordingFormat::Mp4 {
+            HasWindowHandle::window_handle(window)
+                .ok()
+                .and_then(|h| {
+                    let initial = LogicalRect::new(14.0, 52.0, f64::from(PREVIEW_W) - 28.0, 320.0);
+                    match attach_native_video_player(h.as_raw(), &temp_path, initial) {
+                        Ok(player) => Some(Rc::new(player)),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "native MP4 player unavailable, falling back to frame stream");
+                            None
+                        }
+                    }
+                })
+        } else {
+            None
+        };
+
+        let total_ms = native_player.as_ref().map_or_else(
+            || duration_secs.max(1) * 1_000,
+            |p| p.duration_ms().max(200),
+        );
+        let effective_duration_secs = (total_ms / 1_000).max(1);
+        let has_native = native_player.is_some();
 
         let view = Self {
             temp_path: temp_path.clone(),
             format,
-            duration_secs,
+            duration_secs: effective_duration_secs,
             total_ms,
             trim: TrimRange::full(total_ms),
             drag_target: None,
@@ -122,7 +161,10 @@ impl RecordingPreviewView {
             lang,
             focus_handle,
             frames: Vec::new(),
-            loading: true,
+            native_player,
+            native_pos_ms: 0,
+            loading: !has_native,
+            decoding_done: has_native,
             playing: true,
             current_frame: 0,
             alive: Arc::clone(&alive),
@@ -131,26 +173,68 @@ impl RecordingPreviewView {
             status_note: None,
         };
 
-        // Stream decoded preview frames off the main thread so Frame 0 appears
-        // immediately (< 100ms) while remaining frames arrive asynchronously.
-        let (frame_tx, frame_rx) = async_channel::bounded::<DecodedFrame>(8);
+        if has_native {
+            // 30Hz lightweight UI sync loop: updates scrubber playhead and
+            // loops seamlessly within `[trim.start_ms, trim.end_ms]`.
+            let alive_sync = Arc::clone(&alive);
+            cx.spawn(async move |weak, cx| {
+                while alive_sync.load(Ordering::Relaxed) {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(33))
+                        .await;
+                    if !alive_sync.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let ok = weak
+                        .update(cx, |p, cx| {
+                            let Some(player) = p.native_player.as_ref() else {
+                                return;
+                            };
+                            let mut pos = player.current_time_ms();
+                            if p.playing && p.drag_target.is_none() {
+                                let end_bound = p.trim.end_ms.saturating_sub(25);
+                                if pos >= end_bound || pos + 60 < p.trim.start_ms {
+                                    player.seek_ms(p.trim.start_ms);
+                                    player.play();
+                                    pos = p.trim.start_ms;
+                                }
+                            }
+                            if p.native_pos_ms != pos {
+                                p.native_pos_ms = pos;
+                                cx.notify();
+                            }
+                        })
+                        .is_ok();
+                    if !ok {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            return view;
+        }
+
+        // Plan B (GIF + non-macOS fallback): stream full-length decoded frames
+        // off the main thread without the old 48-frame truncation.
+        let (frame_tx, frame_rx) = async_channel::bounded::<DecodedFrame>(12);
         let (dur_tx, dur_rx) = async_channel::bounded::<u64>(1);
         let alive_decode = Arc::clone(&alive);
         let path_bg = temp_path;
         cx.background_executor()
             .spawn(async move {
-                let res = load_recording_preview_stream(&path_bg, 960, 48, |f| {
-                    if !alive_decode.load(Ordering::Relaxed) {
-                        return false;
-                    }
-                    let img = build_render_image_bounded(&f.rgba, f.size, 1_920);
-                    frame_tx
-                        .send_blocking(DecodedFrame {
-                            image: img,
-                            delay_ms: f.delay_ms,
-                        })
-                        .is_ok()
-                });
+                let res =
+                    load_recording_preview_stream(&path_bg, 960, MAX_GIF_PREVIEW_FRAMES, |f| {
+                        if !alive_decode.load(Ordering::Relaxed) {
+                            return false;
+                        }
+                        let img = build_render_image_bounded(&f.rgba, f.size, 1_920);
+                        frame_tx
+                            .send_blocking(DecodedFrame {
+                                image: img,
+                                delay_ms: f.delay_ms,
+                            })
+                            .is_ok()
+                    });
                 match res {
                     Ok(actual_ms) if actual_ms > 0 => {
                         let _ = dur_tx.try_send(actual_ms);
@@ -185,6 +269,7 @@ impl RecordingPreviewView {
             }
             let actual_ms = dur_rx.recv().await.ok();
             let _ = weak.update(cx, |preview, cx| {
+                preview.decoding_done = true;
                 if let Some(ms) = actual_ms {
                     let was_trimmed = preview.trim.is_trimmed(preview.total_ms);
                     preview.total_ms = ms;
@@ -205,7 +290,9 @@ impl RecordingPreviewView {
         })
         .detach();
 
-        // Smooth looping playback timer driven by each frame's actual delay.
+        // Smooth looping playback timer driven by each frame's true delay.
+        // While streaming is still in progress (`!decoding_done`), hold at the
+        // latest decoded frame instead of snapping back to frame 0 mid-load.
         let alive_play = Arc::clone(&alive);
         cx.spawn(async move |weak, cx| {
             while alive_play.load(Ordering::Relaxed) {
@@ -214,17 +301,17 @@ impl RecordingPreviewView {
                         let d = p
                             .frames
                             .get(p.current_frame)
-                            .map_or(100, |f| f.delay_ms)
-                            .clamp(40, 500);
+                            .map_or(80, |f| f.delay_ms)
+                            .clamp(20, 2_000);
                         (p.playing, d, p.frames.len())
                     })
-                    .unwrap_or((false, 120, 0));
+                    .unwrap_or((false, 80, 0));
 
                 cx.background_executor()
                     .timer(Duration::from_millis(if playing && count > 1 {
                         delay_ms
                     } else {
-                        120
+                        80
                     }))
                     .await;
 
@@ -237,8 +324,13 @@ impl RecordingPreviewView {
                         if p.playing && p.frames.len() > 1 {
                             let (lo, hi) = p.trim_frame_bounds();
                             let next = p.current_frame + 1;
-                            p.current_frame = if next > hi || next < lo { lo } else { next };
-                            cx.notify();
+                            if next <= hi {
+                                p.current_frame = next.max(lo);
+                                cx.notify();
+                            } else if p.decoding_done {
+                                p.current_frame = lo;
+                                cx.notify();
+                            }
                         }
                     })
                     .is_ok();
@@ -254,6 +346,9 @@ impl RecordingPreviewView {
 
     fn evict_gpu_frames(&mut self, window: &mut Window) {
         self.alive.store(false, Ordering::SeqCst);
+        if let Some(player) = self.native_player.take() {
+            player.detach();
+        }
         for frame in self.frames.drain(..) {
             let _ = window.drop_image(frame.image);
         }
@@ -294,16 +389,30 @@ impl RecordingPreviewView {
         match target {
             TrimDragTarget::Start => {
                 self.trim.set_start_ms(ms, self.total_ms);
-                let (lo, _) = self.trim_frame_bounds();
-                self.current_frame = lo;
+                if let Some(player) = self.native_player.as_ref() {
+                    self.native_pos_ms = self.trim.start_ms;
+                    player.seek_ms(self.trim.start_ms);
+                } else {
+                    let (lo, _) = self.trim_frame_bounds();
+                    self.current_frame = lo;
+                }
             }
             TrimDragTarget::End => {
                 self.trim.set_end_ms(ms, self.total_ms);
-                let (_, hi) = self.trim_frame_bounds();
-                self.current_frame = hi;
+                if let Some(player) = self.native_player.as_ref() {
+                    self.native_pos_ms = self.trim.end_ms;
+                    player.seek_ms(self.trim.end_ms);
+                } else {
+                    let (_, hi) = self.trim_frame_bounds();
+                    self.current_frame = hi;
+                }
             }
             TrimDragTarget::Scrub => {
-                if self.frames.len() > 1 {
+                if let Some(player) = self.native_player.as_ref() {
+                    let clamped = ms.clamp(self.trim.start_ms, self.trim.end_ms);
+                    self.native_pos_ms = clamped;
+                    player.seek_ms(clamped);
+                } else if self.frames.len() > 1 {
                     let (lo, hi) = self.trim_frame_bounds();
                     let idx =
                         ((rel * (self.frames.len() - 1) as f32).round() as usize).clamp(lo, hi);
@@ -333,6 +442,9 @@ impl RecordingPreviewView {
         self.drag_target = Some(target);
         if matches!(target, TrimDragTarget::Start | TrimDragTarget::End) {
             self.playing = false;
+            if let Some(player) = self.native_player.as_ref() {
+                player.pause();
+            }
         }
         self.apply_track_ratio(target, rel, cx);
     }
@@ -353,11 +465,28 @@ impl RecordingPreviewView {
     fn reset_trim(&mut self, cx: &mut Context<Self>) {
         self.trim = TrimRange::full(self.total_ms);
         self.current_frame = 0;
+        self.native_pos_ms = 0;
+        if let Some(player) = self.native_player.as_ref() {
+            player.seek_ms(0);
+        }
         cx.notify();
     }
 
     fn toggle_play(&mut self, cx: &mut Context<Self>) {
         self.playing = !self.playing;
+        if let Some(player) = self.native_player.as_ref() {
+            if self.playing {
+                if self.native_pos_ms >= self.trim.end_ms.saturating_sub(25)
+                    || self.native_pos_ms < self.trim.start_ms
+                {
+                    player.seek_ms(self.trim.start_ms);
+                    self.native_pos_ms = self.trim.start_ms;
+                }
+                player.play();
+            } else {
+                player.pause();
+            }
+        }
         cx.notify();
     }
 
@@ -551,7 +680,9 @@ impl Render for RecordingPreviewView {
 
         let size_label = format_file_size(self.file_size_bytes);
         let duration_label = format_recording_duration(self.duration_secs);
-        let progress_ratio = if self.frames.len() > 1 {
+        let progress_ratio = if self.native_player.is_some() {
+            (self.native_pos_ms as f32 / self.total_ms.max(1) as f32).clamp(0.0, 1.0)
+        } else if self.frames.len() > 1 {
             (self.current_frame as f32) / ((self.frames.len() - 1) as f32)
         } else {
             1.0
@@ -625,7 +756,35 @@ impl Render for RecordingPreviewView {
             );
 
         // 2. Centered video/GIF preview stage.
-        let stage = if let Some(frame) = self.frames.get(self.current_frame) {
+        let stage = if let Some(player) = self.native_player.as_ref().map(Rc::clone) {
+            // Native `AVPlayerLayer` subview tracks the exact painted stage
+            // bounds on every layout/resize pass (60fps + audio, zero atlas).
+            div()
+                .flex_1()
+                .w_full()
+                .min_h_0()
+                .rounded(px(10.0))
+                .overflow_hidden()
+                .bg(rgba(stage_bg))
+                .border_1()
+                .border_color(rgba(subtle_border))
+                .child(
+                    gpui_canvas(
+                        move |bounds, _, _| {
+                            let inset = 1.0_f64;
+                            let rect = LogicalRect::new(
+                                f64::from(f32::from(bounds.origin.x)) + inset,
+                                f64::from(f32::from(bounds.origin.y)) + inset,
+                                (f64::from(f32::from(bounds.size.width)) - inset * 2.0).max(1.0),
+                                (f64::from(f32::from(bounds.size.height)) - inset * 2.0).max(1.0),
+                            );
+                            player.set_stage_bounds(rect);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .size_full(),
+                )
+        } else if let Some(frame) = self.frames.get(self.current_frame) {
             div()
                 .flex_1()
                 .w_full()
