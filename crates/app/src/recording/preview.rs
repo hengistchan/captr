@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use captr_core::coords::LogicalRect;
 use captr_core::recording::{
@@ -41,6 +41,13 @@ const PREVIEW_W: f32 = 660.0;
 const PREVIEW_H: f32 = 500.0;
 /// Maximum GIF frames decoded into the preview buffer (up to ~40–60s at 10–15fps).
 const MAX_GIF_PREVIEW_FRAMES: usize = 600;
+/// Maximum preview texture edge for GIF frames (matches Retina 660×500pt stage).
+const MAX_GIF_PREVIEW_DIM: u32 = 960;
+/// Hard decoded pixel-buffer memory budget for long GIF previews (128 MiB).
+const MAX_GIF_PREVIEW_BYTES: usize = 128 * 1024 * 1024;
+/// Cooldown after a trim-loop `AVPlayer::seekToTime` so 33ms polling never
+/// interrupts an in-flight zero-tolerance async seek on 4K/HEVC clips.
+const LOOP_SEEK_COOLDOWN: Duration = Duration::from_millis(150);
 
 struct DecodedFrame {
     image: Arc<RenderImage>,
@@ -178,6 +185,7 @@ impl RecordingPreviewView {
             // loops seamlessly within `[trim.start_ms, trim.end_ms]`.
             let alive_sync = Arc::clone(&alive);
             cx.spawn(async move |weak, cx| {
+                let mut last_loop_seek: Option<Instant> = None;
                 while alive_sync.load(Ordering::Relaxed) {
                     cx.background_executor()
                         .timer(Duration::from_millis(33))
@@ -193,9 +201,14 @@ impl RecordingPreviewView {
                             let mut pos = player.current_time_ms();
                             if p.playing && p.drag_target.is_none() {
                                 let end_bound = p.trim.end_ms.saturating_sub(25);
+                                let cooling_down = last_loop_seek
+                                    .is_some_and(|t| t.elapsed() < LOOP_SEEK_COOLDOWN);
                                 if pos >= end_bound || pos + 60 < p.trim.start_ms {
-                                    player.seek_ms(p.trim.start_ms);
-                                    player.play();
+                                    if !cooling_down {
+                                        player.seek_ms(p.trim.start_ms);
+                                        player.play();
+                                        last_loop_seek = Some(Instant::now());
+                                    }
                                     pos = p.trim.start_ms;
                                 }
                             }
@@ -215,26 +228,41 @@ impl RecordingPreviewView {
         }
 
         // Plan B (GIF + non-macOS fallback): stream full-length decoded frames
-        // off the main thread without the old 48-frame truncation.
+        // off the main thread without the old 48-frame truncation, capped by a
+        // 128 MiB decoded pixel budget so 30–40s 1600px GIFs never blow RAM.
         let (frame_tx, frame_rx) = async_channel::bounded::<DecodedFrame>(12);
         let (dur_tx, dur_rx) = async_channel::bounded::<u64>(1);
         let alive_decode = Arc::clone(&alive);
         let path_bg = temp_path;
         cx.background_executor()
             .spawn(async move {
-                let res =
-                    load_recording_preview_stream(&path_bg, 960, MAX_GIF_PREVIEW_FRAMES, |f| {
+                let mut decoded_bytes = 0_usize;
+                let mut sent_frames = 0_usize;
+                let res = load_recording_preview_stream(
+                    &path_bg,
+                    MAX_GIF_PREVIEW_DIM,
+                    MAX_GIF_PREVIEW_FRAMES,
+                    |f| {
                         if !alive_decode.load(Ordering::Relaxed) {
                             return false;
                         }
-                        let img = build_render_image_bounded(&f.rgba, f.size, 1_920);
+                        let img = build_render_image_bounded(&f.rgba, f.size, MAX_GIF_PREVIEW_DIM);
+                        let frame_bytes = img.as_bytes(0).map_or(0, <[u8]>::len);
+                        if sent_frames > 0
+                            && decoded_bytes.saturating_add(frame_bytes) > MAX_GIF_PREVIEW_BYTES
+                        {
+                            return false;
+                        }
+                        decoded_bytes = decoded_bytes.saturating_add(frame_bytes);
+                        sent_frames += 1;
                         frame_tx
                             .send_blocking(DecodedFrame {
                                 image: img,
                                 delay_ms: f.delay_ms,
                             })
                             .is_ok()
-                    });
+                    },
+                );
                 match res {
                     Ok(actual_ms) if actual_ms > 0 => {
                         let _ = dur_tx.try_send(actual_ms);
