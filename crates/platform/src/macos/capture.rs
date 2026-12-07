@@ -175,28 +175,55 @@ impl ScreenCapturer for MacScreenCapturer {
     }
 
     fn prewarm(&self) {
-        let started = Instant::now();
-        let Ok(display_infos) = self.list_displays() else {
-            return;
-        };
-        let Ok(signature) = compute_display_signature(&display_infos) else {
-            return;
-        };
-        match self.get_or_fetch_shareable(&signature, true) {
-            Ok(_) => {
-                tracing::info!(
-                    displays = display_infos.len(),
-                    prewarm_ms = started.elapsed().as_millis(),
-                    "prewarmed ScreenCaptureKit display cache"
-                );
+        objc2::rc::autoreleasepool(|_| {
+            let started = Instant::now();
+            let Ok(display_infos) = self.list_displays() else {
+                return;
+            };
+            let Ok(signature) = compute_display_signature(&display_infos) else {
+                return;
+            };
+            match self.get_or_fetch_shareable(&signature, true) {
+                Ok(_) => {
+                    tracing::info!(
+                        displays = display_infos.len(),
+                        prewarm_ms = started.elapsed().as_millis(),
+                        "prewarmed ScreenCaptureKit display cache"
+                    );
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, "ScreenCaptureKit prewarm skipped");
+                }
             }
-            Err(err) => {
-                tracing::debug!(error = %err, "ScreenCaptureKit prewarm skipped");
-            }
-        }
+        });
     }
 
     fn capture_all_displays(&self) -> Result<Vec<CapturedFrame>, PlatformError> {
+        objc2::rc::autoreleasepool(|_| self.capture_all_displays_inner())
+    }
+
+    fn capture_display_region(
+        &self,
+        display_id: u32,
+        phys_rect: PhysicalRect,
+    ) -> Result<RgbaImageData, PlatformError> {
+        objc2::rc::autoreleasepool(|_| self.capture_display_region_inner(display_id, phys_rect))
+    }
+
+    fn start_region_stream(
+        &self,
+        display_id: u32,
+        phys_rect: PhysicalRect,
+        exclude_pid: Option<i32>,
+    ) -> Result<Box<dyn RegionFrameStream>, PlatformError> {
+        objc2::rc::autoreleasepool(|_| {
+            self.start_region_stream_inner(display_id, phys_rect, exclude_pid)
+        })
+    }
+}
+
+impl MacScreenCapturer {
+    fn capture_all_displays_inner(&self) -> Result<Vec<CapturedFrame>, PlatformError> {
         let total_started = Instant::now();
         let display_infos = self.list_displays()?;
         let signature = compute_display_signature(&display_infos)?;
@@ -281,7 +308,7 @@ impl ScreenCapturer for MacScreenCapturer {
         Ok(frames)
     }
 
-    fn capture_display_region(
+    fn capture_display_region_inner(
         &self,
         display_id: u32,
         phys_rect: PhysicalRect,
@@ -334,7 +361,7 @@ impl ScreenCapturer for MacScreenCapturer {
         })
     }
 
-    fn start_region_stream(
+    fn start_region_stream_inner(
         &self,
         display_id: u32,
         phys_rect: PhysicalRect,

@@ -64,11 +64,13 @@ define_class!(
             if self.ivars().stopped.load(Ordering::Relaxed) {
                 return;
             }
-            if let Some(frame) = extract_rgba_from_sample_buffer(sample_buffer)
-                && let Ok(tx) = self.ivars().tx.lock()
-            {
-                let _ = tx.try_send(frame);
-            }
+            objc2::rc::autoreleasepool(|_| {
+                if let Some(frame) = extract_rgba_from_sample_buffer(sample_buffer)
+                    && let Ok(tx) = self.ivars().tx.lock()
+                {
+                    let _ = tx.try_send(frame);
+                }
+            });
         }
     }
 );
