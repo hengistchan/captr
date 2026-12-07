@@ -11,6 +11,7 @@
 pub mod accessibility;
 pub mod capture;
 pub mod clipboard;
+pub mod filter;
 pub mod input_monitor;
 pub mod login_item;
 pub mod ocr;
@@ -24,6 +25,7 @@ pub mod windows;
 pub use accessibility::MacUiElementDetector;
 pub use capture::MacScreenCapturer;
 pub use clipboard::MacClipboardProvider;
+pub use filter::MacImageFilterBackend;
 pub use input_monitor::MacInputActivityMonitor;
 pub use login_item::MacLaunchAtLoginProvider;
 pub use ocr::MacVisionOcrEngine;

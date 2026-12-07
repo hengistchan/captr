@@ -484,3 +484,22 @@ pub trait InputActivityMonitor: Send + Sync {
         on_event: Arc<dyn Fn(InputActivityEvent) + Send + Sync>,
     ) -> Result<Box<dyn InputMonitorGuard>, PlatformError>;
 }
+
+/// Hardware-accelerated image filter backend for blur and mosaic annotations
+/// (e.g. macOS Core Image `CIGaussianBlur` / `CIPixellate` on Metal).
+pub trait ImageFilterBackend: Send + Sync {
+    /// Applies all blur/mosaic annotations (`BlurRect`, `BlurBrush`, `Mosaic`,
+    /// `MosaicBrush`) onto `image` in-place.
+    ///
+    /// Returns `Ok(true)` if the GPU backend rendered the filters, or `Ok(false)`
+    /// when there were no blur/mosaic shapes or the caller should fall back to
+    /// `captr_core::annotation::composite_annotations` on CPU.
+    fn apply_blur_mosaic(
+        &self,
+        image: &mut RgbaImageData,
+        format: captr_core::image::PixelFormat,
+        selection_origin: LogicalPoint,
+        scale_factor: f64,
+        annotations: &[AnnotationShape],
+    ) -> Result<bool, PlatformError>;
+}

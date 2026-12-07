@@ -24,10 +24,11 @@ pub use services::{
 };
 pub use traits::{
     ActiveRecording, CapturedFrame, ClipboardProvider, GlobalHotkeyManager, HotkeySpec,
-    InputActivityEvent, InputActivityMonitor, InputMonitorGuard, LaunchAtLoginProvider, OcrBlock,
-    OcrEngine, OverlayWindowMode, PermissionChecker, PermissionStatus, PreviewFrame,
-    RecordingRequest, RegionFrameStream, ScreenCapturer, ScreenRecorder, TextRasterizer,
-    TrayAction, TrayManager, UiElementDetector, WindowDetector, WindowOverlayExt,
+    ImageFilterBackend, InputActivityEvent, InputActivityMonitor, InputMonitorGuard,
+    LaunchAtLoginProvider, OcrBlock, OcrEngine, OverlayWindowMode, PermissionChecker,
+    PermissionStatus, PreviewFrame, RecordingRequest, RegionFrameStream, ScreenCapturer,
+    ScreenRecorder, TextRasterizer, TrayAction, TrayManager, UiElementDetector, WindowDetector,
+    WindowOverlayExt,
 };
 
 /// Returns `true` when the user enabled the system "Reduce motion" preference.
@@ -114,6 +115,33 @@ pub fn trim_recording(
     {
         let _ = (src_path, dst_path, format, start_ms, end_ms);
         Err(PlatformError::Unimplemented("recording trimming"))
+    }
+}
+
+/// Applies blur and mosaic annotations (`BlurRect`, `BlurBrush`, `Mosaic`,
+/// `MosaicBrush`) using the native GPU image-filter backend when available
+/// (macOS Core Image `CIGaussianBlur` / `CIPixellate` on Metal).
+///
+/// Returns `true` if the GPU backend rendered the filters, or `false` if the
+/// caller should fall back to `captr_core::annotation::composite_annotations`.
+#[must_use]
+pub fn composite_blur_mosaic_gpu(
+    image: &mut captr_core::image::RgbaImageData,
+    format: captr_core::image::PixelFormat,
+    selection_origin: captr_core::coords::LogicalPoint,
+    scale_factor: f64,
+    annotations: &[captr_core::annotation::AnnotationShape],
+) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::MacImageFilterBackend
+            .apply_blur_mosaic(image, format, selection_origin, scale_factor, annotations)
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (image, format, selection_origin, scale_factor, annotations);
+        false
     }
 }
 

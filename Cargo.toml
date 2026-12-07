@@ -95,6 +95,16 @@ objc2-foundation = { version = "0.3", features = [
     "NSString",
     "NSURL",
     "NSUserDefaults",
+    "NSValue",
+] }
+objc2-core-image = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CIContext",
+    "CIFilter",
+    "CIImage",
+    "CIVector",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
 ] }
 objc2-av-foundation = { version = "0.3.2", features = [
     "AVAsset",

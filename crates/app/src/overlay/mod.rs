@@ -158,6 +158,58 @@ pub enum OverlayMode {
     Record,
 }
 
+/// Composites annotations using Core Image GPU acceleration (`CIGaussianBlur` /
+/// `CIPixellate`) for contiguous blur/mosaic runs and `captr-core` CPU for
+/// vector/spotlight shapes, preserving exact Z-order and falling back to CPU
+/// automatically on non-GPU platforms.
+fn composite_annotations_hybrid(
+    image: &mut captr_core::image::RgbaImageData,
+    format: PixelFormat,
+    selection_origin: LogicalPoint,
+    scale_factor: f64,
+    annotations: &[AnnotationShape],
+) {
+    if annotations.is_empty() {
+        return;
+    }
+    let is_pixel_filter = |s: &AnnotationShape| {
+        matches!(
+            s,
+            AnnotationShape::Mosaic { .. }
+                | AnnotationShape::MosaicBrush { .. }
+                | AnnotationShape::BlurRect { .. }
+                | AnnotationShape::BlurBrush { .. }
+        )
+    };
+    if !annotations.iter().any(is_pixel_filter) {
+        composite_annotations(image, selection_origin, scale_factor, annotations);
+        return;
+    }
+
+    let mut idx = 0;
+    while idx < annotations.len() {
+        let start = idx;
+        let run_is_filter = is_pixel_filter(&annotations[idx]);
+        while idx < annotations.len() && is_pixel_filter(&annotations[idx]) == run_is_filter {
+            idx += 1;
+        }
+        let slice = &annotations[start..idx];
+        if run_is_filter {
+            if !captr_platform::composite_blur_mosaic_gpu(
+                image,
+                format,
+                selection_origin,
+                scale_factor,
+                slice,
+            ) {
+                composite_annotations(image, selection_origin, scale_factor, slice);
+            }
+        } else {
+            composite_annotations(image, selection_origin, scale_factor, slice);
+        }
+    }
+}
+
 /// Interactive capture overlay view mounted inside a single display's borderless window.
 pub struct CaptureOverlayView {
     mode: OverlayMode,
@@ -819,8 +871,9 @@ impl CaptureOverlayView {
                         crop_to_bgra(bgra, frame_size, PixelFormat::Bgra8, dirty_phys)?;
                     let crop_ms = started.elapsed().as_secs_f64() * 1000.0;
                     let composite_started = Instant::now();
-                    composite_annotations(
+                    composite_annotations_hybrid(
                         &mut cropped,
+                        PixelFormat::Bgra8,
                         LogicalPoint::new(dirty_rect.x, dirty_rect.y),
                         scale_factor,
                         &shapes,
@@ -1076,8 +1129,9 @@ impl CaptureOverlayView {
                     else {
                         return Ok(Vec::new());
                     };
-                    composite_annotations(
+                    composite_annotations_hybrid(
                         &mut cropped,
+                        PixelFormat::Rgba8,
                         selection_origin,
                         scale_factor,
                         &annotations,
@@ -1201,8 +1255,9 @@ impl CaptureOverlayView {
                     let bgra = source_image.as_bytes(0)?;
                     let mut cropped =
                         crop_to_rgba(bgra, frame_size, PixelFormat::Bgra8, phys_rect)?;
-                    composite_annotations(
+                    composite_annotations_hybrid(
                         &mut cropped,
+                        PixelFormat::Rgba8,
                         selection_origin,
                         scale_factor,
                         &annotations,
@@ -2027,7 +2082,13 @@ impl CaptureOverlayView {
                     tracing::warn!("selected region was empty after clamping");
                     return;
                 };
-                composite_annotations(&mut cropped, selection_origin, scale_factor, &annotations);
+                composite_annotations_hybrid(
+                    &mut cropped,
+                    PixelFormat::Rgba8,
+                    selection_origin,
+                    scale_factor,
+                    &annotations,
+                );
                 let _ = text_rasterizer.composite_text_annotations(
                     &mut cropped,
                     selection_origin,
@@ -2085,7 +2146,13 @@ impl CaptureOverlayView {
                 else {
                     return;
                 };
-                composite_annotations(&mut cropped, selection_origin, scale_factor, &annotations);
+                composite_annotations_hybrid(
+                    &mut cropped,
+                    PixelFormat::Rgba8,
+                    selection_origin,
+                    scale_factor,
+                    &annotations,
+                );
                 let _ = text_rasterizer.composite_text_annotations(
                     &mut cropped,
                     selection_origin,
