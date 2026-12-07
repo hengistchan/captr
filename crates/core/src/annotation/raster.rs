@@ -539,6 +539,30 @@ fn min_distance_to_polyline(px: f64, py: f64, points: &[(f64, f64)]) -> f64 {
     for seg in points.windows(2) {
         let (ax, ay) = seg[0];
         let (bx, by) = seg[1];
+        // Fast per-segment AABB lower-bound pre-pruning skips distant segments
+        // before performing dot-product projection and division.
+        let min_x = ax.min(bx);
+        let max_x = ax.max(bx);
+        let min_y = ay.min(by);
+        let max_y = ay.max(by);
+        let box_dx = if px < min_x {
+            min_x - px
+        } else if px > max_x {
+            px - max_x
+        } else {
+            0.0
+        };
+        let box_dy = if py < min_y {
+            min_y - py
+        } else if py > max_y {
+            py - max_y
+        } else {
+            0.0
+        };
+        if box_dx * box_dx + box_dy * box_dy >= best_sq {
+            continue;
+        }
+
         let dx = bx - ax;
         let dy = by - ay;
         let len_sq = dx * dx + dy * dy;

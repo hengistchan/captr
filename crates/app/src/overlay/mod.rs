@@ -28,7 +28,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use captr_core::annotation::{
     AnnotationHandle, AnnotationShape, AnnotationStack, AnnotationStyle, AnnotationTool,
     MosaicDrawMode, MosaicStyle, ShapeFillMode, composite_annotations,
-    compute_loupe_layout_with_insets, contrasting_ink,
+    compute_loupe_layout_with_insets, contrasting_ink, simplify_polyline,
 };
 use captr_core::capture::{CapturePhase, CaptureSessionState, HANDLE_HIT_RADIUS};
 use captr_core::coords::{
@@ -1854,7 +1854,8 @@ impl CaptureOverlayView {
         }
 
         if !self.draft_brush_points.is_empty() {
-            let points = std::mem::take(&mut self.draft_brush_points);
+            let raw_points = std::mem::take(&mut self.draft_brush_points);
+            let points = simplify_polyline(&raw_points, 0.75);
             if let Some(shape) = self.build_brush_shape(points) {
                 self.annotations.push(shape);
                 self.ocr_layer = None;

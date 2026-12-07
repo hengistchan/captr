@@ -15,7 +15,7 @@ pub use layout::{
 };
 pub use model::{
     AnnotationHandle, AnnotationShape, AnnotationStyle, AnnotationTool, MosaicDrawMode,
-    MosaicStyle, ShapeFillMode, arrow_head_wings, contrasting_ink,
+    MosaicStyle, ShapeFillMode, arrow_head_wings, contrasting_ink, simplify_polyline,
 };
 pub use raster::composite_annotations;
 
@@ -24,6 +24,62 @@ mod tests {
     use super::*;
     use crate::coords::{LogicalPoint, LogicalRect, LogicalSize, PhysicalPoint, PhysicalSize};
     use crate::image::{RgbaColor, RgbaImageData, sample_pixel};
+
+    #[test]
+    fn rdp_simplify_polyline_collapses_collinear_and_bounds_curve_error() {
+        // 1. 100 collinear points must collapse to exact 2 endpoints.
+        let line: Vec<LogicalPoint> = (0..100)
+            .map(|i| LogicalPoint::new(f64::from(i) * 2.0, f64::from(i) * 1.5))
+            .collect();
+        let simplified = simplify_polyline(&line, 0.75);
+        assert_eq!(simplified.len(), 2);
+        assert_eq!(simplified[0], line[0]);
+        assert_eq!(simplified[1], line[99]);
+
+        // 2. Smooth sine curve: significant compression and every dropped point
+        //    must stay strictly within `epsilon = 0.75` of the simplified polyline.
+        let curve: Vec<LogicalPoint> = (0..200)
+            .map(|i| {
+                let x = f64::from(i) * 1.5;
+                let y = 100.0 + (f64::from(i) * 0.08).sin() * 40.0;
+                LogicalPoint::new(x, y)
+            })
+            .collect();
+        let eps = 0.75;
+        let out = simplify_polyline(&curve, eps);
+        assert!(
+            out.len() < curve.len() / 4,
+            "expected >75% compression on smooth curve, got {} / {}",
+            out.len(),
+            curve.len()
+        );
+        assert_eq!(out[0], curve[0]);
+        assert_eq!(*out.last().expect("non-empty"), curve[curve.len() - 1]);
+
+        for p in &curve {
+            let min_d = out
+                .windows(2)
+                .map(|seg| {
+                    let (a, b) = (seg[0], seg[1]);
+                    let dx = b.x - a.x;
+                    let dy = b.y - a.y;
+                    let len_sq = dx * dx + dy * dy;
+                    let t = if len_sq > 1e-12 {
+                        (((p.x - a.x) * dx + (p.y - a.y) * dy) / len_sq).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let proj_x = a.x + t * dx;
+                    let proj_y = a.y + t * dy;
+                    ((p.x - proj_x).powi(2) + (p.y - proj_y).powi(2)).sqrt()
+                })
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                min_d <= eps + 1e-9,
+                "RDP error bound violated: dist {min_d} > {eps}"
+            );
+        }
+    }
 
     #[test]
     fn undo_redo_stack_clears_redo_on_new_push() {
