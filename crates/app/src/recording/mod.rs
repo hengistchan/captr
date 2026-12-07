@@ -316,6 +316,7 @@ impl Render for RecordingEffectsView {
 pub struct RecordingHudView {
     active_recording: Arc<Mutex<Option<Box<dyn ActiveRecording>>>>,
     options: RecordingOptions,
+    scale_factor: f64,
     services: PlatformServices,
     settings: SharedSettings,
     started_at: Instant,
@@ -384,6 +385,7 @@ impl RecordingHudView {
         let view = Self {
             active_recording: Arc::clone(&active_recording),
             options,
+            scale_factor,
             services: services.clone(),
             settings,
             started_at: Instant::now(),
@@ -495,6 +497,7 @@ impl RecordingHudView {
         let active_flag = Arc::clone(&self.active);
         let hud_window = Window::window_handle(window);
         let format = self.options.format;
+        let scale_factor = self.scale_factor;
         let duration_secs = self.started_at.elapsed().as_secs().max(1);
         let services = self.services.clone();
         let settings = self.settings.clone();
@@ -524,7 +527,16 @@ impl RecordingHudView {
                     clear_active_recording_hud();
                     let _ = hud_window.update(cx, |_, win, _| win.remove_window());
                     tracing::info!(path = %path.display(), "screen recording finalized, opening preview");
-                    open_recording_preview(path, format, duration_secs, services, settings, lang, cx);
+                    open_recording_preview(
+                        path,
+                        format,
+                        duration_secs,
+                        scale_factor,
+                        services,
+                        settings,
+                        lang,
+                        cx,
+                    );
                 }
                 Ok(_) => {
                     clear_active_recording_hud();
@@ -860,10 +872,10 @@ pub fn spawn_recording_hud(
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let output_path = std::env::temp_dir().join(format!(
-        "captr-recording-{ts}.{}",
-        options.format.extension()
-    ));
+    // Always capture to a temporary hardware-encoded `.mp4`; when the user
+    // chose GIF (or switches to GIF in Preview), the preview window plays the
+    // MP4 natively at 60fps via `AVPlayerLayer` and pre-transcodes GIF off-thread.
+    let output_path = std::env::temp_dir().join(format!("captr-recording-{ts}.mp4"));
 
     let hud_opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(gpui_kit::Bounds::new(

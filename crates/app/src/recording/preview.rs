@@ -1,12 +1,13 @@
 //! Post-recording Preview modal window (`RecordingPreviewView`).
 //!
-//! Opens automatically when the user stops a screen recording, plays back the
-//! recorded MP4 or GIF cleanly inside GPUI, and lets the user decide whether to
-//! **Save to Disk** (`⌘S`), **Copy to Clipboard** (`⌘C`), **Open in Player**, or
-//! **Discard** (`Esc`).
+//! Plays back every recorded clip natively at 60fps via `AVPlayerLayer`
+//! (with full audio for MP4 and zero GPUI Metal Atlas uploads), lets the user
+//! switch freely between **MP4** and **GIF** export formats, and runs a
+//! background 2-Pass Oklab/Wu `PrebakedGifState` pipeline so Save (`⌘S`) and
+//! Copy (`⌘C`) in GIF mode finish in 0ms once pre-transcoding completes.
 
 use std::cell::Cell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,45 +15,35 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use captr_core::coords::LogicalRect;
 use captr_core::recording::{
-    RecordingFormat, TrimRange, default_recording_filename, format_recording_duration,
-    format_trim_time_ms,
+    DEFAULT_GIF_MAX_WIDTH, RecordingFormat, TrimRange, default_recording_filename,
+    format_recording_duration, format_trim_time_ms,
 };
 use captr_core::settings::ResolvedLanguage;
 use captr_platform::{
-    NativeVideoPlayer, PlatformServices, attach_native_video_player, load_recording_preview_stream,
-    open_file_in_default_app, trim_recording,
+    GifExportOptions, NativeVideoPlayer, PlatformServices, attach_native_video_player,
+    export_mp4_to_gif, open_file_in_default_app, trim_recording,
 };
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::{
-    App, AppContext, AsyncApp, Bounds, Context, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, ParentElement, Pixels, Render, RenderImage,
-    StatefulInteractiveElement, Styled, StyledImage, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, canvas as gpui_canvas, div, img, point, px, rgba, size, svg,
+    AnyWindowHandle, App, AppContext, AsyncApp, Bounds, Context, FocusHandle, Focusable,
+    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render, StatefulInteractiveElement,
+    Styled, TitlebarOptions, Window, WindowBounds, WindowOptions, canvas as gpui_canvas, div, px,
+    rgba, size, svg,
 };
 use raw_window_handle::HasWindowHandle;
 
 use crate::i18n::strings;
-use crate::overlay::canvas::build_render_image_bounded;
 use crate::settings::{SharedSettings, apply_theme_preference};
 use crate::tokens::SurfaceTheme;
 
 const PREVIEW_W: f32 = 660.0;
 const PREVIEW_H: f32 = 500.0;
-/// Maximum GIF frames decoded into the preview buffer (up to ~40–60s at 10–15fps).
-const MAX_GIF_PREVIEW_FRAMES: usize = 600;
-/// Maximum preview texture edge for GIF frames (matches Retina 660×500pt stage).
-const MAX_GIF_PREVIEW_DIM: u32 = 960;
-/// Hard decoded pixel-buffer memory budget for long GIF previews (128 MiB).
-const MAX_GIF_PREVIEW_BYTES: usize = 128 * 1024 * 1024;
 /// Cooldown after a trim-loop `AVPlayer::seekToTime` so 33ms polling never
 /// interrupts an in-flight zero-tolerance async seek on 4K/HEVC clips.
 const LOOP_SEEK_COOLDOWN: Duration = Duration::from_millis(150);
-
-struct DecodedFrame {
-    image: Arc<RenderImage>,
-    delay_ms: u64,
-}
+/// Debounce delay after releasing a Trim handle before restarting GIF prebake.
+const PREBAKE_DEBOUNCE: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TrimDragTarget {
@@ -61,36 +52,61 @@ enum TrimDragTarget {
     Scrub,
 }
 
+enum PrebakedGifState {
+    Idle,
+    Running {
+        seq: u64,
+        range: TrimRange,
+        cancel: Arc<AtomicBool>,
+        progress: f32,
+    },
+    Ready {
+        range: TrimRange,
+        path: PathBuf,
+        file_size_bytes: u64,
+    },
+    Failed,
+}
+
+enum PendingGifAction {
+    Save {
+        dest: PathBuf,
+        window: AnyWindowHandle,
+    },
+    Copy {
+        window: AnyWindowHandle,
+    },
+}
+
 /// Interactive post-recording preview & export decision window.
 pub struct RecordingPreviewView {
+    /// Always a hardware-encoded temporary `.mp4` file.
     temp_path: PathBuf,
+    /// Selected export format (`MP4` or `GIF`, switchable live in the header).
     format: RecordingFormat,
+    scale_factor: f64,
     duration_secs: u64,
     total_ms: u64,
     trim: TrimRange,
     drag_target: Option<TrimDragTarget>,
     exporting: bool,
-    file_size_bytes: u64,
+    mp4_size_bytes: u64,
     services: PlatformServices,
     settings: SharedSettings,
     lang: ResolvedLanguage,
     focus_handle: FocusHandle,
-    frames: Vec<DecodedFrame>,
-    /// Native hardware-accelerated video player (`AVPlayerLayer` on macOS) used
-    /// for MP4 playback (60fps, audio, zero GPU atlas uploads).
     native_player: Option<Rc<Box<dyn NativeVideoPlayer>>>,
-    /// Current playback timestamp (ms) when driven by `native_player`.
     native_pos_ms: u64,
-    loading: bool,
-    decoding_done: bool,
     playing: bool,
-    current_frame: usize,
     alive: Arc<AtomicBool>,
-    /// Live painted bounds of the playback progress track for click scrubbing
-    /// and trim handle dragging.
     track_bounds: Rc<Cell<Bounds<Pixels>>>,
-    /// Set to `true` once saved or copied so `Drop` preserves the file.
+    /// Set to `true` once the temp MP4 itself is saved/copied so `Drop` keeps it.
     keep_temp_file: bool,
+    /// Set to `true` once a prebaked GIF is saved/copied so `Drop` keeps it.
+    keep_prebaked_gif: bool,
+    prebaked_gif: PrebakedGifState,
+    prebake_seq: u64,
+    pending_gif_action: Option<PendingGifAction>,
     status_note: Option<String>,
 }
 
@@ -100,6 +116,7 @@ impl Drop for RecordingPreviewView {
         if let Some(player) = self.native_player.take() {
             player.detach();
         }
+        self.cancel_and_cleanup_prebaked_gif();
         if !self.keep_temp_file {
             let _ = std::fs::remove_file(&self.temp_path);
         }
@@ -112,6 +129,7 @@ impl RecordingPreviewView {
         temp_path: PathBuf,
         format: RecordingFormat,
         duration_secs: u64,
+        scale_factor: f64,
         services: PlatformServices,
         settings: SharedSettings,
         lang: ResolvedLanguage,
@@ -121,68 +139,62 @@ impl RecordingPreviewView {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         let weak_close = cx.weak_entity();
-        window.on_window_should_close(cx, move |window, cx| {
-            let _ = weak_close.update(cx, |preview, _| preview.evict_gpu_frames(window));
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = weak_close.update(cx, |preview, _| preview.teardown_resources());
             true
         });
-        let file_size_bytes = std::fs::metadata(&temp_path).map_or(0, |m| m.len());
+
+        let mp4_size_bytes = std::fs::metadata(&temp_path).map_or(0, |m| m.len());
         let alive = Arc::new(AtomicBool::new(true));
 
-        // Plan A for MP4: attach native hardware-accelerated `AVPlayerLayer`
-        // (60fps + system/mic audio + zero GPU atlas uploads).
-        let native_player = if format == RecordingFormat::Mp4 {
-            HasWindowHandle::window_handle(window)
-                .ok()
-                .and_then(|h| {
-                    let initial = LogicalRect::new(14.0, 52.0, f64::from(PREVIEW_W) - 28.0, 320.0);
-                    match attach_native_video_player(h.as_raw(), &temp_path, initial) {
-                        Ok(player) => Some(Rc::new(player)),
-                        Err(err) => {
-                            tracing::warn!(error = %err, "native MP4 player unavailable, falling back to frame stream");
-                            None
-                        }
-                    }
-                })
-        } else {
-            None
-        };
+        let native_player = HasWindowHandle::window_handle(window).ok().and_then(|h| {
+            let initial = LogicalRect::new(14.0, 52.0, f64::from(PREVIEW_W) - 28.0, 320.0);
+            match attach_native_video_player(h.as_raw(), &temp_path, initial) {
+                Ok(player) => Some(Rc::new(player)),
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to attach native AVPlayerLayer");
+                    None
+                }
+            }
+        });
 
         let total_ms = native_player.as_ref().map_or_else(
             || duration_secs.max(1) * 1_000,
             |p| p.duration_ms().max(200),
         );
         let effective_duration_secs = (total_ms / 1_000).max(1);
-        let has_native = native_player.is_some();
+        let trim = TrimRange::full(total_ms);
 
-        let view = Self {
-            temp_path: temp_path.clone(),
+        let mut view = Self {
+            temp_path,
             format,
+            scale_factor: scale_factor.max(1.0),
             duration_secs: effective_duration_secs,
             total_ms,
-            trim: TrimRange::full(total_ms),
+            trim,
             drag_target: None,
             exporting: false,
-            file_size_bytes,
+            mp4_size_bytes,
             services,
             settings,
             lang,
             focus_handle,
-            frames: Vec::new(),
             native_player,
             native_pos_ms: 0,
-            loading: !has_native,
-            decoding_done: has_native,
             playing: true,
-            current_frame: 0,
             alive: Arc::clone(&alive),
             track_bounds: Rc::new(Cell::new(Bounds::default())),
             keep_temp_file: false,
+            keep_prebaked_gif: false,
+            prebaked_gif: PrebakedGifState::Idle,
+            prebake_seq: 0,
+            pending_gif_action: None,
             status_note: None,
         };
 
-        if has_native {
-            // 30Hz lightweight UI sync loop: updates scrubber playhead and
-            // loops seamlessly within `[trim.start_ms, trim.end_ms]`.
+        // 30Hz lightweight UI sync loop: updates scrubber playhead and loops
+        // seamlessly within `[trim.start_ms, trim.end_ms]`.
+        if view.native_player.is_some() {
             let alive_sync = Arc::clone(&alive);
             cx.spawn(async move |weak, cx| {
                 let mut last_loop_seek: Option<Instant> = None;
@@ -224,182 +236,270 @@ impl RecordingPreviewView {
                 }
             })
             .detach();
-            return view;
         }
 
-        // Plan B (GIF + non-macOS fallback): stream full-length decoded frames
-        // off the main thread without the old 48-frame truncation, capped by a
-        // 128 MiB decoded pixel budget so 30–40s 1600px GIFs never blow RAM.
-        let (frame_tx, frame_rx) = async_channel::bounded::<DecodedFrame>(12);
-        let (dur_tx, dur_rx) = async_channel::bounded::<u64>(1);
-        let alive_decode = Arc::clone(&alive);
-        let path_bg = temp_path;
-        cx.background_executor()
-            .spawn(async move {
-                let mut decoded_bytes = 0_usize;
-                let mut sent_frames = 0_usize;
-                let res = load_recording_preview_stream(
-                    &path_bg,
-                    MAX_GIF_PREVIEW_DIM,
-                    MAX_GIF_PREVIEW_FRAMES,
-                    |f| {
-                        if !alive_decode.load(Ordering::Relaxed) {
-                            return false;
-                        }
-                        let img = build_render_image_bounded(&f.rgba, f.size, MAX_GIF_PREVIEW_DIM);
-                        let frame_bytes = img.as_bytes(0).map_or(0, <[u8]>::len);
-                        if sent_frames > 0
-                            && decoded_bytes.saturating_add(frame_bytes) > MAX_GIF_PREVIEW_BYTES
-                        {
-                            return false;
-                        }
-                        decoded_bytes = decoded_bytes.saturating_add(frame_bytes);
-                        sent_frames += 1;
-                        frame_tx
-                            .send_blocking(DecodedFrame {
-                                image: img,
-                                delay_ms: f.delay_ms,
-                            })
-                            .is_ok()
-                    },
-                );
-                match res {
-                    Ok(actual_ms) if actual_ms > 0 => {
-                        let _ = dur_tx.try_send(actual_ms);
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        tracing::warn!(error = %err, "recording preview stream ended with error");
-                    }
-                }
-            })
-            .detach();
-
-        cx.spawn(async move |weak, cx| {
-            while let Ok(frame) = frame_rx.recv().await {
-                let keep_going = weak
-                    .update(cx, |preview, cx| {
-                        if !preview.alive.load(Ordering::Relaxed) {
-                            return false;
-                        }
-                        let was_empty = preview.frames.is_empty();
-                        preview.loading = false;
-                        preview.frames.push(frame);
-                        if was_empty {
-                            cx.notify();
-                        }
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
-                }
-            }
-            let actual_ms = dur_rx.recv().await.ok();
-            let _ = weak.update(cx, |preview, cx| {
-                preview.decoding_done = true;
-                if let Some(ms) = actual_ms {
-                    let was_trimmed = preview.trim.is_trimmed(preview.total_ms);
-                    preview.total_ms = ms;
-                    preview.duration_secs = (ms / 1_000).max(1);
-                    if !was_trimmed {
-                        preview.trim = TrimRange::full(ms);
-                    } else {
-                        preview.trim.end_ms = preview.trim.end_ms.min(ms);
-                        preview.trim.set_start_ms(preview.trim.start_ms, ms);
-                    }
-                    cx.notify();
-                }
-                if preview.loading {
-                    preview.loading = false;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-
-        // Smooth looping playback timer driven by each frame's true delay.
-        // While streaming is still in progress (`!decoding_done`), hold at the
-        // latest decoded frame instead of snapping back to frame 0 mid-load.
-        let alive_play = Arc::clone(&alive);
-        cx.spawn(async move |weak, cx| {
-            while alive_play.load(Ordering::Relaxed) {
-                let (playing, delay_ms, count) = weak
-                    .read_with(cx, |p, _| {
-                        let d = p
-                            .frames
-                            .get(p.current_frame)
-                            .map_or(80, |f| f.delay_ms)
-                            .clamp(20, 2_000);
-                        (p.playing, d, p.frames.len())
-                    })
-                    .unwrap_or((false, 80, 0));
-
-                cx.background_executor()
-                    .timer(Duration::from_millis(if playing && count > 1 {
-                        delay_ms
-                    } else {
-                        80
-                    }))
-                    .await;
-
-                if !alive_play.load(Ordering::Relaxed) {
-                    break;
-                }
-
-                let ok = weak
-                    .update(cx, |p, cx| {
-                        if p.playing && p.frames.len() > 1 {
-                            let (lo, hi) = p.trim_frame_bounds();
-                            let next = p.current_frame + 1;
-                            if next <= hi {
-                                p.current_frame = next.max(lo);
-                                cx.notify();
-                            } else if p.decoding_done {
-                                p.current_frame = lo;
-                                cx.notify();
-                            }
-                        }
-                    })
-                    .is_ok();
-                if !ok {
-                    break;
-                }
-            }
-        })
-        .detach();
+        // If the user opened Preview in GIF mode, start background 2-Pass
+        // pre-transcoding immediately so Save/Copy is instant.
+        if view.format == RecordingFormat::Gif {
+            view.start_prebake_gif(trim, cx);
+        }
 
         view
     }
 
-    fn evict_gpu_frames(&mut self, window: &mut Window) {
+    fn teardown_resources(&mut self) {
         self.alive.store(false, Ordering::SeqCst);
         if let Some(player) = self.native_player.take() {
             player.detach();
         }
-        for frame in self.frames.drain(..) {
-            let _ = window.drop_image(frame.image);
-        }
+        self.cancel_and_cleanup_prebaked_gif();
     }
 
-    fn evict_gpu_frames_and_close(&mut self, window: &mut Window) {
-        self.evict_gpu_frames(window);
+    fn teardown_and_close(&mut self, window: &mut Window) {
+        self.teardown_resources();
         window.remove_window();
     }
 
-    fn trim_frame_bounds(&self) -> (usize, usize) {
-        let len = self.frames.len();
-        if len <= 1 || self.total_ms == 0 {
-            return (0, len.saturating_sub(1));
+    fn cancel_and_cleanup_prebaked_gif(&mut self) {
+        self.prebake_seq = self.prebake_seq.wrapping_add(1);
+        self.pending_gif_action = None;
+        let prev = std::mem::replace(&mut self.prebaked_gif, PrebakedGifState::Idle);
+        match prev {
+            PrebakedGifState::Running { cancel, .. } => {
+                cancel.store(true, Ordering::SeqCst);
+            }
+            PrebakedGifState::Ready { path, .. } => {
+                if !self.keep_prebaked_gif {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+            PrebakedGifState::Idle | PrebakedGifState::Failed => {}
         }
-        let max_idx = len - 1;
-        let start_f =
-            ((self.trim.start_ms as f64 / self.total_ms as f64) * max_idx as f64).floor() as usize;
-        let end_f =
-            ((self.trim.end_ms as f64 / self.total_ms as f64) * max_idx as f64).ceil() as usize;
-        let lo = start_f.min(max_idx);
-        let hi = end_f.clamp(lo, max_idx);
-        (lo, hi)
+    }
+
+    fn set_export_format(&mut self, next: RecordingFormat, cx: &mut Context<Self>) {
+        if self.format == next || self.exporting {
+            return;
+        }
+        self.format = next;
+        self.status_note = None;
+        match next {
+            RecordingFormat::Mp4 => {
+                self.cancel_and_cleanup_prebaked_gif();
+            }
+            RecordingFormat::Gif => {
+                self.start_prebake_gif(self.trim, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn schedule_debounced_prebake(&mut self, cx: &mut Context<Self>) {
+        if self.format != RecordingFormat::Gif {
+            return;
+        }
+        self.prebake_seq = self.prebake_seq.wrapping_add(1);
+        let my_seq = self.prebake_seq;
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(PREBAKE_DEBOUNCE).await;
+            let _ = weak.update(cx, |preview, cx| {
+                if preview.prebake_seq == my_seq
+                    && preview.format == RecordingFormat::Gif
+                    && preview.drag_target.is_none()
+                    && preview.alive.load(Ordering::Relaxed)
+                {
+                    preview.start_prebake_gif(preview.trim, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn start_prebake_gif(&mut self, range: TrimRange, cx: &mut Context<Self>) {
+        self.cancel_and_cleanup_prebaked_gif();
+        self.keep_prebaked_gif = false;
+        self.prebake_seq = self.prebake_seq.wrapping_add(1);
+        let seq = self.prebake_seq;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let pid = std::process::id();
+        let dst = std::env::temp_dir().join(format!("captr-prebaked-{pid}-{ts}-{seq}.gif"));
+        let src = self.temp_path.clone();
+        let opts = GifExportOptions {
+            start_ms: range.start_ms,
+            end_ms: range.end_ms,
+            fps: 15,
+            max_width: DEFAULT_GIF_MAX_WIDTH,
+            scale_factor: self.scale_factor,
+        };
+
+        self.prebaked_gif = PrebakedGifState::Running {
+            seq,
+            range,
+            cancel,
+            progress: 0.0,
+        };
+        cx.notify();
+
+        let (prog_tx, prog_rx) = async_channel::bounded::<f32>(4);
+        let (done_tx, done_rx) = async_channel::bounded::<Result<(PathBuf, u64), String>>(1);
+
+        let dst_bg = dst.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let mut last_sent = -1.0_f32;
+                let res = export_mp4_to_gif(&src, &dst_bg, opts, &cancel_bg, |p| {
+                    if p - last_sent >= 0.04 || p >= 0.99 {
+                        last_sent = p;
+                        let _ = prog_tx.try_send(p);
+                    }
+                });
+                drop(prog_tx);
+                let payload = match res {
+                    Ok(bytes) => Ok((dst_bg, bytes)),
+                    Err(err) => Err(err.to_string()),
+                };
+                let _ = done_tx.send_blocking(payload);
+            })
+            .detach();
+
+        cx.spawn(async move |weak, cx| {
+            while let Ok(p) = prog_rx.recv().await {
+                let keep = weak
+                    .update(cx, |preview, cx| {
+                        if let PrebakedGifState::Running {
+                            seq: cur_seq,
+                            progress,
+                            ..
+                        } = &mut preview.prebaked_gif
+                            && *cur_seq == seq
+                        {
+                            *progress = p;
+                            cx.notify();
+                            return true;
+                        }
+                        false
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+
+            let Ok(result) = done_rx.recv().await else {
+                return;
+            };
+
+            let pending_action = weak
+                .update(cx, |preview, cx| {
+                    let is_current = matches!(
+                        &preview.prebaked_gif,
+                        PrebakedGifState::Running { seq: cur_seq, .. } if *cur_seq == seq
+                    );
+                    if !is_current {
+                        if let Ok((stale_path, _)) = &result {
+                            let _ = std::fs::remove_file(stale_path);
+                        }
+                        return None;
+                    }
+                    match result {
+                        Ok((path, file_size_bytes)) => {
+                            preview.prebaked_gif = PrebakedGifState::Ready {
+                                range,
+                                path: path.clone(),
+                                file_size_bytes,
+                            };
+                            cx.notify();
+                            preview
+                                .pending_gif_action
+                                .take()
+                                .map(|action| (action, path))
+                        }
+                        Err(message) => {
+                            preview.exporting = false;
+                            preview.pending_gif_action = None;
+                            preview.status_note = Some(message);
+                            preview.prebaked_gif = PrebakedGifState::Failed;
+                            cx.notify();
+                            None
+                        }
+                    }
+                })
+                .ok()
+                .flatten();
+
+            if let Some((action, gif_path)) = pending_action {
+                match action {
+                    PendingGifAction::Save { dest, window } => {
+                        let _ = window.update(cx, |_, win, cx| {
+                            let _ = weak.update(cx, |view, cx| {
+                                view.exporting = false;
+                                view.finalize_save_prebaked_gif(&gif_path, &dest, win, cx);
+                            });
+                        });
+                    }
+                    PendingGifAction::Copy { window } => {
+                        let _ = window.update(cx, |_, win, cx| {
+                            let _ = weak.update(cx, |view, cx| {
+                                view.exporting = false;
+                                view.finalize_copy_prebaked_gif(&gif_path, win, cx);
+                            });
+                        });
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn finalize_save_prebaked_gif(
+        &mut self,
+        gif_path: &Path,
+        dest: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let moved = std::fs::rename(gif_path, dest).or_else(|_| {
+            std::fs::copy(gif_path, dest)?;
+            let _ = std::fs::remove_file(gif_path);
+            Ok::<_, std::io::Error>(())
+        });
+        match moved {
+            Ok(()) => {
+                tracing::info!(path = %dest.display(), "saved prebaked GIF to disk (0ms)");
+                self.keep_prebaked_gif = true;
+                self.teardown_and_close(window);
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "failed to save prebaked GIF to disk");
+                self.status_note = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    fn finalize_copy_prebaked_gif(
+        &mut self,
+        gif_path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.services.clipboard.write_file_url(gif_path) {
+            Ok(()) => {
+                tracing::info!(path = %gif_path.display(), "copied prebaked GIF to clipboard (0ms)");
+                self.keep_prebaked_gif = true;
+                self.teardown_and_close(window);
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "failed to copy prebaked GIF to clipboard");
+                self.status_note = Some(err.to_string());
+                cx.notify();
+            }
+        }
     }
 
     fn ratio_for_x(&self, x: Pixels) -> Option<(f32, f32)> {
@@ -417,34 +517,23 @@ impl RecordingPreviewView {
         match target {
             TrimDragTarget::Start => {
                 self.trim.set_start_ms(ms, self.total_ms);
+                self.native_pos_ms = self.trim.start_ms;
                 if let Some(player) = self.native_player.as_ref() {
-                    self.native_pos_ms = self.trim.start_ms;
                     player.seek_ms(self.trim.start_ms);
-                } else {
-                    let (lo, _) = self.trim_frame_bounds();
-                    self.current_frame = lo;
                 }
             }
             TrimDragTarget::End => {
                 self.trim.set_end_ms(ms, self.total_ms);
+                self.native_pos_ms = self.trim.end_ms;
                 if let Some(player) = self.native_player.as_ref() {
-                    self.native_pos_ms = self.trim.end_ms;
                     player.seek_ms(self.trim.end_ms);
-                } else {
-                    let (_, hi) = self.trim_frame_bounds();
-                    self.current_frame = hi;
                 }
             }
             TrimDragTarget::Scrub => {
+                let clamped = ms.clamp(self.trim.start_ms, self.trim.end_ms);
+                self.native_pos_ms = clamped;
                 if let Some(player) = self.native_player.as_ref() {
-                    let clamped = ms.clamp(self.trim.start_ms, self.trim.end_ms);
-                    self.native_pos_ms = clamped;
                     player.seek_ms(clamped);
-                } else if self.frames.len() > 1 {
-                    let (lo, hi) = self.trim_frame_bounds();
-                    let idx =
-                        ((rel * (self.frames.len() - 1) as f32).round() as usize).clamp(lo, hi);
-                    self.current_frame = idx;
                 }
             }
         }
@@ -473,6 +562,9 @@ impl RecordingPreviewView {
             if let Some(player) = self.native_player.as_ref() {
                 player.pause();
             }
+            if self.format == RecordingFormat::Gif {
+                self.cancel_and_cleanup_prebaked_gif();
+            }
         }
         self.apply_track_ratio(target, rel, cx);
     }
@@ -486,16 +578,21 @@ impl RecordingPreviewView {
         }
     }
 
-    fn on_root_mouse_up(&mut self, _event: &MouseUpEvent, _cx: &mut Context<Self>) {
-        self.drag_target = None;
+    fn on_root_mouse_up(&mut self, _event: &MouseUpEvent, cx: &mut Context<Self>) {
+        let prev = self.drag_target.take();
+        if matches!(prev, Some(TrimDragTarget::Start | TrimDragTarget::End)) {
+            self.schedule_debounced_prebake(cx);
+        }
     }
 
     fn reset_trim(&mut self, cx: &mut Context<Self>) {
         self.trim = TrimRange::full(self.total_ms);
-        self.current_frame = 0;
         self.native_pos_ms = 0;
         if let Some(player) = self.native_player.as_ref() {
             player.seek_ms(0);
+        }
+        if self.format == RecordingFormat::Gif {
+            self.start_prebake_gif(self.trim, cx);
         }
         cx.notify();
     }
@@ -522,14 +619,41 @@ impl RecordingPreviewView {
         if self.exporting {
             return;
         }
+        if self.format == RecordingFormat::Gif {
+            let win_handle = Window::window_handle(window);
+            match &self.prebaked_gif {
+                PrebakedGifState::Ready { range, path, .. } if *range == self.trim => {
+                    let gif_path = path.clone();
+                    self.finalize_copy_prebaked_gif(&gif_path, window, cx);
+                    return;
+                }
+                PrebakedGifState::Running { range, .. } if *range == self.trim => {
+                    self.exporting = true;
+                    self.status_note = Some(strings(self.lang).rec_trimming.to_string());
+                    self.pending_gif_action = Some(PendingGifAction::Copy { window: win_handle });
+                    cx.notify();
+                    return;
+                }
+                _ => {
+                    self.exporting = true;
+                    self.status_note = Some(strings(self.lang).rec_trimming.to_string());
+                    self.start_prebake_gif(self.trim, cx);
+                    self.pending_gif_action = Some(PendingGifAction::Copy { window: win_handle });
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+
+        // MP4 copy path
         if !self.trim.is_trimmed(self.total_ms) {
             match self.services.clipboard.write_file_url(&self.temp_path) {
                 Ok(()) => {
                     self.keep_temp_file = true;
-                    self.evict_gpu_frames_and_close(window);
+                    self.teardown_and_close(window);
                 }
                 Err(err) => {
-                    tracing::error!(error = %err, "failed to copy recording to clipboard");
+                    tracing::error!(error = %err, "failed to copy MP4 recording to clipboard");
                     self.status_note = Some(err.to_string());
                     cx.notify();
                 }
@@ -542,13 +666,11 @@ impl RecordingPreviewView {
         cx.notify();
 
         let src = self.temp_path.clone();
-        let format = self.format;
         let trim = self.trim;
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let trimmed_path =
-            std::env::temp_dir().join(format!("captr-trimmed-{ts}.{}", format.extension()));
+        let trimmed_path = std::env::temp_dir().join(format!("captr-trimmed-{ts}.mp4"));
         let clipboard = Arc::clone(&self.services.clipboard);
         let win_handle = Window::window_handle(window);
         cx.spawn(async move |weak, cx| {
@@ -556,7 +678,13 @@ impl RecordingPreviewView {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    trim_recording(&src, &trimmed_bg, format, trim.start_ms, trim.end_ms)
+                    trim_recording(
+                        &src,
+                        &trimmed_bg,
+                        RecordingFormat::Mp4,
+                        trim.start_ms,
+                        trim.end_ms,
+                    )
                 })
                 .await;
             match res {
@@ -566,9 +694,7 @@ impl RecordingPreviewView {
                         let _ = weak.update(cx, |view, cx| {
                             view.exporting = false;
                             match clip_res {
-                                Ok(()) => {
-                                    view.evict_gpu_frames_and_close(win);
-                                }
+                                Ok(()) => view.teardown_and_close(win),
                                 Err(err) => {
                                     view.status_note = Some(err.to_string());
                                     cx.notify();
@@ -605,21 +731,53 @@ impl RecordingPreviewView {
         }
         let dest = save_dir.join(default_recording_filename(self.format, ts));
 
+        if self.format == RecordingFormat::Gif {
+            let win_handle = Window::window_handle(window);
+            match &self.prebaked_gif {
+                PrebakedGifState::Ready { range, path, .. } if *range == self.trim => {
+                    let gif_path = path.clone();
+                    self.finalize_save_prebaked_gif(&gif_path, &dest, window, cx);
+                    return;
+                }
+                PrebakedGifState::Running { range, .. } if *range == self.trim => {
+                    self.exporting = true;
+                    self.status_note = Some(strings(self.lang).rec_trimming.to_string());
+                    self.pending_gif_action = Some(PendingGifAction::Save {
+                        dest,
+                        window: win_handle,
+                    });
+                    cx.notify();
+                    return;
+                }
+                _ => {
+                    self.exporting = true;
+                    self.status_note = Some(strings(self.lang).rec_trimming.to_string());
+                    self.start_prebake_gif(self.trim, cx);
+                    self.pending_gif_action = Some(PendingGifAction::Save {
+                        dest,
+                        window: win_handle,
+                    });
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+
+        // MP4 save path
         if !self.trim.is_trimmed(self.total_ms) {
             let moved = std::fs::rename(&self.temp_path, &dest).or_else(|_| {
                 std::fs::copy(&self.temp_path, &dest)?;
                 let _ = std::fs::remove_file(&self.temp_path);
                 Ok::<_, std::io::Error>(())
             });
-
             match moved {
                 Ok(()) => {
-                    tracing::info!(path = %dest.display(), "saved screen recording to disk");
+                    tracing::info!(path = %dest.display(), "saved MP4 recording to disk");
                     self.keep_temp_file = true;
-                    self.evict_gpu_frames_and_close(window);
+                    self.teardown_and_close(window);
                 }
                 Err(err) => {
-                    tracing::error!(error = %err, "failed to save recording to disk");
+                    tracing::error!(error = %err, "failed to save MP4 recording to disk");
                     self.status_note = Some(err.to_string());
                     cx.notify();
                 }
@@ -632,7 +790,6 @@ impl RecordingPreviewView {
         cx.notify();
 
         let src = self.temp_path.clone();
-        let format = self.format;
         let trim = self.trim;
         let win_handle = Window::window_handle(window);
         cx.spawn(async move |weak, cx| {
@@ -640,21 +797,27 @@ impl RecordingPreviewView {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    trim_recording(&src, &dest_bg, format, trim.start_ms, trim.end_ms)
+                    trim_recording(
+                        &src,
+                        &dest_bg,
+                        RecordingFormat::Mp4,
+                        trim.start_ms,
+                        trim.end_ms,
+                    )
                 })
                 .await;
             match res {
                 Ok(()) => {
-                    tracing::info!(path = %dest.display(), "saved trimmed screen recording to disk");
+                    tracing::info!(path = %dest.display(), "saved trimmed MP4 recording to disk");
                     let _ = win_handle.update(cx, |_, win, cx| {
                         let _ = weak.update(cx, |view, _| {
                             view.exporting = false;
-                            view.evict_gpu_frames_and_close(win);
+                            view.teardown_and_close(win);
                         });
                     });
                 }
                 Err(err) => {
-                    tracing::error!(error = %err, "failed to save trimmed recording");
+                    tracing::error!(error = %err, "failed to save trimmed MP4 recording");
                     let _ = weak.update(cx, |view, cx| {
                         view.exporting = false;
                         view.status_note = Some(err.to_string());
@@ -668,7 +831,8 @@ impl RecordingPreviewView {
 
     fn discard_and_close(&mut self, window: &mut Window) {
         self.keep_temp_file = false;
-        self.evict_gpu_frames_and_close(window);
+        self.keep_prebaked_gif = false;
+        self.teardown_and_close(window);
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -705,18 +869,40 @@ impl Render for RecordingPreviewView {
         let btn_bg = if is_dark { 0xFFFFFF14 } else { 0x18181B0D };
         let btn_hover = if is_dark { 0xFFFFFF22 } else { 0x18181B18 };
         let badge_bg = if is_dark { 0xFFFFFF10 } else { 0x18181B0B };
+        let active_pill_bg = if is_dark { 0xFFFFFF26 } else { 0x18181B1E };
 
-        let size_label = format_file_size(self.file_size_bytes);
         let duration_label = format_recording_duration(self.duration_secs);
-        let progress_ratio = if self.native_player.is_some() {
-            (self.native_pos_ms as f32 / self.total_ms.max(1) as f32).clamp(0.0, 1.0)
-        } else if self.frames.len() > 1 {
-            (self.current_frame as f32) / ((self.frames.len() - 1) as f32)
-        } else {
-            1.0
+        let meta_badge = match self.format {
+            RecordingFormat::Mp4 => format!(
+                "MP4 · {} · {}",
+                duration_label,
+                format_file_size(self.mp4_size_bytes)
+            ),
+            RecordingFormat::Gif => match &self.prebaked_gif {
+                PrebakedGifState::Ready {
+                    file_size_bytes, ..
+                } => format!(
+                    "GIF · {} · {}",
+                    duration_label,
+                    format_file_size(*file_size_bytes)
+                ),
+                PrebakedGifState::Running { progress, .. } => {
+                    let pct = (*progress * 100.0).round().clamp(0.0, 99.0) as u32;
+                    format!("GIF · {duration_label} · {pct}%")
+                }
+                PrebakedGifState::Failed | PrebakedGifState::Idle => {
+                    format!("GIF · {duration_label}")
+                }
+            },
         };
 
-        // 1. Native macOS unified titlebar header (traffic lights left, centered title, metadata & player right).
+        let progress_ratio =
+            (self.native_pos_ms as f32 / self.total_ms.max(1) as f32).clamp(0.0, 1.0);
+
+        let is_mp4 = self.format == RecordingFormat::Mp4;
+        let is_gif = self.format == RecordingFormat::Gif;
+
+        // 1. Native macOS unified titlebar header (format switcher + metadata + player).
         let header = div()
             .flex_shrink_0()
             .w_full()
@@ -728,39 +914,92 @@ impl Render for RecordingPreviewView {
             .flex()
             .items_center()
             .justify_between()
-            .child(div().w(px(140.0)))
+            .child(div().w(px(120.0)))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
                     .child(
+                        // Compact MP4 / GIF export format switcher capsule.
                         div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgba(theme.ink_primary))
-                            .child(t.rec_preview_title),
+                            .p(px(2.0))
+                            .rounded(px(6.0))
+                            .bg(rgba(badge_bg))
+                            .border_1()
+                            .border_color(rgba(divider))
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .id("rec-preview-fmt-mp4")
+                                    .px(px(7.0))
+                                    .h(px(20.0))
+                                    .rounded(px(4.5))
+                                    .bg(rgba(if is_mp4 { active_pill_bg } else { 0x00000000 }))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(10.5))
+                                    .font_weight(if is_mp4 {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(rgba(if is_mp4 {
+                                        theme.ink_primary
+                                    } else {
+                                        theme.ink_muted
+                                    }))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_export_format(RecordingFormat::Mp4, cx);
+                                    }))
+                                    .child("MP4"),
+                            )
+                            .child(
+                                div()
+                                    .id("rec-preview-fmt-gif")
+                                    .px(px(7.0))
+                                    .h(px(20.0))
+                                    .rounded(px(4.5))
+                                    .bg(rgba(if is_gif { active_pill_bg } else { 0x00000000 }))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(10.5))
+                                    .font_weight(if is_gif {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(rgba(if is_gif {
+                                        theme.ink_primary
+                                    } else {
+                                        theme.ink_muted
+                                    }))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_export_format(RecordingFormat::Gif, cx);
+                                    }))
+                                    .child("GIF"),
+                            ),
                     )
                     .child(
                         div()
-                            .px(px(6.0))
-                            .py(px(1.5))
+                            .px(px(7.0))
+                            .py(px(2.0))
                             .rounded(px(5.0))
                             .bg(rgba(badge_bg))
                             .border_1()
                             .border_color(rgba(divider))
                             .text_size(px(10.5))
                             .text_color(rgba(theme.ink_muted))
-                            .child(format!(
-                                "{} · {} · {}",
-                                self.format.label(),
-                                duration_label,
-                                size_label
-                            )),
+                            .whitespace_nowrap()
+                            .child(meta_badge),
                     ),
             )
             .child(
-                div().w(px(140.0)).flex().justify_end().child(
+                div().w(px(120.0)).flex().justify_end().child(
                     div()
                         .id("rec-preview-open-player")
                         .px(px(9.0))
@@ -777,16 +1016,20 @@ impl Render for RecordingPreviewView {
                         .whitespace_nowrap()
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, _| {
-                            let _ = open_file_in_default_app(&this.temp_path);
+                            let target = match (this.format, &this.prebaked_gif) {
+                                (RecordingFormat::Gif, PrebakedGifState::Ready { path, .. }) => {
+                                    path
+                                }
+                                _ => &this.temp_path,
+                            };
+                            let _ = open_file_in_default_app(target);
                         }))
                         .child(t.rec_open_player),
                 ),
             );
 
-        // 2. Centered video/GIF preview stage.
+        // 2. Unified native 60fps `AVPlayerLayer` stage.
         let stage = if let Some(player) = self.native_player.as_ref().map(Rc::clone) {
-            // Native `AVPlayerLayer` subview tracks the exact painted stage
-            // bounds on every layout/resize pass (60fps + audio, zero atlas).
             div()
                 .flex_1()
                 .w_full()
@@ -812,31 +1055,7 @@ impl Render for RecordingPreviewView {
                     )
                     .size_full(),
                 )
-        } else if let Some(frame) = self.frames.get(self.current_frame) {
-            div()
-                .flex_1()
-                .w_full()
-                .min_h_0()
-                .rounded(px(10.0))
-                .overflow_hidden()
-                .bg(rgba(stage_bg))
-                .border_1()
-                .border_color(rgba(subtle_border))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    img(Arc::clone(&frame.image))
-                        .w_full()
-                        .h_full()
-                        .object_fit(ObjectFit::Contain),
-                )
         } else {
-            let msg = if self.loading {
-                t.rec_preview_loading
-            } else {
-                t.rec_preview_ready
-            };
             div()
                 .flex_1()
                 .w_full()
@@ -850,7 +1069,7 @@ impl Render for RecordingPreviewView {
                 .justify_center()
                 .text_sm()
                 .text_color(rgba(theme.ink_muted))
-                .child(msg)
+                .child(t.rec_preview_ready)
         };
 
         // 3. Compact playback control bar beneath the video stage.
@@ -910,7 +1129,6 @@ impl Render for RecordingPreviewView {
                         MouseButton::Left,
                         cx.listener(|this, event, _, cx| this.on_track_mouse_down(event, cx)),
                     )
-                    // Base full-length track
                     .child(
                         div()
                             .w_full()
@@ -918,7 +1136,6 @@ impl Render for RecordingPreviewView {
                             .rounded_full()
                             .bg(rgba(subtle_border)),
                     )
-                    // Active trimmed region highlight
                     .child(
                         div()
                             .absolute()
@@ -931,18 +1148,16 @@ impl Render for RecordingPreviewView {
                             .border_y_1()
                             .border_color(rgba(handle_color)),
                     )
-                    // Playhead marker
                     .child(
                         div()
                             .absolute()
                             .top(px(2.0))
                             .h(px(18.0))
                             .w(px(2.5))
-                            .left(gpui_kit::relative(progress_ratio.clamp(0.0, 1.0)))
+                            .left(gpui_kit::relative(progress_ratio))
                             .rounded_full()
                             .bg(rgba(theme.cta_bg)),
                     )
-                    // Left trim handle
                     .child(
                         div()
                             .absolute()
@@ -953,7 +1168,6 @@ impl Render for RecordingPreviewView {
                             .rounded(px(3.0))
                             .bg(rgba(handle_color)),
                     )
-                    // Right trim handle
                     .child(
                         div()
                             .absolute()
@@ -1018,7 +1232,7 @@ impl Render for RecordingPreviewView {
                     })),
             );
 
-        // 4. Native action footer (Discard left, Copy + Save right with shortcut hints).
+        // 4. Native action footer (Discard left, Copy + Save right).
         let mut footer = div()
             .flex_shrink_0()
             .w_full()
@@ -1169,10 +1383,12 @@ fn format_file_size(bytes: u64) -> String {
 }
 
 /// Opens the centered post-recording Preview modal window.
+#[allow(clippy::too_many_arguments)]
 pub fn open_recording_preview(
     temp_path: PathBuf,
     format: RecordingFormat,
     duration_secs: u64,
+    scale_factor: f64,
     services: PlatformServices,
     settings: SharedSettings,
     lang: ResolvedLanguage,
@@ -1189,21 +1405,25 @@ pub fn open_recording_preview(
             titlebar: Some(TitlebarOptions {
                 title: Some(t.rec_preview_title.into()),
                 appears_transparent: true,
-                traffic_light_position: Some(point(px(14.0), px(12.0))),
+                traffic_light_position: Some(gpui_kit::point(px(12.0), px(12.0))),
             }),
             focus: true,
             show: true,
+            is_movable: true,
             is_resizable: true,
             is_minimizable: true,
             ..WindowOptions::default()
         };
+
         let _ = cx.open_window(options, |window, cx| {
             apply_theme_preference(settings.get().theme, Some(window), cx);
+            window.activate_window();
             cx.new(|cx| {
                 RecordingPreviewView::new(
                     temp_path,
                     format,
                     duration_secs,
+                    scale_factor,
                     services,
                     settings,
                     lang,

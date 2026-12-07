@@ -586,7 +586,10 @@ fn cleanup_stale_recording_temp_files() {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !name_str.starts_with("captr-recording-") && !name_str.starts_with("captr-trimmed-") {
+        if !name_str.starts_with("captr-recording-")
+            && !name_str.starts_with("captr-trimmed-")
+            && !name_str.starts_with("captr-prebaked-")
+        {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
