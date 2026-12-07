@@ -19,3 +19,22 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+Algorithmic Acknowledgments & Open-Source References
+
+Captr's pure-Rust vertical scroll-capture stitcher (`crates/core/src/scroll/`)
+is a clean-room implementation written from scratch using standard computer
+vision techniques (differential static-region masking, 1D coarse-to-fine row
+projection, and Zero-Mean Normalized Cross-Correlation / ZNCC verification).
+Design ideas for desktop scroll-capture alignment and sticky-chrome handling
+were informed by the following permissively licensed open-source references
+(no third-party source code was copied):
+
+- `wayscrollshot` (MIT) — column-sampling MAD & differential static-region
+  concepts for desktop scrolling screenshots.
+- `nocoo/image-stitch` (MIT) — vertical overlap estimation & canvas trimming
+  workflow for scrolling screenshots.
+- Standard Normalized Cross-Correlation (ZNCC / `TM_CCOEFF_NORMED`) template
+  matching methodology for translation-only UI frame registration.
