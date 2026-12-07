@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use captr_core::coords::PhysicalSize;
+use captr_core::gif_quant::{
+    GIF_PALETTE_DRIFT_THRESHOLD, GIF_TRANSPARENT_INDEX, GifPaletteQuantizer,
+};
 use captr_core::image::swap_red_blue_in_place;
 use captr_core::recording::{
     RecordingFormat, VideoCodec, compute_gif_delta_patch, compute_gif_output_size,
@@ -53,16 +56,43 @@ use crate::traits::{
 /// 2:1 integer downscale, and full-screen captures cap at 1600px wide.
 const MAX_GIF_WIDTH: u32 = 1600;
 
-/// NeuQuant quantization speed (`1` = best quality, 100% pixel sampling) for
-/// the initial full-frame GIF keyframe.
-const GIF_KEYFRAME_QUANT_SPEED: i32 = 1;
-
-/// NeuQuant quantization speed (`3` = 33% pixel sampling) for incremental
-/// dirty-rect GIF delta patches — crisp text & UI colors while staying fast.
-const GIF_DELTA_QUANT_SPEED: i32 = 3;
-
 /// Per-channel delta threshold for skipping visually identical GIF pixels.
 const GIF_DELTA_THRESHOLD: u8 = 2;
+
+/// Maps an RGBA8 keyframe or delta patch onto `global_quant` in `O(1)` per
+/// pixel via its 32 KB 5-bit 3D LUT. If a scene change causes mean squared
+/// RGB error to exceed [`GIF_PALETTE_DRIFT_THRESHOLD`], falls back to a fresh
+/// local Median-Cut palette for that frame so colors remain accurate.
+fn build_quantized_gif_frame(
+    global_quant: &mut GifPaletteQuantizer,
+    rgba: &[u8],
+    width: u16,
+    height: u16,
+    left: u16,
+    top: u16,
+) -> gif::Frame<'static> {
+    let mapped = global_quant.map_rgba(rgba, width, height);
+    let (indices, local_palette, has_trans) = if mapped.mean_sq_error > GIF_PALETTE_DRIFT_THRESHOLD
+    {
+        let mut local = GifPaletteQuantizer::from_rgba(rgba);
+        let remapped = local.map_rgba(rgba, width, height);
+        (
+            remapped.indices,
+            Some(local.palette_rgb().to_vec()),
+            remapped.has_transparency,
+        )
+    } else {
+        (mapped.indices, None, mapped.has_transparency)
+    };
+
+    let transparent = has_trans.then_some(GIF_TRANSPARENT_INDEX);
+    let mut frame = gif::Frame::from_indexed_pixels(width, height, indices, transparent);
+    frame.left = left;
+    frame.top = top;
+    frame.palette = local_palette;
+    frame.dispose = gif::DisposalMethod::Keep;
+    frame
+}
 
 struct RecordingDelegateIvars {
     finished_tx: Mutex<Option<mpsc::Sender<Result<(), String>>>>,
@@ -439,13 +469,12 @@ fn start_gif_recording(
     let worker = std::thread::Builder::new()
         .name("captr-gif-encoder".to_string())
         .spawn(move || -> Result<(), String> {
-            let file = File::create(&path_bg).map_err(|e| e.to_string())?;
-            let writer = BufWriter::new(file);
-            let mut encoder = gif::Encoder::new(writer, out_w as u16, out_h as u16, &[])
-                .map_err(|e| e.to_string())?;
-            encoder
-                .set_repeat(gif::Repeat::Infinite)
-                .map_err(|e| e.to_string())?;
+            // Defer `gif::Encoder` creation until Frame 0 arrives so the file
+            // receives a real Median-Cut Global Color Table trained on the
+            // actual scene (subsequent frames reuse it in O(1) via 3D LUT with
+            // zero per-frame 768-byte local palette overhead).
+            let mut encoder: Option<gif::Encoder<BufWriter<File>>> = None;
+            let mut global_quant: Option<GifPaletteQuantizer> = None;
 
             // 1-frame pending buffer so every frame receives its true display
             // duration (in centiseconds) and static frames merge into the
@@ -467,7 +496,9 @@ fn start_gif_recording(
                 }
 
                 let now = Instant::now();
-                let next_frame = if let Some(ref prev) = prev_full_rgba {
+                let next_frame = if let (Some(prev), Some(quant)) =
+                    (prev_full_rgba.as_ref(), global_quant.as_mut())
+                {
                     match compute_gif_delta_patch(
                         prev,
                         &raw.rgba,
@@ -480,38 +511,44 @@ fn start_gif_recording(
                             // `pending`'s elapsed time continue accumulating.
                             continue;
                         }
-                        Some(mut patch) => {
-                            let mut f = gif::Frame::from_rgba_speed(
-                                patch.width,
-                                patch.height,
-                                &mut patch.rgba,
-                                GIF_DELTA_QUANT_SPEED,
-                            );
-                            f.left = patch.left;
-                            f.top = patch.top;
-                            f.dispose = gif::DisposalMethod::Keep;
-                            f
-                        }
+                        Some(patch) => build_quantized_gif_frame(
+                            quant,
+                            &patch.rgba,
+                            patch.width,
+                            patch.height,
+                            patch.left,
+                            patch.top,
+                        ),
                     }
                 } else {
-                    let mut first_rgba = raw.rgba.clone();
-                    let mut f = gif::Frame::from_rgba_speed(
+                    let mut quant = GifPaletteQuantizer::from_rgba(&raw.rgba);
+                    let file = File::create(&path_bg).map_err(|e| e.to_string())?;
+                    let writer = BufWriter::new(file);
+                    let mut enc =
+                        gif::Encoder::new(writer, out_w as u16, out_h as u16, quant.palette_rgb())
+                            .map_err(|e| e.to_string())?;
+                    enc.set_repeat(gif::Repeat::Infinite)
+                        .map_err(|e| e.to_string())?;
+                    let first_frame = build_quantized_gif_frame(
+                        &mut quant,
+                        &raw.rgba,
                         out_w as u16,
                         out_h as u16,
-                        &mut first_rgba,
-                        GIF_KEYFRAME_QUANT_SPEED,
+                        0,
+                        0,
                     );
-                    f.dispose = gif::DisposalMethod::Keep;
-                    f
+                    encoder = Some(enc);
+                    global_quant = Some(quant);
+                    first_frame
                 };
 
-                if let Some((mut prev_frame, started_at)) = pending.take() {
+                if let Some((mut prev_frame, started_at)) = pending.take()
+                    && let Some(enc) = encoder.as_mut()
+                {
                     let cs =
                         (now.duration_since(started_at).as_millis() / 10).clamp(4, 6000) as u16;
                     prev_frame.delay = cs;
-                    encoder
-                        .write_frame(&prev_frame)
-                        .map_err(|e| e.to_string())?;
+                    enc.write_frame(&prev_frame).map_err(|e| e.to_string())?;
                 }
 
                 prev_full_rgba = Some(raw.rgba);
@@ -519,12 +556,12 @@ fn start_gif_recording(
             }
 
             // Flush final pending frame with its true hold duration.
-            if let Some((mut last_frame, started_at)) = pending.take() {
+            if let Some((mut last_frame, started_at)) = pending.take()
+                && let Some(enc) = encoder.as_mut()
+            {
                 let cs = (started_at.elapsed().as_millis() / 10).clamp(6, 6000) as u16;
                 last_frame.delay = cs;
-                encoder
-                    .write_frame(&last_frame)
-                    .map_err(|e| e.to_string())?;
+                enc.write_frame(&last_frame).map_err(|e| e.to_string())?;
             }
 
             stream.stop();
@@ -985,9 +1022,10 @@ fn trim_gif(
         ));
     }
 
+    let mut global_quant = GifPaletteQuantizer::from_rgba(&kept[0].0);
     let out_file = File::create(dst_path)
         .map_err(|e| PlatformError::Backend(format!("failed to create trimmed GIF: {e}")))?;
-    let mut encoder = gif::Encoder::new(out_file, w, h, &[])
+    let mut encoder = gif::Encoder::new(out_file, w, h, global_quant.palette_rgb())
         .map_err(|e| PlatformError::Backend(format!("failed to create GIF encoder: {e}")))?;
     encoder
         .set_repeat(gif::Repeat::Infinite)
@@ -995,10 +1033,9 @@ fn trim_gif(
 
     let mut prev_full: Option<Vec<u8>> = None;
     let mut pending: Option<gif::Frame<'static>> = None;
-    for (mut rgba, delay_cs) in kept {
+    for (rgba, delay_cs) in kept {
         if let Some(ref prev) = prev_full {
-            let Some(mut patch) =
-                compute_gif_delta_patch(prev, &rgba, u32::from(w), u32::from(h), 4)
+            let Some(patch) = compute_gif_delta_patch(prev, &rgba, u32::from(w), u32::from(h), 4)
             else {
                 // Static frame: merge its duration into the pending frame so
                 // trimmed GIFs never speed up across unchanged regions.
@@ -1012,25 +1049,22 @@ fn trim_gif(
                     PlatformError::Backend(format!("failed to write trimmed GIF: {e}"))
                 })?;
             }
-            let mut gframe = gif::Frame::from_rgba_speed(
+            let mut gframe = build_quantized_gif_frame(
+                &mut global_quant,
+                &patch.rgba,
                 patch.width,
                 patch.height,
-                &mut patch.rgba,
-                GIF_DELTA_QUANT_SPEED,
+                patch.left,
+                patch.top,
             );
-            gframe.left = patch.left;
-            gframe.top = patch.top;
             gframe.delay = delay_cs;
-            gframe.dispose = gif::DisposalMethod::Keep;
             pending = Some(gframe);
             prev_full = Some(rgba);
         } else {
-            let snapshot = rgba.clone();
-            let mut gframe = gif::Frame::from_rgba_speed(w, h, &mut rgba, GIF_KEYFRAME_QUANT_SPEED);
+            let mut gframe = build_quantized_gif_frame(&mut global_quant, &rgba, w, h, 0, 0);
             gframe.delay = delay_cs;
-            gframe.dispose = gif::DisposalMethod::Keep;
             pending = Some(gframe);
-            prev_full = Some(snapshot);
+            prev_full = Some(rgba);
         }
     }
     if let Some(last_frame) = pending {

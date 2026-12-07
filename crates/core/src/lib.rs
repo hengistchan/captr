@@ -8,6 +8,7 @@ pub mod annotation;
 pub mod capture;
 pub mod coords;
 pub mod error;
+pub mod gif_quant;
 pub mod image;
 pub mod ocr;
 pub mod pin;
