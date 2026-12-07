@@ -58,8 +58,8 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSImage, NSMenu, NSSquareStatusItemLength,
-    NSStatusBar, NSStatusBarButton, NSStatusItem, NSView,
+    NSApplication, NSApplicationActivationPolicy, NSEvent, NSImage, NSMenu, NSScreen,
+    NSSquareStatusItemLength, NSStatusBar, NSStatusItem,
 };
 use objc2_foundation::{NSData, NSLocale, NSObject, NSPoint, NSSize, NSString};
 use tray_icon::menu::{ContextMenu, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
@@ -497,32 +497,38 @@ define_class!(
     struct StatusItemClickTarget;
 
     impl StatusItemClickTarget {
-        /// Intercepts clicks on `NSStatusBarButton` and opens the `NSMenu`
-        /// explicitly anchored to the button's live `NSView` bounds via
-        /// `popUpMenuPositioningItem:atLocation:inView:`.
+        /// Intercepts clicks on `NSStatusBarButton` and opens the `NSMenu` in
+        /// global screen coordinates (`inView: None`) using `NSEvent::mouseLocation()`
+        /// and the active `NSScreen`'s menu-bar bottom edge.
         ///
-        /// This bypasses a known macOS 15+ / Tahoe bug where `NSStatusItem::setMenu`
-        /// uses a stale cached X coordinate on the very first click after launch.
+        /// Passing `inView: Some(button)` still reads AppKit's cached
+        /// `button.window.frame`, which can lag behind WindowServer when dynamic
+        /// menu-bar widgets (e.g. stock tickers or menu-bar managers) shift the
+        /// icon left after launch. Using global screen coordinates eliminates
+        /// first-click anchor drift completely.
         // SAFETY: Matches the Objective-C `NSControl` target-action selector ABI.
         #[unsafe(method(onStatusButtonClick:))]
-        fn on_status_button_click(&self, sender: Option<&AnyObject>) {
-            let Some(sender) = sender else {
-                return;
-            };
-            let Some(button) = sender.downcast_ref::<NSStatusBarButton>() else {
-                return;
-            };
-            let view: &NSView = button;
-            let bounds = view.bounds();
-            let anchor = if view.isFlipped() {
-                NSPoint::new(0.0, bounds.size.height + 4.0)
-            } else {
-                NSPoint::new(0.0, -4.0)
-            };
+        fn on_status_button_click(&self, _sender: Option<&AnyObject>) {
+            let mtm = self.mtm();
+            let mouse = NSEvent::mouseLocation();
+            let menu_top_y = NSScreen::screens(mtm)
+                .iter()
+                .find(|s| {
+                    let f = s.frame();
+                    mouse.x >= f.origin.x
+                        && mouse.x <= f.origin.x + f.size.width
+                        && mouse.y >= f.origin.y
+                        && mouse.y <= f.origin.y + f.size.height
+                })
+                .map_or(mouse.y - 12.0, |s| {
+                    let vf = s.visibleFrame();
+                    vf.origin.y + vf.size.height - 4.0
+                });
+            let anchor = NSPoint::new(mouse.x - 14.0, menu_top_y);
             let _ = self
                 .ivars()
                 .menu
-                .popUpMenuPositioningItem_atLocation_inView(None, anchor, Some(view));
+                .popUpMenuPositioningItem_atLocation_inView(None, anchor, None);
         }
     }
 );
