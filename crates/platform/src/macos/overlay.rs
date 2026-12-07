@@ -3,9 +3,10 @@
 use captr_core::coords::{LogicalRect, appkit_rect_to_top_left, top_left_rect_to_appkit};
 use captr_core::settings::{CaptureHotkeyPreset, RecordHotkeyPreset, ResolvedLanguage};
 use objc2::MainThreadMarker;
+use objc2::rc::Retained;
 use objc2_app_kit::{
     NSApplication, NSColor, NSFloatingWindowLevel, NSPanel, NSScreen, NSScreenSaverWindowLevel,
-    NSStatusWindowLevel, NSView, NSWindowAnimationBehavior, NSWindowCollectionBehavior,
+    NSStatusWindowLevel, NSView, NSWindow, NSWindowAnimationBehavior, NSWindowCollectionBehavior,
     NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
@@ -21,6 +22,35 @@ use crate::traits::{OverlayWindowMode, WindowOverlayExt};
 /// macOS [`WindowOverlayExt`] implementation operating on GPUI's underlying `NSWindow`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MacWindowOverlayExt;
+
+/// Wrapper allowing a retained `NSWindow` to be moved into a
+/// `DispatchQueue::main().exec_async(...)` closure without losing its retain count.
+struct MainThreadWindow(Retained<NSWindow>);
+
+// SAFETY: `MainThreadWindow` is only ever constructed on the macOS main thread
+// (verified by `MainThreadMarker`) and is exclusively moved into
+// `dispatch2::DispatchQueue::main().exec_async`, which always executes and drops
+// the closure on the macOS main thread.
+unsafe impl Send for MainThreadWindow {}
+
+/// Defers an AppKit window-ordering call (`orderOut:`, `makeKeyAndOrderFront:`,
+/// `orderFrontRegardless`) to the next main RunLoop turn so it never runs while
+/// GPUI holds a mutable `RefCell<App>` borrow (e.g. inside `on_input` or
+/// `AsyncApp::update`), preventing synchronous `CAMetalLayer displayLayer:`
+/// re-entrancy (`RefCell already borrowed`).
+fn defer_window_op(
+    window: Retained<NSWindow>,
+    op: impl FnOnce(&NSWindow, MainThreadMarker) + Send + 'static,
+) {
+    let wrapped = MainThreadWindow(window);
+    dispatch2::DispatchQueue::main().exec_async(move || {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let wrapped = wrapped;
+        op(&wrapped.0, mtm);
+    });
+}
 
 impl WindowOverlayExt for MacWindowOverlayExt {
     fn configure_window(
@@ -111,11 +141,15 @@ impl WindowOverlayExt for MacWindowOverlayExt {
                 // Changing styleMask to Borderless resigns first responder on macOS;
                 // restore GPUI's NSView as first responder so Esc / Cmd+C / Cmd+Z work.
                 window.makeFirstResponder(Some(ns_view));
-                if make_key {
-                    window.makeKeyAndOrderFront(None);
-                } else {
-                    window.orderFrontRegardless();
-                }
+                defer_window_op(window, move |win, _| {
+                    if win.alphaValue() > 0.0 {
+                        if make_key {
+                            win.makeKeyAndOrderFront(None);
+                        } else {
+                            win.orderFrontRegardless();
+                        }
+                    }
+                });
             }
             OverlayWindowMode::SmartPin {
                 bounds,
@@ -151,18 +185,22 @@ impl WindowOverlayExt for MacWindowOverlayExt {
                             NSPoint::new(appkit_rect.x, appkit_rect.y),
                             NSSize::new(appkit_rect.width, appkit_rect.height),
                         );
-                        window.setFrame_display(ns_frame, true);
+                        window.setFrame_display(ns_frame, false);
                     }
                 }
                 window.invalidateShadow();
 
                 window.makeFirstResponder(Some(ns_view));
-                if make_key {
-                    NSApplication::sharedApplication(mtm).activate();
-                    window.makeKeyAndOrderFront(None);
-                } else {
-                    window.orderFrontRegardless();
-                }
+                defer_window_op(window, move |win, mtm| {
+                    if win.alphaValue() > 0.0 {
+                        if make_key {
+                            NSApplication::sharedApplication(mtm).activate();
+                            win.makeKeyAndOrderFront(None);
+                        } else {
+                            win.orderFrontRegardless();
+                        }
+                    }
+                });
             }
             OverlayWindowMode::ScrollGuide { bounds }
             | OverlayWindowMode::RecordingEffects { bounds } => {
@@ -188,9 +226,13 @@ impl WindowOverlayExt for MacWindowOverlayExt {
                         NSPoint::new(appkit_rect.x, appkit_rect.y),
                         NSSize::new(appkit_rect.width, appkit_rect.height),
                     );
-                    window.setFrame_display(ns_frame, true);
+                    window.setFrame_display(ns_frame, false);
                 }
-                window.orderFrontRegardless();
+                defer_window_op(window, |win, _| {
+                    if win.alphaValue() > 0.0 {
+                        win.orderFrontRegardless();
+                    }
+                });
             }
         }
 
@@ -318,7 +360,12 @@ impl WindowOverlayExt for MacWindowOverlayExt {
         if let Some(window) = ns_view.window() {
             window.setAnimationBehavior(NSWindowAnimationBehavior::None);
             window.setIgnoresMouseEvents(true);
-            window.orderOut(None);
+            window.setAlphaValue(0.0);
+            defer_window_op(window, |win, _| {
+                if win.alphaValue() == 0.0 {
+                    win.orderOut(None);
+                }
+            });
         }
         Ok(())
     }
@@ -332,7 +379,7 @@ impl WindowOverlayExt for MacWindowOverlayExt {
         handle: RawWindowHandle,
         enabled: bool,
     ) -> Result<(), PlatformError> {
-        let mtm = MainThreadMarker::new().ok_or(PlatformError::NotMainThread)?;
+        let _mtm = MainThreadMarker::new().ok_or(PlatformError::NotMainThread)?;
         let RawWindowHandle::AppKit(appkit) = handle else {
             return Err(PlatformError::InvalidWindowHandle);
         };
@@ -353,10 +400,14 @@ impl WindowOverlayExt for MacWindowOverlayExt {
                 window.setStyleMask(desired_mask);
             }
             window.setLevel(NSStatusWindowLevel + 1);
-            let app = NSApplication::sharedApplication(mtm);
-            app.activate();
             window.makeFirstResponder(Some(ns_view));
-            window.makeKeyAndOrderFront(None);
+            defer_window_op(window, |win, mtm| {
+                if win.alphaValue() > 0.0 {
+                    let app = NSApplication::sharedApplication(mtm);
+                    app.activate();
+                    win.makeKeyAndOrderFront(None);
+                }
+            });
         } else {
             let desired_mask =
                 NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
@@ -368,9 +419,11 @@ impl WindowOverlayExt for MacWindowOverlayExt {
             }
             window.setLevel(NSScreenSaverWindowLevel);
             window.makeFirstResponder(Some(ns_view));
-            if window.isVisible() {
-                window.makeKeyAndOrderFront(None);
-            }
+            defer_window_op(window, |win, _| {
+                if win.isVisible() && win.alphaValue() > 0.0 {
+                    win.makeKeyAndOrderFront(None);
+                }
+            });
         }
 
         Ok(())
