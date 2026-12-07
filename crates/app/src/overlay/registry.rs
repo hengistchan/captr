@@ -1,8 +1,9 @@
 //! Active overlay window registry, per-display reusable window pool,
 //! multi-monitor active-display coordination, and capture re-entrancy guard.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use captr_core::coords::{DisplayInfo, LogicalRect, PhysicalSize};
 use captr_core::window::WindowSnapshot;
@@ -22,14 +23,22 @@ struct RegisteredOverlay {
     active: bool,
 }
 
+/// Idle timeout after which hidden pooled overlay windows are destroyed via
+/// `window.remove_window()` so macOS reclaims their `CAMetalLayer` swapchain
+/// and GPUI `SpriteAtlas` (~64–128 MB) while Captr sits idle in the menu bar.
+pub const OVERLAY_POOL_IDLE_TTL: Duration = Duration::from_secs(60);
+
 /// Shared coordinator for all per-display overlay windows in an active capture
-/// session, backed by a zero-idle-cost reusable window pool.
+/// session, backed by a reusable window pool with debounced idle eviction.
 ///
 /// Responsibilities:
-/// - Reuses per-display `NSWindow` + Metal swapchain across captures so
-///   triggering capture avoids the 30–70ms cold window-creation cost.
+/// - Reuses per-display `NSWindow` + Metal swapchain across rapid consecutive
+///   captures so triggering capture avoids the 30–70ms cold window-creation cost.
 /// - Hides all active native windows in one tight atomic pass (`orderOut:`) and
 ///   releases all 4K/5K GPU textures & pixel buffers immediately on close.
+/// - Evicts hidden pooled windows after [`OVERLAY_POOL_IDLE_TTL`] (60s) of
+///   inactivity so their `CAMetalLayer` swapchain & `SpriteAtlas` are returned
+///   to macOS.
 /// - Tracks which single display currently owns the hovered cursor
 ///   (`active_display_id`) and locked selection (`locked_display_id`).
 /// - Guards against overlapping ScreenCaptureKit snapshots via an atomic RAII lock.
@@ -39,6 +48,11 @@ pub struct OverlayWindowRegistry {
     snapshot_in_flight: Arc<AtomicBool>,
     active_display_id: Arc<AtomicU32>,
     locked_display_id: Arc<AtomicU32>,
+    /// Monotonic generation counter used to debounce idle pool eviction timers.
+    eviction_gen: Arc<AtomicU64>,
+    /// Optional platform overlay helper used to dismiss native handles after
+    /// idle eviction runs outside `cx.update`.
+    overlay_ext: Arc<Mutex<Option<Arc<dyn WindowOverlayExt>>>>,
 }
 
 /// RAII guard that resets `snapshot_in_flight` even if capture fails or unwinds.
@@ -53,6 +67,67 @@ impl Drop for CaptureInFlightGuard {
 }
 
 impl OverlayWindowRegistry {
+    /// Stores the platform [`WindowOverlayExt`] so debounced idle eviction can
+    /// cleanly dismiss native window handles outside GPUI's `App` borrow.
+    pub fn set_overlay_ext(&self, ext: Arc<dyn WindowOverlayExt>) {
+        if let Ok(mut slot) = self.overlay_ext.lock() {
+            *slot = Some(ext);
+        }
+    }
+
+    /// Cancels any pending idle pool eviction timer.
+    fn cancel_idle_eviction(&self) {
+        self.eviction_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Schedules a debounced idle eviction that destroys all inactive pooled
+    /// overlay windows if no new capture starts within `delay`.
+    fn schedule_idle_eviction(&self, delay: Duration, cx: &mut App) {
+        let my_gen = self.eviction_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let registry = self.clone();
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(delay).await;
+
+            if registry.eviction_gen.load(Ordering::Acquire) != my_gen
+                || registry.is_open()
+                || registry.snapshot_in_flight.load(Ordering::Acquire)
+            {
+                return;
+            }
+
+            let mut pruned_raw = Vec::new();
+            let mut evicted_count = 0usize;
+            cx.update(|cx| {
+                if registry.eviction_gen.load(Ordering::Acquire) != my_gen
+                    || registry.is_open()
+                    || registry.snapshot_in_flight.load(Ordering::Acquire)
+                {
+                    return;
+                }
+                evicted_count = registry
+                    .handles
+                    .lock()
+                    .map_or(0, |list| list.iter().filter(|e| !e.active).count());
+                pruned_raw = registry.prune_inactive(cx);
+            });
+
+            if evicted_count > 0 {
+                let ext = registry.overlay_ext.lock().ok().and_then(|g| g.clone());
+                if let Some(ext) = ext {
+                    for raw in pruned_raw {
+                        let _ = ext.dismiss_window(raw);
+                    }
+                }
+                tracing::info!(
+                    evicted = evicted_count,
+                    idle_secs = delay.as_secs(),
+                    "evicted idle pooled overlay windows to reclaim Metal swapchain & SpriteAtlas"
+                );
+            }
+        })
+        .detach();
+    }
+
     /// Attempts to acquire the capture-in-flight lock. Returns `None` if a
     /// capture snapshot is already running.
     #[must_use]
@@ -60,8 +135,11 @@ impl OverlayWindowRegistry {
         self.snapshot_in_flight
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .ok()
-            .map(|_| CaptureInFlightGuard {
-                flag: Arc::clone(&self.snapshot_in_flight),
+            .map(|_| {
+                self.cancel_idle_eviction();
+                CaptureInFlightGuard {
+                    flag: Arc::clone(&self.snapshot_in_flight),
+                }
             })
     }
 
@@ -86,6 +164,7 @@ impl OverlayWindowRegistry {
         view: Option<WeakEntity<CaptureOverlayView>>,
         raw: Option<RawWindowHandle>,
     ) {
+        self.cancel_idle_eviction();
         self.register_entry(display_id, bounds, window, view, raw, true);
     }
 
@@ -183,6 +262,7 @@ impl OverlayWindowRegistry {
             .is_ok();
 
         if reset_ok {
+            self.cancel_idle_eviction();
             Some(raw)
         } else {
             // Stale handle (window was externally closed); remove from pool.
@@ -358,6 +438,8 @@ impl OverlayWindowRegistry {
             }
         }
 
+        let had_pooled = !to_hide.is_empty();
+
         // Pass 2: release large 4K/5K GPU textures and pixel buffers on pooled
         // windows, and remove non-pooled windows.
         for entry in to_hide {
@@ -373,6 +455,13 @@ impl OverlayWindowRegistry {
             let _ = entry.window.update(cx, |_, window, _| {
                 window.remove_window();
             });
+        }
+
+        // Start (or reset) the 60s idle eviction timer so pooled windows stay
+        // hot for back-to-back captures but return their Metal swapchain &
+        // SpriteAtlas to macOS when Captr sits idle in the menu bar.
+        if had_pooled {
+            self.schedule_idle_eviction(OVERLAY_POOL_IDLE_TTL, cx);
         }
     }
 

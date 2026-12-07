@@ -62,6 +62,7 @@ fn bootstrap_app(cx: &mut App) {
 
     let (tx, rx) = async_channel::unbounded::<ShellEvent>();
     let active_overlays = OverlayWindowRegistry::default();
+    active_overlays.set_overlay_ext(Arc::clone(&services.overlay));
     let active_pins = PinWindowRegistry::default();
     let prefs_window = PreferencesWindowRegistry::default();
     let initial_hotkey = settings.get().capture_hotkey;
