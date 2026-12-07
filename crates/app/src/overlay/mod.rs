@@ -873,9 +873,9 @@ impl CaptureOverlayView {
                         apply_latency_ms,
                         "discarded stale blur preview"
                     );
-                    if let Some(stale) = built {
-                        overlay.retired_images.push(stale);
-                    }
+                    // `built` was never painted into Metal's sprite atlas;
+                    // drop it directly rather than retaining it in `retired_images`.
+                    drop(built);
                 } else {
                     if let Some((_, old_img)) = overlay.blur_preview.take() {
                         overlay.retired_images.push(old_img);

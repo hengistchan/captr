@@ -165,17 +165,21 @@ impl RecordingPreviewView {
 
         cx.spawn(async move |weak, cx| {
             while let Ok(frame) = frame_rx.recv().await {
-                let ok = weak
+                let keep_going = weak
                     .update(cx, |preview, cx| {
+                        if !preview.alive.load(Ordering::Relaxed) {
+                            return false;
+                        }
                         let was_empty = preview.frames.is_empty();
                         preview.loading = false;
                         preview.frames.push(frame);
                         if was_empty {
                             cx.notify();
                         }
+                        true
                     })
-                    .is_ok();
-                if !ok {
+                    .unwrap_or(false);
+                if !keep_going {
                     break;
                 }
             }

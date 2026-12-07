@@ -362,6 +362,20 @@ impl RecordingHudView {
         let surface_theme = SurfaceTheme::resolve(settings.get().theme);
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+        let weak_close = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = weak_close.update(cx, |hud, cx| {
+                hud.active.store(false, Ordering::SeqCst);
+                clear_active_recording_hud();
+                if let Some(guide) = hud.guide_window.take() {
+                    let _ = guide.update(cx, |_, win, _| win.remove_window());
+                }
+                if let Some(effects) = hud.effects_window.take() {
+                    let _ = effects.update(cx, |_, win, _| win.remove_window());
+                }
+            });
+            true
+        });
 
         let active_recording = Arc::new(Mutex::new(None));
         let active = Arc::new(AtomicBool::new(true));

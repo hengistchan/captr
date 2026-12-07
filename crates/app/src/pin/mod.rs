@@ -40,7 +40,11 @@ const WINDOW_DRAG_THRESHOLD_PX: f64 = 3.0;
 /// Floating borderless Smart Pin view mounted in its own always-on-top window.
 pub struct SmartPinView {
     pin_id: u64,
-    rgba: Arc<Vec<u8>>,
+    /// Full-resolution lossless RGBA buffer retained **only** when `render_image`
+    /// was downsampled to fit Metal's 4096px atlas limit (e.g. tall scroll captures
+    /// or 5K/6K pins). For normal pins (`<= 3840px`), this is `None` and exports
+    /// convert `render_image.as_bytes(0)` on demand — cutting CPU RAM by ~45–50%.
+    full_res_rgba: Option<Arc<Vec<u8>>>,
     phys_size: PhysicalSize,
     render_image: Arc<RenderImage>,
     /// Pre-downsampled 0.5x Lanczos-3 mip texture used when `scale <= 0.6` so
@@ -127,6 +131,9 @@ impl SmartPinView {
                     .await;
                 if let Some(mip_img) = mip {
                     let _ = this.update(cx, |pin, cx| {
+                        if pin.gpu_images_evicted {
+                            return;
+                        }
                         pin.half_render_image = Some(mip_img);
                         if pin.state.scale() <= 0.6 {
                             cx.notify();
@@ -137,9 +144,16 @@ impl SmartPinView {
             .detach();
         }
 
+        let max_dim = crate::overlay::canvas::MAX_GPU_ATLAS_DIM;
+        let full_res_rgba = if phys_size.width > max_dim || phys_size.height > max_dim {
+            Some(rgba)
+        } else {
+            None
+        };
+
         Self {
             pin_id,
-            rgba,
+            full_res_rgba,
             phys_size,
             render_image,
             half_render_image: None,
@@ -177,6 +191,18 @@ impl SmartPinView {
         if let Some(half) = self.half_render_image.take() {
             let _ = window.drop_image(half);
         }
+    }
+
+    fn export_rgba_source(&self) -> (Option<Arc<Vec<u8>>>, Arc<RenderImage>) {
+        (self.full_res_rgba.clone(), Arc::clone(&self.render_image))
+    }
+
+    fn resolve_export_rgba(full_res: Option<Arc<Vec<u8>>>, render_image: &RenderImage) -> Vec<u8> {
+        if let Some(rgba) = full_res {
+            return (*rgba).clone();
+        }
+        // `render_image` stores BGRA8; `rgba_to_bgra` swaps R<->B symmetrically.
+        captr_core::image::rgba_to_bgra(render_image.as_bytes(0).unwrap_or(&[]))
     }
 
     /// Returns the pure-Rust [`PinState`] for inspection and testing.
@@ -409,7 +435,7 @@ impl SmartPinView {
         self.state.set_ocr_active(true);
         self.show_persistent_toast(strings(self.lang).pin_ocr_loading, cx);
 
-        let rgba = Arc::clone(&self.rgba);
+        let (full_res, render_img) = self.export_rgba_source();
         let phys_size = self.phys_size;
         let ocr_engine = Arc::clone(&self.services.ocr);
 
@@ -417,7 +443,10 @@ impl SmartPinView {
             let started = Instant::now();
             let result = cx
                 .background_executor()
-                .spawn(async move { ocr_engine.recognize_rgba(&rgba, phys_size) })
+                .spawn(async move {
+                    let rgba = Self::resolve_export_rgba(full_res, &render_img);
+                    ocr_engine.recognize_rgba(&rgba, phys_size)
+                })
                 .await;
 
             let _ = this.update(cx, |pin, cx| {
@@ -489,13 +518,14 @@ impl SmartPinView {
             }
         }
 
-        let rgba = Arc::clone(&self.rgba);
+        let (full_res, render_img) = self.export_rgba_source();
         let phys_size = self.phys_size;
         let clipboard = Arc::clone(&self.services.clipboard);
         self.show_toast(strings(self.lang).pin_copied_image, cx);
 
         cx.background_executor()
             .spawn(async move {
+                let rgba = Self::resolve_export_rgba(full_res, &render_img);
                 if let Err(err) = clipboard.write_image_rgba(&rgba, phys_size) {
                     tracing::error!(error = %err, "failed to copy Smart Pin image to clipboard");
                 }
@@ -504,7 +534,7 @@ impl SmartPinView {
     }
 
     fn save_action(&mut self, cx: &mut Context<Self>) {
-        let rgba = Arc::clone(&self.rgba);
+        let (full_res, render_img) = self.export_rgba_source();
         let phys_size = self.phys_size;
         let save_dir = crate::settings::SharedSettings::load_default().save_directory();
         let ts = std::time::SystemTime::now()
@@ -519,7 +549,10 @@ impl SmartPinView {
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { captr_platform::save_rgba_as_png(&rgba, phys_size, &path) })
+                .spawn(async move {
+                    let rgba = Self::resolve_export_rgba(full_res, &render_img);
+                    captr_platform::save_rgba_as_png(&rgba, phys_size, &path)
+                })
                 .await;
             let _ = this.update(cx, |pin, cx| match res {
                 Ok(()) => pin.show_toast(display_name, cx),

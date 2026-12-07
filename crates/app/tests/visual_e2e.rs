@@ -368,6 +368,7 @@ fn main() {
         e2e_stage_c_spotlight_and_adaptive_theme();
         e2e_stage_d_performance_regressions();
         e2e_stage_e_screen_recording_flow();
+        e2e_perf_memory_stability_multi_cycle();
     }
 }
 
@@ -1177,4 +1178,157 @@ fn e2e_stage_e_screen_recording_flow() {
     assert_eq!(req.options.fps, 60);
     assert!(req.options.audio.capture_system_audio);
     assert!(!req.options.audio.capture_microphone);
+}
+
+#[cfg(target_os = "macos")]
+fn current_rss_kib() -> u64 {
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .expect("ps -o rss= should succeed");
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u64>()
+        .unwrap_or(0)
+}
+
+#[cfg(target_os = "macos")]
+fn e2e_perf_memory_stability_multi_cycle() {
+    use std::time::Instant;
+
+    let platform = gpui_kit::platform::current_platform(false);
+    let mut cx = VisualTestAppContext::new(platform);
+    cx.update(gpui_kit::init);
+
+    let (frame, snapshot) = synthetic_desktop_frame();
+    let snapshot_arc = Arc::new(snapshot);
+    let (services, clipboard) = mock_services();
+    let registry = OverlayWindowRegistry::default();
+    let pin_registry = PinWindowRegistry::default();
+    let settings = SharedSettings::in_memory(AppSettings::default());
+
+    let initial_img = build_render_image(&frame.pixels, frame.size);
+    let overlay_win = cx
+        .open_offscreen_window(size(px(1280.0), px(800.0)), |window, cx| {
+            cx.new(|cx| {
+                CaptureOverlayView::new(
+                    frame.display,
+                    frame.size,
+                    initial_img,
+                    Arc::clone(&snapshot_arc),
+                    services.clone(),
+                    registry.clone(),
+                    pin_registry.clone(),
+                    settings.clone(),
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("open pooled overlay window");
+    let overlay_any: gpui_kit::AnyWindowHandle = overlay_win.into();
+    registry.register(frame.display.id, overlay_any, None);
+    cx.run_until_parked();
+
+    let total_cycles = 15usize;
+    let warmup_cycles = 3usize;
+    let mut warmup_rss_kib = 0u64;
+    let start = Instant::now();
+
+    for cycle in 1..=total_cycles {
+        // 1. Pooled overlay capture cycle: reset -> hover -> drag select -> clear_session_resources.
+        let cycle_img = build_render_image(&frame.pixels, frame.size);
+        let _ = overlay_win.update(&mut cx, |view, window, cx| {
+            view.reset_for_capture(
+                frame.display,
+                frame.size,
+                cycle_img,
+                None,
+                Arc::clone(&snapshot_arc),
+                OverlayMode::Screenshot,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        send_move(&mut cx, overlay_any, 300.0, 250.0);
+        send_drag(&mut cx, overlay_any, 180.0, 140.0, 680.0, 480.0);
+
+        let _ = overlay_win.update(&mut cx, |view, window, cx| {
+            view.clear_session_resources(window, cx);
+        });
+        cx.run_until_parked();
+
+        // 2. Smart Pin cycle: open 1280x800 pin (deduplicated CPU RAM) -> copy (verifies
+        // on-demand BGRA->RGBA export on cycle 1) -> evict GPU textures -> close.
+        let pin_rgba = Arc::new(frame.pixels.clone());
+        let pin_img = build_render_image(&pin_rgba, frame.size);
+        let pin_id = pin_registry.allocate_id();
+        let mut pin_weak = None;
+        let pin_win = cx
+            .open_offscreen_window(size(px(640.0), px(400.0)), |window, cx| {
+                let entity = cx.new(|cx| {
+                    SmartPinView::new(
+                        pin_id,
+                        Arc::clone(&pin_rgba),
+                        frame.size,
+                        pin_img,
+                        LogicalSize::new(640.0, 400.0),
+                        services.clone(),
+                        pin_registry.clone(),
+                        ResolvedLanguage::En,
+                        None,
+                        window,
+                        cx,
+                    )
+                });
+                pin_weak = Some(entity.downgrade());
+                entity
+            })
+            .expect("open offscreen Smart Pin window");
+        let pin_any: gpui_kit::AnyWindowHandle = pin_win.into();
+        pin_registry.register(pin_id, pin_any, pin_weak.unwrap(), None);
+        cx.run_until_parked();
+
+        if cycle == 1 {
+            // Verify Cmd+C on deduplicated SmartPinView still exports full-res RGBA accurately.
+            cx.dispatch_keystroke(pin_any, Keystroke::parse("cmd-c").unwrap());
+            cx.run_until_parked();
+            let copied = clipboard.last_image.lock().unwrap().take();
+            assert!(
+                copied.is_some(),
+                "SmartPinView Cmd+C should export RGBA from deduplicated render_image"
+            );
+            let (copied_size, copied_bytes) = copied.unwrap();
+            assert_eq!(copied_size, frame.size);
+            assert_eq!(copied_bytes.len(), frame.pixels.len());
+            assert_eq!(&copied_bytes[..16], &frame.pixels[..16]);
+        }
+
+        let _ = pin_win.update(&mut cx, |pin, window, _| {
+            pin.evict_gpu_images(window);
+            window.remove_window();
+        });
+        cx.run_until_parked();
+
+        if cycle == warmup_cycles {
+            warmup_rss_kib = current_rss_kib();
+        }
+    }
+
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let avg_ms = elapsed_ms / (total_cycles as f64);
+    let final_rss_kib = current_rss_kib();
+    let warmup_mib = warmup_rss_kib as f64 / 1024.0;
+    let final_mib = final_rss_kib as f64 / 1024.0;
+    let delta_mib = final_mib - warmup_mib;
+
+    eprintln!(
+        "[E2E Perf] {total_cycles}-cycle Overlay + Smart Pin memory stability: avg {avg_ms:.2} ms/cycle, RSS warmup(c{warmup_cycles})={warmup_mib:.1} MiB -> final(c{total_cycles})={final_mib:.1} MiB (delta {delta_mib:+.1} MiB)"
+    );
+    assert!(
+        delta_mib < 64.0,
+        "15-cycle Overlay + Smart Pin RSS grew by {delta_mib:.1} MiB (expected < 64.0 MiB)"
+    );
 }

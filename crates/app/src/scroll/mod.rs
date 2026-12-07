@@ -126,6 +126,17 @@ impl ScrollHudView {
         let surface_theme = SurfaceTheme::resolve(settings.get().theme);
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+        let weak_close = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = weak_close.update(cx, |hud, cx| {
+                hud.active.store(false, Ordering::SeqCst);
+                clear_active_scroll_hud();
+                if let Some(guide) = hud.guide_window.take() {
+                    let _ = guide.update(cx, |_, win, _| win.remove_window());
+                }
+            });
+            true
+        });
 
         let initial_size = first_frame.size;
         let view = Self {
