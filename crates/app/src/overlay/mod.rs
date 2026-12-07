@@ -158,6 +158,60 @@ pub enum OverlayMode {
     Record,
 }
 
+/// Dirty-rect edge threshold (physical pixels) above which interactive
+/// drag-time blur/mosaic previews downsample 2x to cut memory bandwidth and
+/// filter work by 75% (mouse-up `force` and export always render full-res).
+const BLUR_PREVIEW_HALF_RES_THRESHOLD: u32 = 1_200;
+
+/// Crops `rect` from a tightly packed BGRA8 frame directly into a 2x
+/// box-averaged half-resolution BGRA8 buffer (zero full-res intermediate copy).
+fn crop_to_bgra_half_res(
+    src_bgra: &[u8],
+    frame_size: PhysicalSize,
+    rect: captr_core::coords::PhysicalRect,
+) -> Option<captr_core::image::RgbaImageData> {
+    let fw = frame_size.width as usize;
+    let fh = frame_size.height as usize;
+    if fw == 0 || fh == 0 || src_bgra.len() < fw.saturating_mul(fh).saturating_mul(4) {
+        return None;
+    }
+    let rx = (rect.x as usize).min(fw);
+    let ry = (rect.y as usize).min(fh);
+    let rw = (rect.width as usize).min(fw.saturating_sub(rx));
+    let rh = (rect.height as usize).min(fh.saturating_sub(ry));
+    let dst_w = (rw / 2).max(1);
+    let dst_h = (rh / 2).max(1);
+    let src_row_bytes = fw * 4;
+    let mut out = vec![0_u8; dst_w * dst_h * 4];
+
+    for dy in 0..dst_h {
+        let sy0 = (ry + dy * 2).min(fh - 1);
+        let sy1 = (sy0 + 1).min(fh - 1);
+        let row0 = &src_bgra[sy0 * src_row_bytes..(sy0 + 1) * src_row_bytes];
+        let row1 = &src_bgra[sy1 * src_row_bytes..(sy1 + 1) * src_row_bytes];
+        let dst_row = &mut out[dy * dst_w * 4..(dy + 1) * dst_w * 4];
+
+        for dx in 0..dst_w {
+            let sx0 = (rx + dx * 2).min(fw - 1) * 4;
+            let sx1 = (rx + dx * 2 + 1).min(fw - 1) * 4;
+            let o = dx * 4;
+            for c in 0..4 {
+                let sum = u32::from(row0[sx0 + c])
+                    + u32::from(row0[sx1 + c])
+                    + u32::from(row1[sx0 + c])
+                    + u32::from(row1[sx1 + c])
+                    + 2;
+                dst_row[o + c] = (sum >> 2) as u8;
+            }
+        }
+    }
+
+    Some(captr_core::image::RgbaImageData {
+        size: PhysicalSize::new(dst_w as u32, dst_h as u32),
+        rgba: out,
+    })
+}
+
 /// Composites annotations using Core Image GPU acceleration (`CIGaussianBlur` /
 /// `CIPixellate`) for contiguous blur/mosaic runs and `captr-core` CPU for
 /// vector/spotlight shapes, preserving exact Z-order and falling back to CPU
@@ -864,18 +918,31 @@ impl CaptureOverlayView {
                     let started = Instant::now();
                     let queue_ms = started.duration_since(queued_at).as_secs_f64() * 1000.0;
                     let bgra = source_image.as_bytes(0)?;
-                    // Crop directly into BGRA8 and composite blur/mosaic in-place:
-                    // box blur and mosaic averaging are channel-order invariant,
-                    // eliminating two full dirty-rect R<->B swaps per preview job.
-                    let mut cropped =
-                        crop_to_bgra(bgra, frame_size, PixelFormat::Bgra8, dirty_phys)?;
+                    // During interactive drag (`!force`) on large dirty rects
+                    // (> 1200px), downsample 2x directly while cropping to cut
+                    // pixel bandwidth & filter work by 75%. Mouse-up (`force`)
+                    // and final Copy/Save/Pin always render at full resolution.
+                    let use_half_res = !force
+                        && dirty_phys.width.max(dirty_phys.height)
+                            > BLUR_PREVIEW_HALF_RES_THRESHOLD;
+                    let (mut cropped, effective_scale) = if use_half_res {
+                        (
+                            crop_to_bgra_half_res(bgra, frame_size, dirty_phys)?,
+                            scale_factor * 0.5,
+                        )
+                    } else {
+                        (
+                            crop_to_bgra(bgra, frame_size, PixelFormat::Bgra8, dirty_phys)?,
+                            scale_factor,
+                        )
+                    };
                     let crop_ms = started.elapsed().as_secs_f64() * 1000.0;
                     let composite_started = Instant::now();
                     composite_annotations_hybrid(
                         &mut cropped,
                         PixelFormat::Bgra8,
                         LogicalPoint::new(dirty_rect.x, dirty_rect.y),
-                        scale_factor,
+                        effective_scale,
                         &shapes,
                     );
                     let composite_ms = composite_started.elapsed().as_secs_f64() * 1000.0;

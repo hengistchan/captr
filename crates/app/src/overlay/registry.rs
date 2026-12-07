@@ -86,6 +86,40 @@ impl OverlayWindowRegistry {
         view: Option<WeakEntity<CaptureOverlayView>>,
         raw: Option<RawWindowHandle>,
     ) {
+        self.register_entry(display_id, bounds, window, view, raw, true);
+    }
+
+    /// Registers a silently prewarmed hidden overlay window into the reusable
+    /// pool (`active = false`) so the very first capture hits the warm path.
+    pub fn register_prewarmed(
+        &self,
+        display_id: u32,
+        bounds: LogicalRect,
+        window: AnyWindowHandle,
+        view: Option<WeakEntity<CaptureOverlayView>>,
+        raw: Option<RawWindowHandle>,
+    ) {
+        self.register_entry(display_id, bounds, window, view, raw, false);
+    }
+
+    /// Returns `true` if a window for `display_id` is already registered
+    /// (active or pooled).
+    #[must_use]
+    pub fn has_window_for_display(&self, display_id: u32) -> bool {
+        self.handles
+            .lock()
+            .is_ok_and(|list| list.iter().any(|e| e.display_id == display_id))
+    }
+
+    fn register_entry(
+        &self,
+        display_id: u32,
+        bounds: LogicalRect,
+        window: AnyWindowHandle,
+        view: Option<WeakEntity<CaptureOverlayView>>,
+        raw: Option<RawWindowHandle>,
+        active: bool,
+    ) {
         if let Ok(mut list) = self.handles.lock() {
             list.push(RegisteredOverlay {
                 display_id,
@@ -93,7 +127,7 @@ impl OverlayWindowRegistry {
                 window,
                 view,
                 raw,
-                active: true,
+                active,
             });
         }
     }

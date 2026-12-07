@@ -14,6 +14,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use captr_core::coords::PhysicalSize;
+use captr_core::window::WindowSnapshot;
 use captr_platform::{
     OverlayWindowMode, PermissionStatus, PlatformServices, ShellEvent, default_services,
     init_platform_shell,
@@ -75,6 +77,28 @@ fn bootstrap_app(cx: &mut App) {
                 capturer.prewarm();
             })
             .detach();
+
+        // After a brief idle delay, silently prewarm a hidden primary-display
+        // overlay window (with zero retained GPU textures) so the very first
+        // capture reuses an existing NSWindow + Metal swapchain.
+        let prewarm_services = services.clone();
+        let prewarm_registry = active_overlays.clone();
+        let prewarm_pins = active_pins.clone();
+        let prewarm_settings = settings.clone();
+        cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(400))
+                .await;
+            prewarm_primary_overlay_window(
+                prewarm_services,
+                prewarm_registry,
+                prewarm_pins,
+                prewarm_settings,
+                cx,
+            )
+            .await;
+        })
+        .detach();
     }
 
     // Reap stale recording temp files older than 24h left behind by clipboard
@@ -428,6 +452,123 @@ fn start_capture_session(
         );
     })
     .detach();
+}
+
+/// Silently creates one hidden, zero-texture primary-display overlay window
+/// during post-launch idle time and parks it in [`OverlayWindowRegistry`] so
+/// even the very first capture hits the warm `NSWindow` + Metal reuse path.
+async fn prewarm_primary_overlay_window(
+    services: PlatformServices,
+    registry: OverlayWindowRegistry,
+    pin_registry: PinWindowRegistry,
+    settings: SharedSettings,
+    cx: &mut gpui_kit::AsyncApp,
+) {
+    if registry.is_open() {
+        return;
+    }
+
+    let capturer = Arc::clone(&services.capturer);
+    let primary = cx
+        .background_executor()
+        .spawn(async move {
+            capturer
+                .list_displays()
+                .ok()
+                .and_then(|displays| displays.into_iter().find(|d| d.is_primary))
+        })
+        .await;
+
+    let Some(display) = primary else {
+        return;
+    };
+    if registry.is_open() || registry.has_window_for_display(display.id) {
+        return;
+    }
+
+    let display_id = display.id;
+    let display_bounds = display.bounds;
+    let mut raw_handle = None;
+
+    cx.update(|cx| {
+        if registry.is_open() || registry.has_window_for_display(display_id) {
+            return;
+        }
+        let bounds = Bounds::new(
+            point(px(0.0), px(0.0)),
+            size(
+                px(display_bounds.width as f32),
+                px(display_bounds.height as f32),
+            ),
+        );
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id: Some(DisplayId::new(u64::from(display_id))),
+            titlebar: None,
+            focus: false,
+            show: false,
+            kind: WindowKind::PopUp,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            inactive_frame_interval: None,
+            low_power_frame_interval: None,
+            thermal_frame_interval: None,
+            window_background: WindowBackgroundAppearance::Transparent,
+            use_display_p3: false,
+            ..WindowOptions::default()
+        };
+
+        let placeholder = build_render_image_owned_bgra(vec![0, 0, 0, 0], PhysicalSize::new(1, 1));
+        let empty_snap = Arc::new(WindowSnapshot::new(Vec::new()));
+        let reg = registry.clone();
+        let pins = pin_registry.clone();
+        let cfg = settings.clone();
+        let svc = services.clone();
+        let mut weak_view = None;
+
+        match cx.open_window(options, |window, cx| {
+            if let Ok(handle) = HasWindowHandle::window_handle(window) {
+                raw_handle = Some(handle.as_raw());
+            }
+            let view = cx.new(|cx| {
+                let mut v = CaptureOverlayView::new(
+                    display,
+                    PhysicalSize::new(1, 1),
+                    placeholder,
+                    empty_snap,
+                    svc,
+                    reg,
+                    pins,
+                    cfg,
+                    window,
+                    cx,
+                );
+                v.clear_session_resources(window, cx);
+                v
+            });
+            weak_view = Some(view.downgrade());
+            view
+        }) {
+            Ok(handle) => {
+                registry.register_prewarmed(
+                    display_id,
+                    display_bounds,
+                    handle.into(),
+                    weak_view,
+                    raw_handle,
+                );
+                tracing::debug!(display_id, "prewarmed hidden primary overlay window");
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "skipped overlay prewarm");
+            }
+        }
+    });
+
+    if let Some(raw) = raw_handle {
+        let _ = services.overlay.hide_window(raw);
+    }
 }
 
 /// Removes stale `captr-recording-*` and `captr-trimmed-*` temp files older

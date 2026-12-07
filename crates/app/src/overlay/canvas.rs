@@ -43,6 +43,101 @@ pub fn build_render_image(rgba: &[u8], phys_size: PhysicalSize) -> Arc<RenderIma
     build_render_image_owned_bgra(rgba_to_bgra(rgba), phys_size)
 }
 
+/// Fast zero-clone streaming bilinear downsampler for tightly packed 4-channel
+/// (`RGBA8` or `BGRA8`) pixel buffers.
+///
+/// Reads directly from `src` without cloning the 60–80 MB 5K/6K source buffer,
+/// precomputes horizontal fixed-point weights once per image, and optionally
+/// swaps R/B channels on the fly so RGBA→BGRA conversion happens in the same pass.
+#[must_use]
+fn downsample_4ch_bilinear(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    swap_rb: bool,
+) -> Vec<u8> {
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let expected = sw.saturating_mul(sh).saturating_mul(4);
+    if dw == 0 || dh == 0 || sw == 0 || sh == 0 || src.len() < expected {
+        return Vec::new();
+    }
+
+    let src_row_bytes = sw * 4;
+    let mut dst = vec![0_u8; dw * dh * 4];
+
+    // Precompute horizontal source pixel indices and 8-bit fractional weights (0..=256).
+    let scale_x = sw as f64 / dw as f64;
+    let mut x_lut: Vec<(usize, usize, u32)> = Vec::with_capacity(dw);
+    for dx in 0..dw {
+        let sx_f = ((dx as f64 + 0.5) * scale_x - 0.5).clamp(0.0, (sw - 1) as f64);
+        let x0 = sx_f.floor() as usize;
+        let x1 = (x0 + 1).min(sw - 1);
+        let fx = ((sx_f - x0 as f64) * 256.0).round() as u32;
+        x_lut.push((x0 * 4, x1 * 4, fx));
+    }
+
+    let scale_y = sh as f64 / dh as f64;
+    let (c0_out, c2_out) = if swap_rb { (2, 0) } else { (0, 2) };
+
+    for dy in 0..dh {
+        let sy_f = ((dy as f64 + 0.5) * scale_y - 0.5).clamp(0.0, (sh - 1) as f64);
+        let y0 = sy_f.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let fy = ((sy_f - y0 as f64) * 256.0).round() as u32;
+        let inv_fy = 256 - fy;
+
+        let row0 = &src[y0 * src_row_bytes..(y0 + 1) * src_row_bytes];
+        let row1 = &src[y1 * src_row_bytes..(y1 + 1) * src_row_bytes];
+        let dst_row = &mut dst[dy * dw * 4..(dy + 1) * dw * 4];
+
+        for (dx, &(x0_off, x1_off, fx)) in x_lut.iter().enumerate() {
+            let inv_fx = 256 - fx;
+            let w00 = inv_fx * inv_fy;
+            let w10 = fx * inv_fy;
+            let w01 = inv_fx * fy;
+            let w11 = fx * fy;
+
+            let out_off = dx * 4;
+            let ch0 = (u32::from(row0[x0_off]) * w00
+                + u32::from(row0[x1_off]) * w10
+                + u32::from(row1[x0_off]) * w01
+                + u32::from(row1[x1_off]) * w11
+                + 32_768)
+                >> 16;
+            let ch1 = (u32::from(row0[x0_off + 1]) * w00
+                + u32::from(row0[x1_off + 1]) * w10
+                + u32::from(row1[x0_off + 1]) * w01
+                + u32::from(row1[x1_off + 1]) * w11
+                + 32_768)
+                >> 16;
+            let ch2 = (u32::from(row0[x0_off + 2]) * w00
+                + u32::from(row0[x1_off + 2]) * w10
+                + u32::from(row1[x0_off + 2]) * w01
+                + u32::from(row1[x1_off + 2]) * w11
+                + 32_768)
+                >> 16;
+            let ch3 = (u32::from(row0[x0_off + 3]) * w00
+                + u32::from(row0[x1_off + 3]) * w10
+                + u32::from(row1[x0_off + 3]) * w01
+                + u32::from(row1[x1_off + 3]) * w11
+                + 32_768)
+                >> 16;
+
+            dst_row[out_off + c0_out] = ch0 as u8;
+            dst_row[out_off + 1] = ch1 as u8;
+            dst_row[out_off + c2_out] = ch2 as u8;
+            dst_row[out_off + 3] = ch3 as u8;
+        }
+    }
+
+    dst
+}
+
 /// Like [`build_render_image`], but proportionally downsamples the GPU display
 /// texture when either dimension exceeds `max_dim` so tall scroll captures or
 /// 5K/6K pins never exceed GPUI's Metal Texture Atlas page limit.
@@ -62,11 +157,9 @@ pub fn build_render_image_bounded(
     let scale = (f64::from(limit) / f64::from(phys_size.width.max(phys_size.height))).min(1.0);
     let dst_w = ((f64::from(phys_size.width) * scale).round() as u32).clamp(1, limit);
     let dst_h = ((f64::from(phys_size.height) * scale).round() as u32).clamp(1, limit);
-    if let Some(src) = RgbaImage::from_raw(phys_size.width, phys_size.height, rgba.to_vec()) {
-        let resized =
-            image::imageops::resize(&src, dst_w, dst_h, image::imageops::FilterType::Triangle);
-        let raw = resized.into_raw();
-        return build_render_image(&raw, PhysicalSize::new(dst_w, dst_h));
+    let bgra = downsample_4ch_bilinear(rgba, phys_size.width, phys_size.height, dst_w, dst_h, true);
+    if !bgra.is_empty() {
+        return build_render_image_owned_bgra(bgra, PhysicalSize::new(dst_w, dst_h));
     }
     build_render_image(rgba, phys_size)
 }
@@ -88,11 +181,13 @@ pub fn build_render_image_bounded_bgra(
     let scale = (f64::from(limit) / f64::from(phys_size.width.max(phys_size.height))).min(1.0);
     let dst_w = ((f64::from(phys_size.width) * scale).round() as u32).clamp(1, limit);
     let dst_h = ((f64::from(phys_size.height) * scale).round() as u32).clamp(1, limit);
-    let src = RgbaImage::from_raw(phys_size.width, phys_size.height, bgra.to_vec())?;
     let resized =
-        image::imageops::resize(&src, dst_w, dst_h, image::imageops::FilterType::Triangle);
+        downsample_4ch_bilinear(bgra, phys_size.width, phys_size.height, dst_w, dst_h, false);
+    if resized.is_empty() {
+        return None;
+    }
     Some(build_render_image_owned_bgra(
-        resized.into_raw(),
+        resized,
         PhysicalSize::new(dst_w, dst_h),
     ))
 }
