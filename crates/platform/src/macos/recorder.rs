@@ -18,7 +18,8 @@ use block2::RcBlock;
 use captr_core::coords::PhysicalSize;
 use captr_core::image::swap_red_blue_in_place;
 use captr_core::recording::{
-    RecordingFormat, VideoCodec, compute_gif_delta_patch, even_physical_dimensions,
+    RecordingFormat, VideoCodec, compute_gif_delta_patch, compute_gif_output_size,
+    even_physical_dimensions,
 };
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -45,7 +46,23 @@ use crate::traits::{
     ScreenRecorder,
 };
 
-const MAX_GIF_WIDTH: u32 = 960;
+/// Maximum output width (in pixels) for animated GIF recordings.
+///
+/// Paired with [`compute_gif_output_size`], small/medium Retina captures stay
+/// at 1:1 native physical resolution, larger Retina windows snap to an exact
+/// 2:1 integer downscale, and full-screen captures cap at 1600px wide.
+const MAX_GIF_WIDTH: u32 = 1600;
+
+/// NeuQuant quantization speed (`1` = best quality, 100% pixel sampling) for
+/// the initial full-frame GIF keyframe.
+const GIF_KEYFRAME_QUANT_SPEED: i32 = 1;
+
+/// NeuQuant quantization speed (`3` = 33% pixel sampling) for incremental
+/// dirty-rect GIF delta patches — crisp text & UI colors while staying fast.
+const GIF_DELTA_QUANT_SPEED: i32 = 3;
+
+/// Per-channel delta threshold for skipping visually identical GIF pixels.
+const GIF_DELTA_THRESHOLD: u8 = 2;
 
 struct RecordingDelegateIvars {
     finished_tx: Mutex<Option<mpsc::Sender<Result<(), String>>>>,
@@ -118,6 +135,15 @@ impl MacScreenRecorder {
 
 impl ScreenRecorder for MacScreenRecorder {
     fn start_recording(
+        &self,
+        request: RecordingRequest,
+    ) -> Result<Box<dyn ActiveRecording>, PlatformError> {
+        objc2::rc::autoreleasepool(|_| self.start_recording_inner(request))
+    }
+}
+
+impl MacScreenRecorder {
+    fn start_recording_inner(
         &self,
         request: RecordingRequest,
     ) -> Result<Box<dyn ActiveRecording>, PlatformError> {
@@ -386,21 +412,15 @@ fn start_gif_recording(
     let frame_interval = Duration::from_millis(1000 / u64::from(fps));
     let output_path = request.output_path.clone();
 
-    // Compute GIF output dimensions (capped at 960px width) and offload
-    // downscaling + FPS throttling + cursor compositing directly to SCStream's
-    // Apple Silicon GPU pipeline (zero CPU Lanczos scaling).
-    let (out_w, out_h) = if request.phys_rect.width > MAX_GIF_WIDTH {
-        let ratio = f64::from(MAX_GIF_WIDTH) / f64::from(request.phys_rect.width);
-        let h = (f64::from(request.phys_rect.height) * ratio)
-            .round()
-            .max(16.0) as u32;
-        (MAX_GIF_WIDTH, h)
-    } else {
-        (
-            request.phys_rect.width.max(16),
-            request.phys_rect.height.max(16),
-        )
-    };
+    // Compute crisp Retina-aware GIF dimensions (up to 1600px wide, snapping
+    // oversized 2x Retina windows to an exact 2:1 integer downscale) and
+    // offload scaling + FPS throttling + cursor compositing to SCStream's GPU.
+    let out_size = compute_gif_output_size(
+        PhysicalSize::new(request.phys_rect.width, request.phys_rect.height),
+        scale_factor,
+        MAX_GIF_WIDTH,
+    );
+    let (out_w, out_h) = (out_size.width, out_size.height);
 
     let stream = MacRegionStream::start_configured(
         display,
@@ -448,7 +468,13 @@ fn start_gif_recording(
 
                 let now = Instant::now();
                 let next_frame = if let Some(ref prev) = prev_full_rgba {
-                    match compute_gif_delta_patch(prev, &raw.rgba, out_w, out_h, 4) {
+                    match compute_gif_delta_patch(
+                        prev,
+                        &raw.rgba,
+                        out_w,
+                        out_h,
+                        GIF_DELTA_THRESHOLD,
+                    ) {
                         None => {
                             // Visually identical frame: skip writing and let
                             // `pending`'s elapsed time continue accumulating.
@@ -459,7 +485,7 @@ fn start_gif_recording(
                                 patch.width,
                                 patch.height,
                                 &mut patch.rgba,
-                                10,
+                                GIF_DELTA_QUANT_SPEED,
                             );
                             f.left = patch.left;
                             f.top = patch.top;
@@ -473,7 +499,7 @@ fn start_gif_recording(
                         out_w as u16,
                         out_h as u16,
                         &mut first_rgba,
-                        10,
+                        GIF_KEYFRAME_QUANT_SPEED,
                     );
                     f.dispose = gif::DisposalMethod::Keep;
                     f
@@ -667,6 +693,17 @@ fn decode_mp4_preview_stream(
     max_frames: usize,
     on_frame: &mut dyn FnMut(PreviewFrame) -> bool,
 ) -> Result<u64, PlatformError> {
+    objc2::rc::autoreleasepool(|_| {
+        decode_mp4_preview_stream_inner(path, max_width, max_frames, on_frame)
+    })
+}
+
+fn decode_mp4_preview_stream_inner(
+    path: &Path,
+    max_width: u32,
+    max_frames: usize,
+    on_frame: &mut dyn FnMut(PreviewFrame) -> bool,
+) -> Result<u64, PlatformError> {
     let ns_path = NSString::from_str(&path.to_string_lossy());
     let url = NSURL::fileURLWithPath(&ns_path);
     let max_dim = f64::from(max_width.max(320));
@@ -713,27 +750,31 @@ fn decode_mp4_preview_stream(
                 flags: CMTimeFlags::Valid,
                 epoch: 0,
             };
-            #[allow(deprecated)]
-            let cg_res =
-                generator.copyCGImageAtTime_actualTime_error(req_time, std::ptr::null_mut());
-            let Ok(cg_img) = cg_res else {
-                continue;
-            };
-            let w = CGImage::width(Some(&cg_img)) as u32;
-            let h = CGImage::height(Some(&cg_img)) as u32;
-            if w == 0 || h == 0 {
-                continue;
-            }
-            let phys = PhysicalSize::new(w, h);
-            if let Ok((mut pixels, _)) = cg_image_to_bgra(&cg_img, phys) {
-                swap_red_blue_in_place(&mut pixels);
-                if !on_frame(PreviewFrame {
-                    size: phys,
-                    rgba: pixels,
-                    delay_ms,
-                }) {
-                    break;
+            let keep_going = objc2::rc::autoreleasepool(|_| {
+                #[allow(deprecated)]
+                let cg_res =
+                    generator.copyCGImageAtTime_actualTime_error(req_time, std::ptr::null_mut());
+                let Ok(cg_img) = cg_res else {
+                    return true;
+                };
+                let w = CGImage::width(Some(&cg_img)) as u32;
+                let h = CGImage::height(Some(&cg_img)) as u32;
+                if w == 0 || h == 0 {
+                    return true;
                 }
+                let phys = PhysicalSize::new(w, h);
+                if let Ok((mut pixels, _)) = cg_image_to_bgra(&cg_img, phys) {
+                    swap_red_blue_in_place(&mut pixels);
+                    return on_frame(PreviewFrame {
+                        size: phys,
+                        rgba: pixels,
+                        delay_ms,
+                    });
+                }
+                true
+            });
+            if !keep_going {
+                break;
             }
         }
         Ok((duration_secs * 1_000.0).round().max(1.0) as u64)
@@ -768,6 +809,15 @@ pub fn trim_recording(
 }
 
 fn trim_mp4(
+    src_path: &Path,
+    dst_path: &Path,
+    start_ms: u64,
+    end_ms: u64,
+) -> Result<(), PlatformError> {
+    objc2::rc::autoreleasepool(|_| trim_mp4_inner(src_path, dst_path, start_ms, end_ms))
+}
+
+fn trim_mp4_inner(
     src_path: &Path,
     dst_path: &Path,
     start_ms: u64,
@@ -962,8 +1012,12 @@ fn trim_gif(
                     PlatformError::Backend(format!("failed to write trimmed GIF: {e}"))
                 })?;
             }
-            let mut gframe =
-                gif::Frame::from_rgba_speed(patch.width, patch.height, &mut patch.rgba, 10);
+            let mut gframe = gif::Frame::from_rgba_speed(
+                patch.width,
+                patch.height,
+                &mut patch.rgba,
+                GIF_DELTA_QUANT_SPEED,
+            );
             gframe.left = patch.left;
             gframe.top = patch.top;
             gframe.delay = delay_cs;
@@ -972,7 +1026,7 @@ fn trim_gif(
             prev_full = Some(rgba);
         } else {
             let snapshot = rgba.clone();
-            let mut gframe = gif::Frame::from_rgba_speed(w, h, &mut rgba, 10);
+            let mut gframe = gif::Frame::from_rgba_speed(w, h, &mut rgba, GIF_KEYFRAME_QUANT_SPEED);
             gframe.delay = delay_cs;
             gframe.dispose = gif::DisposalMethod::Keep;
             pending = Some(gframe);

@@ -167,6 +167,47 @@ pub fn default_recording_filename(format: RecordingFormat, unix_secs: u64) -> St
     format!("Captr-Recording-{unix_secs}.{}", format.extension())
 }
 
+/// Computes crisp, Retina-aware output dimensions for an animated GIF.
+///
+/// - When `phys_size.width <= max_width`, preserves 1:1 native physical
+///   resolution (zero downscaling blur).
+/// - On HiDPI / Retina displays (`scale_factor >= 1.5`) where `phys_size.width`
+///   exceeds `max_width`, prefers an exact `1×` logical downscale (e.g. crisp
+///   2:1 integer box-filter instead of soft fractional bilinear scaling) when
+///   the logical width fits within `max_width`.
+/// - Otherwise scales proportionally to fit `max_width`.
+#[must_use]
+pub fn compute_gif_output_size(
+    phys_size: PhysicalSize,
+    scale_factor: f64,
+    max_width: u32,
+) -> PhysicalSize {
+    let min_dim = 16u32;
+    let w = phys_size.width.max(min_dim);
+    let h = phys_size.height.max(min_dim);
+    let cap = max_width.max(min_dim);
+
+    if w <= cap {
+        return PhysicalSize::new(w, h);
+    }
+
+    if scale_factor.is_finite() && scale_factor >= 1.5 {
+        let logical_w = (f64::from(w) / scale_factor)
+            .round()
+            .max(f64::from(min_dim)) as u32;
+        if logical_w <= cap {
+            let logical_h = (f64::from(h) / scale_factor)
+                .round()
+                .max(f64::from(min_dim)) as u32;
+            return PhysicalSize::new(logical_w, logical_h);
+        }
+    }
+
+    let ratio = f64::from(cap) / f64::from(w);
+    let out_h = (f64::from(h) * ratio).round().max(f64::from(min_dim)) as u32;
+    PhysicalSize::new(cap, out_h)
+}
+
 /// Minimal changed sub-rectangle between two consecutive GIF RGBA8 frames.
 ///
 /// Unchanged pixels inside the sub-rectangle have their alpha channel set to
@@ -410,6 +451,30 @@ mod tests {
         // Top-left pixel (2,3) is changed -> opaque; (3,3) is unchanged -> transparent.
         assert_eq!(patch.rgba[3], 255);
         assert_eq!(patch.rgba[7], 0);
+    }
+
+    #[test]
+    fn gif_output_size_preserves_retina_or_uses_clean_integer_downscale() {
+        // Small/medium Retina capture stays 1:1 native physical resolution.
+        assert_eq!(
+            compute_gif_output_size(PhysicalSize::new(1400, 900), 2.0, 1600),
+            PhysicalSize::new(1400, 900)
+        );
+        // Large 2x Retina window (1200x800 pt = 2400x1600 px) snaps to exact 2:1 (1200x800).
+        assert_eq!(
+            compute_gif_output_size(PhysicalSize::new(2400, 1600), 2.0, 1600),
+            PhysicalSize::new(1200, 800)
+        );
+        // Full 16-inch Retina display (3456x2234) exceeds 1600 logical -> caps at 1600 wide.
+        assert_eq!(
+            compute_gif_output_size(PhysicalSize::new(3456, 2234), 2.0, 1600),
+            PhysicalSize::new(1600, 1034)
+        );
+        // 1x non-Retina 1080p caps proportionally at 1600x900.
+        assert_eq!(
+            compute_gif_output_size(PhysicalSize::new(1920, 1080), 1.0, 1600),
+            PhysicalSize::new(1600, 900)
+        );
     }
 
     #[test]
