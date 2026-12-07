@@ -359,11 +359,17 @@ impl RecordingPreviewView {
                     }
                 });
                 drop(prog_tx);
+                if cancel_bg.load(Ordering::Acquire) {
+                    let _ = std::fs::remove_file(&dst_bg);
+                    return;
+                }
                 let payload = match res {
                     Ok(bytes) => Ok((dst_bg, bytes)),
                     Err(err) => Err(err.to_string()),
                 };
-                let _ = done_tx.send_blocking(payload);
+                if done_tx.send_blocking(payload).is_err() {
+                    let _ = std::fs::remove_file(&dst);
+                }
             })
             .detach();
 
@@ -393,44 +399,50 @@ impl RecordingPreviewView {
             let Ok(result) = done_rx.recv().await else {
                 return;
             };
+            let fallback_cleanup = result.as_ref().ok().map(|(p, _)| p.clone());
 
-            let pending_action = weak
-                .update(cx, |preview, cx| {
-                    let is_current = matches!(
-                        &preview.prebaked_gif,
-                        PrebakedGifState::Running { seq: cur_seq, .. } if *cur_seq == seq
-                    );
-                    if !is_current {
-                        if let Ok((stale_path, _)) = &result {
-                            let _ = std::fs::remove_file(stale_path);
-                        }
-                        return None;
+            let update_res = weak.update(cx, |preview, cx| {
+                let is_current = matches!(
+                    &preview.prebaked_gif,
+                    PrebakedGifState::Running { seq: cur_seq, .. } if *cur_seq == seq
+                );
+                if !is_current {
+                    if let Ok((stale_path, _)) = &result {
+                        let _ = std::fs::remove_file(stale_path);
                     }
-                    match result {
-                        Ok((path, file_size_bytes)) => {
-                            preview.prebaked_gif = PrebakedGifState::Ready {
-                                range,
-                                path: path.clone(),
-                                file_size_bytes,
-                            };
-                            cx.notify();
-                            preview
-                                .pending_gif_action
-                                .take()
-                                .map(|action| (action, path))
-                        }
-                        Err(message) => {
-                            preview.exporting = false;
-                            preview.pending_gif_action = None;
-                            preview.status_note = Some(message);
-                            preview.prebaked_gif = PrebakedGifState::Failed;
-                            cx.notify();
-                            None
-                        }
+                    return None;
+                }
+                match result {
+                    Ok((path, file_size_bytes)) => {
+                        preview.prebaked_gif = PrebakedGifState::Ready {
+                            range,
+                            path: path.clone(),
+                            file_size_bytes,
+                        };
+                        cx.notify();
+                        preview
+                            .pending_gif_action
+                            .take()
+                            .map(|action| (action, path))
                     }
-                })
-                .ok()
-                .flatten();
+                    Err(message) => {
+                        preview.exporting = false;
+                        preview.pending_gif_action = None;
+                        preview.status_note = Some(message);
+                        preview.prebaked_gif = PrebakedGifState::Failed;
+                        cx.notify();
+                        None
+                    }
+                }
+            });
+
+            if update_res.is_err()
+                && let Some(orphan_path) = fallback_cleanup
+            {
+                let _ = std::fs::remove_file(orphan_path);
+                return;
+            }
+            let pending_action = update_res.ok().flatten();
 
             if let Some((action, gif_path)) = pending_action {
                 match action {
