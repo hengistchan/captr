@@ -345,19 +345,13 @@ fn parse_scutil_proxy(text: &str) -> Option<String> {
         }
     }
 
-    if https_en
-        && let (Some(h), Some(p)) = (https_host, https_port)
-    {
+    if https_en && let (Some(h), Some(p)) = (https_host, https_port) {
         return Some(format!("http://{h}:{p}"));
     }
-    if http_en
-        && let (Some(h), Some(p)) = (http_host, http_port)
-    {
+    if http_en && let (Some(h), Some(p)) = (http_host, http_port) {
         return Some(format!("http://{h}:{p}"));
     }
-    if socks_en
-        && let (Some(h), Some(p)) = (socks_host, socks_port)
-    {
+    if socks_en && let (Some(h), Some(p)) = (socks_host, socks_port) {
         return Some(format!("socks5h://{h}:{p}"));
     }
     None
