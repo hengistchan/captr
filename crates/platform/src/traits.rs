@@ -532,3 +532,32 @@ pub trait NativeVideoPlayer {
     /// Stops playback and detaches the native subview/layer from the host window.
     fn detach(&self);
 }
+
+/// Configuration for spawning a pure native floating Smart Pin window
+/// (`NSPanel` + `CALayer` on macOS, bypassing GPUI Metal swapchain overhead).
+pub struct NativePinConfig {
+    /// Unique identifier allocated by the app's pin registry.
+    pub pin_id: u64,
+    /// Lossless RGBA8 pixel buffer of the pinned image.
+    pub rgba: Arc<Vec<u8>>,
+    /// Physical pixel dimensions of `rgba`.
+    pub phys_size: PhysicalSize,
+    /// Initial global top-left logical screen rectangle for the floating pin.
+    pub global_bounds: LogicalRect,
+    /// Active UI language for native context-menu labels.
+    pub lang: ResolvedLanguage,
+    /// Default directory used when saving the pinned image via `⌘S`.
+    pub save_directory: PathBuf,
+    /// Clipboard provider for `⌘C` image copy and OCR text copy.
+    pub clipboard: Arc<dyn ClipboardProvider>,
+    /// Offline OCR engine for `O` / context-menu text extraction.
+    pub ocr: Arc<dyn OcrEngine>,
+    /// Callback invoked on the main thread when the user closes the native pin.
+    pub on_close: Arc<dyn Fn(u64) + Send + Sync>,
+}
+
+/// Live handle to a pure native floating Smart Pin window.
+pub trait NativePinWindow: Send {
+    /// Closes the native pin window and releases its backing image immediately.
+    fn close(&self);
+}

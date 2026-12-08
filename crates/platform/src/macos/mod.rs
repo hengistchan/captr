@@ -17,6 +17,7 @@ pub mod login_item;
 pub mod ocr;
 pub mod overlay;
 pub mod permissions;
+pub mod pin;
 pub mod player;
 pub mod recorder;
 pub mod stream;

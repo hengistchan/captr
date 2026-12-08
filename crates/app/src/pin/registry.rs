@@ -1,20 +1,27 @@
-//! Registry of active floating Smart Pin windows.
+//! Registry of active floating Smart Pin windows (both pure native
+//! `NSPanel` + `CALayer` pins on macOS and GPUI `SmartPinView` fallback pins).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use captr_platform::WindowOverlayExt;
+use captr_platform::{NativePinWindow, WindowOverlayExt};
 use gpui_kit::{AnyWindowHandle, App, WeakEntity};
 use raw_window_handle::RawWindowHandle;
 
 use super::SmartPinView;
 
-#[derive(Clone)]
+enum PinBackendEntry {
+    Native(Box<dyn NativePinWindow>),
+    Gpui {
+        window: AnyWindowHandle,
+        _view: WeakEntity<SmartPinView>,
+        raw: Option<RawWindowHandle>,
+    },
+}
+
 struct RegisteredPin {
     id: u64,
-    window: AnyWindowHandle,
-    _view: WeakEntity<SmartPinView>,
-    raw: Option<RawWindowHandle>,
+    backend: PinBackendEntry,
 }
 
 /// Shared registry of all currently open Smart Pin windows.
@@ -31,7 +38,7 @@ impl PinWindowRegistry {
         self.next_id.fetch_add(1, Ordering::AcqRel) + 1
     }
 
-    /// Registers a live Smart Pin window and its view entity.
+    /// Registers a live GPUI Smart Pin window and its view entity.
     pub fn register(
         &self,
         id: u64,
@@ -42,9 +49,21 @@ impl PinWindowRegistry {
         if let Ok(mut list) = self.entries.lock() {
             list.push(RegisteredPin {
                 id,
-                window,
-                _view: view,
-                raw,
+                backend: PinBackendEntry::Gpui {
+                    window,
+                    _view: view,
+                    raw,
+                },
+            });
+        }
+    }
+
+    /// Registers a live pure native Smart Pin window (`NSPanel` + `CALayer`).
+    pub fn register_native(&self, id: u64, handle: Box<dyn NativePinWindow>) {
+        if let Ok(mut list) = self.entries.lock() {
+            list.push(RegisteredPin {
+                id,
+                backend: PinBackendEntry::Native(handle),
             });
         }
     }
@@ -73,15 +92,22 @@ impl PinWindowRegistry {
         };
 
         if let Some(entry) = removed {
-            if let Some(raw) = entry.raw {
-                let _ = overlay_ext.dismiss_window(raw);
-            }
-            let _ = entry.window.update(cx, |root, window, cx| {
-                if let Ok(pin) = root.downcast::<SmartPinView>() {
-                    pin.update(cx, |view, _| view.evict_gpu_images(window));
+            match entry.backend {
+                PinBackendEntry::Native(handle) => {
+                    handle.close();
                 }
-                window.remove_window();
-            });
+                PinBackendEntry::Gpui { window, raw, .. } => {
+                    if let Some(raw) = raw {
+                        let _ = overlay_ext.dismiss_window(raw);
+                    }
+                    let _ = window.update(cx, |root, window, cx| {
+                        if let Ok(pin) = root.downcast::<SmartPinView>() {
+                            pin.update(cx, |view, _| view.evict_gpu_images(window));
+                        }
+                        window.remove_window();
+                    });
+                }
+            }
         }
     }
 }

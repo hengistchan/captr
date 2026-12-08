@@ -54,7 +54,7 @@ use gpui_kit::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use self::canvas::{
-    MAX_GPU_ATLAS_DIM, build_loupe_render_image, build_render_image_bounded,
+    build_loupe_render_image,
     build_render_image_owned_bgra, pack_rgba, paint_annotations, paint_dimmed_mask_and_guides,
     paint_ocr_layer, paint_selected_annotation_overlay, paint_spotlight_cutouts,
 };
@@ -1335,17 +1335,15 @@ impl CaptureOverlayView {
                         scale_factor,
                         &annotations,
                     );
-                    let render_image =
-                        build_render_image_bounded(&cropped.rgba, cropped.size, MAX_GPU_ATLAS_DIM);
-                    Some((cropped.rgba, cropped.size, render_image))
+                    Some((cropped.rgba, cropped.size))
                 })
                 .await;
 
-            if let Some((rgba, phys_size, render_image)) = prepared {
+            if let Some((rgba, phys_size)) = prepared {
                 spawn_smart_pin(
                     rgba,
                     phys_size,
-                    render_image,
+                    None,
                     display_id,
                     global_bounds,
                     services,

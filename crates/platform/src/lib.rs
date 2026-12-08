@@ -25,7 +25,7 @@ pub use services::{
 pub use traits::{
     ActiveRecording, CapturedFrame, ClipboardProvider, GlobalHotkeyManager, HotkeySpec,
     ImageFilterBackend, InputActivityEvent, InputActivityMonitor, InputMonitorGuard,
-    LaunchAtLoginProvider, NativeVideoPlayer, OcrBlock, OcrEngine, OverlayWindowMode,
+    LaunchAtLoginProvider, NativePinConfig, NativePinWindow, NativeVideoPlayer, OcrBlock, OcrEngine, OverlayWindowMode,
     PermissionChecker, PermissionStatus, PreviewFrame, RecordingRequest, RegionFrameStream,
     ScreenCapturer, ScreenRecorder, TextRasterizer, TrayAction, TrayManager, UiElementDetector,
     WindowDetector, WindowOverlayExt,
@@ -57,6 +57,22 @@ pub fn startup_hotkey_failed() -> bool {
     #[cfg(not(target_os = "macos"))]
     {
         false
+    }
+}
+
+/// Spawns a pure native floating Smart Pin window (`NSPanel` + `CALayer` on
+/// macOS), avoiding per-pin GPUI Metal swapchain and atlas memory overhead.
+pub fn spawn_native_pin_window(
+    config: NativePinConfig,
+) -> Result<Box<dyn NativePinWindow>, PlatformError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::pin::spawn_native_pin_window(config)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = config;
+        Err(PlatformError::Unimplemented("native smart pin"))
     }
 }
 

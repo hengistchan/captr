@@ -20,7 +20,6 @@ use gpui_kit::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::i18n::strings;
-use crate::overlay::canvas::{MAX_GPU_ATLAS_DIM, build_render_image_bounded};
 use crate::overlay::default_save_path;
 use crate::pin::registry::PinWindowRegistry;
 use crate::pin::spawn_smart_pin;
@@ -337,12 +336,10 @@ impl ScrollHudView {
                         .ok()
                         .and_then(|mut g| g.take())
                         .map(ScrollStitcher::into_image)?;
-                    let render_image =
-                        build_render_image_bounded(&image.rgba, image.size, MAX_GPU_ATLAS_DIM);
-                    Some((image, render_image))
+                    Some(image)
                 })
                 .await;
-            let Some((image, render_image)) = prepared else {
+            let Some(image) = prepared else {
                 return;
             };
             let logical_w = f64::from(image.size.width) / scale;
@@ -361,7 +358,7 @@ impl ScrollHudView {
             spawn_smart_pin(
                 image.rgba,
                 image.size,
-                render_image,
+                None,
                 display_id,
                 bounds,
                 services,

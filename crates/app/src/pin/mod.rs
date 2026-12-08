@@ -1063,7 +1063,7 @@ fn pin_icon_btn(
 pub fn spawn_smart_pin(
     rgba: Vec<u8>,
     phys_size: PhysicalSize,
-    render_image: Arc<RenderImage>,
+    render_image: Option<Arc<RenderImage>>,
     display_id: u32,
     global_bounds: LogicalRect,
     services: PlatformServices,
@@ -1074,6 +1074,47 @@ pub fn spawn_smart_pin(
     let base_size = LogicalSize::new(global_bounds.width, global_bounds.height);
     let pin_id = pin_registry.allocate_id();
     let rgba = Arc::new(rgba);
+
+    // Prefer pure native `NSPanel` + `CALayer` Smart Pin on macOS so each pin
+    // consumes only ~4–6 MiB instead of a full GPUI Metal window (~20 MiB).
+    let save_directory = crate::settings::SharedSettings::load_default().save_directory();
+    let reg_on_close = pin_registry.clone();
+    let native_config = captr_platform::NativePinConfig {
+        pin_id,
+        rgba: Arc::clone(&rgba),
+        phys_size,
+        global_bounds,
+        lang,
+        save_directory,
+        clipboard: Arc::clone(&services.clipboard),
+        ocr: Arc::clone(&services.ocr),
+        on_close: Arc::new(move |closed_id| {
+            reg_on_close.unregister(closed_id);
+        }),
+    };
+    // Invoke outside `cx.update` so AppKit window ordering never collides with GPUI's `App` borrow.
+    let native_res = captr_platform::spawn_native_pin_window(native_config);
+    match native_res {
+        Ok(handle) => {
+            pin_registry.register_native(pin_id, handle);
+            return;
+        }
+        Err(captr_platform::PlatformError::Unimplemented(_)) => {}
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "native Smart Pin unavailable; falling back to GPUI SmartPinView"
+            );
+        }
+    }
+
+    let render_image = render_image.unwrap_or_else(|| {
+        crate::overlay::canvas::build_render_image_bounded(
+            &rgba,
+            phys_size,
+            crate::overlay::canvas::MAX_GPU_ATLAS_DIM,
+        )
+    });
     let mut raw_handle = None;
 
     let options = WindowOptions {
