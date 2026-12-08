@@ -102,7 +102,78 @@ struct ClickRipple {
 }
 
 const RIPPLE_DURATION_MS: u128 = 420;
-const KEYSTROKE_DURATION_MS: u128 = 1_450;
+const KEYSTROKE_DURATION_MS: u128 = 1_800;
+const KEYSTROKE_FADE_MS: f32 = 550.0;
+const KEYSTROKE_PILL_MAX_ABS_W: f32 = 560.0;
+const KEYSTROKE_PILL_REGION_RATIO: f32 = 0.80;
+const KEYSTROKE_PILL_MIN_W: f32 = 120.0;
+const KEYSTROKE_PILL_PAD_X: f32 = 14.0;
+const KEYSTROKE_PILL_GAP: f32 = 8.0;
+const MAX_KEYSTROKE_HISTORY: usize = 48;
+
+/// Computes the maximum logical width of the keystroke HUD pill:
+/// bounded by both 80% of the recording region width and a fixed absolute cap.
+fn max_keystroke_pill_width(region_width: f32) -> f32 {
+    let regional_cap = (region_width * KEYSTROKE_PILL_REGION_RATIO).max(0.0);
+    if regional_cap <= KEYSTROKE_PILL_MIN_W {
+        regional_cap.max(40.0)
+    } else {
+        regional_cap.min(KEYSTROKE_PILL_MAX_ABS_W)
+    }
+}
+
+/// Conservative logical-pixel width estimate for one keystroke label at `text_sm` semibold.
+fn estimate_keystroke_width(label: &str) -> f32 {
+    let chars = label.chars().count() as f32;
+    (chars * 9.0 + 4.0).max(12.0)
+}
+
+/// Trims the oldest keystrokes from `entries` so the remaining sequence fits
+/// inside the pill's available inner width (never exceeding `MAX_KEYSTROKE_HISTORY`).
+fn trim_keystrokes_to_width(entries: &mut Vec<(String, Instant)>, region_width: f32) {
+    if entries.len() > MAX_KEYSTROKE_HISTORY {
+        let drain = entries.len() - MAX_KEYSTROKE_HISTORY;
+        entries.drain(..drain);
+    }
+    let available = (max_keystroke_pill_width(region_width) - KEYSTROKE_PILL_PAD_X * 2.0).max(24.0);
+    let mut used = 0.0_f32;
+    let mut keep_from = entries.len();
+    for (idx, (label, _)) in entries.iter().enumerate().rev() {
+        let item_w = estimate_keystroke_width(label);
+        let gap = if keep_from < entries.len() {
+            KEYSTROKE_PILL_GAP
+        } else {
+            0.0
+        };
+        if keep_from < entries.len() && used + gap + item_w > available {
+            break;
+        }
+        used += gap + item_w;
+        keep_from = idx;
+    }
+    if keep_from > 0 {
+        entries.drain(..keep_from);
+    }
+}
+
+/// Smoothly maps a keystroke's elapsed time to a `[0.0, 1.0]` opacity factor.
+fn keystroke_opacity(elapsed_ms: f32, reduced_motion: bool) -> f32 {
+    let total = KEYSTROKE_DURATION_MS as f32;
+    if elapsed_ms >= total {
+        return 0.0;
+    }
+    if reduced_motion {
+        return 1.0;
+    }
+    let fade_start = total - KEYSTROKE_FADE_MS;
+    if elapsed_ms <= fade_start {
+        return 1.0;
+    }
+    let t = ((elapsed_ms - fade_start) / KEYSTROKE_FADE_MS).clamp(0.0, 1.0);
+    // Smooth quadratic ease-out fade to 0.
+    let inv = 1.0 - t;
+    inv * inv
+}
 
 /// Click-through transparent overlay aligned to the recording region that
 /// renders animated click highlight ripples and a floating Keystroke HUD pill.
@@ -165,10 +236,7 @@ impl RecordingEffectsView {
                             }
                             InputActivityEvent::KeyDown { label } => {
                                 view.keystrokes.push((label, now));
-                                if view.keystrokes.len() > 3 {
-                                    let drain = view.keystrokes.len() - 3;
-                                    view.keystrokes.drain(..drain);
-                                }
+                                trim_keystrokes_to_width(&mut view.keystrokes, view.region_size.0);
                             }
                         }
                         view.ensure_animation_loop(cx);
@@ -271,24 +339,69 @@ impl Render for RecordingEffectsView {
         }
 
         if !self.keystrokes.is_empty() {
+            let max_pill_w = max_keystroke_pill_width(self.region_size.0);
+            let available_w = (max_pill_w - KEYSTROKE_PILL_PAD_X * 2.0).max(24.0);
+
+            // Fade the entire frosted pill smoothly with the newest keystroke so
+            // it never pops out abruptly when the last key expires.
+            let newest_alpha = self
+                .keystrokes
+                .last()
+                .map_or(0.0, |(_, ts)| {
+                    let elapsed = now.duration_since(*ts).as_millis() as f32;
+                    keystroke_opacity(elapsed, reduced_motion)
+                })
+                .clamp(0.0, 1.0);
+
+            let bg_alpha = (newest_alpha * 0xE8 as f32).round() as u32;
+            let border_alpha = (newest_alpha * 0x2E as f32).round() as u32;
+            let pill_bg = 0x18181B00 | bg_alpha;
+            let pill_border = 0xFFFFFF00 | border_alpha;
+
+            // Compute total estimated width to apply a gentle left-edge fade when
+            // rapid typing fills the pill close to its width budget.
+            let total_est_w: f32 = self
+                .keystrokes
+                .iter()
+                .enumerate()
+                .map(|(i, (label, _))| {
+                    estimate_keystroke_width(label) + if i > 0 { KEYSTROKE_PILL_GAP } else { 0.0 }
+                })
+                .sum();
+            let near_capacity = self.keystrokes.len() >= 5 && total_est_w > available_w * 0.72;
+
             let mut pill = div()
-                .px(px(14.0))
+                .max_w(px(max_pill_w))
+                .overflow_hidden()
+                .px(px(KEYSTROKE_PILL_PAD_X))
                 .py(px(7.0))
                 .rounded(px(10.0))
-                .bg(rgba(0x18181BE8))
+                .bg(rgba(pill_bg))
                 .border_1()
-                .border_color(rgba(0xFFFFFF2E))
+                .border_color(rgba(pill_border))
                 .flex()
                 .items_center()
-                .gap(px(8.0));
+                .justify_end()
+                .gap(px(KEYSTROKE_PILL_GAP));
 
-            for (label, ts) in &self.keystrokes {
+            for (idx, (label, ts)) in self.keystrokes.iter().enumerate() {
                 let elapsed = now.duration_since(*ts).as_millis() as f32;
-                let fade_t = ((elapsed - 1_050.0) / 400.0).clamp(0.0, 1.0);
-                let ink_alpha = ((1.0 - fade_t) * 255.0) as u32;
+                let time_alpha = keystroke_opacity(elapsed, reduced_motion);
+                let edge_factor = if near_capacity {
+                    match idx {
+                        0 => 0.42,
+                        1 => 0.72,
+                        _ => 1.0,
+                    }
+                } else {
+                    1.0
+                };
+                let ink_alpha = ((time_alpha * edge_factor).clamp(0.0, 1.0) * 255.0).round() as u32;
                 let ink = 0xFAFAFA00 | ink_alpha;
                 pill = pill.child(
                     div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .text_sm()
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(rgba(ink))
@@ -681,7 +794,6 @@ impl Render for RecordingHudView {
                             .items_center()
                             .justify_center()
                             .rounded(px(metrics::CAPSULE_INNER_RADIUS))
-                            .cursor_pointer()
                             .hover(move |s| s.bg(rgba(theme.hover_bg)))
                             .active(move |s| s.bg(rgba(theme.press_bg)))
                             .tooltip(move |window, cx| Tooltip::new(t.rec_cancel).build(window, cx))
@@ -709,7 +821,6 @@ impl Render for RecordingHudView {
                             .gap(px(5.0))
                             .text_xs()
                             .text_color(rgba(0xFFFFFFFF))
-                            .cursor_pointer()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.stop_and_save(window, cx);
                             }))
@@ -925,5 +1036,44 @@ pub fn spawn_recording_hud(
                 make_key: true,
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keystroke_pill_width_respects_region_ratio_and_absolute_cap() {
+        assert!((max_keystroke_pill_width(1440.0) - KEYSTROKE_PILL_MAX_ABS_W).abs() < f32::EPSILON);
+        assert!((max_keystroke_pill_width(500.0) - 400.0).abs() < f32::EPSILON);
+        assert!((max_keystroke_pill_width(100.0) - 80.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn trim_keystrokes_keeps_more_than_three_and_fits_width_budget() {
+        let now = Instant::now();
+        let mut keys: Vec<(String, Instant)> = (0..30).map(|i| (format!("K{i}"), now)).collect();
+        trim_keystrokes_to_width(&mut keys, 1280.0);
+        // Should retain significantly more than the old 3-key limit on a wide region.
+        assert!(keys.len() > 8);
+        assert_eq!(keys.last().map(|(s, _)| s.as_str()), Some("K29"));
+
+        // Narrower region trims to fewer keys while keeping the newest key.
+        let mut narrow_keys: Vec<(String, Instant)> =
+            (0..20).map(|i| (format!("⌘{i}"), now)).collect();
+        trim_keystrokes_to_width(&mut narrow_keys, 240.0);
+        assert!(narrow_keys.len() < keys.len());
+        assert_eq!(narrow_keys.last().map(|(s, _)| s.as_str()), Some("⌘19"));
+    }
+
+    #[test]
+    fn keystroke_opacity_fades_smoothly_to_zero() {
+        assert!((keystroke_opacity(0.0, false) - 1.0).abs() < f32::EPSILON);
+        assert!((keystroke_opacity(1_200.0, false) - 1.0).abs() < f32::EPSILON);
+        let mid = keystroke_opacity(1_525.0, false);
+        assert!(mid > 0.0 && mid < 1.0);
+        assert!((keystroke_opacity(1_800.0, false) - 0.0).abs() < f32::EPSILON);
+        assert!((keystroke_opacity(1_525.0, true) - 1.0).abs() < f32::EPSILON);
     }
 }

@@ -970,7 +970,6 @@ impl Render for SmartPinView {
                 .active(move |s| s.bg(rgba(theme.press_bg)))
                 .border_1()
                 .border_color(rgba(theme.hairline))
-                .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.menu_open = true;
@@ -1048,7 +1047,6 @@ fn pin_icon_btn(
         })
         .hover(move |s| s.bg(rgba(theme.hover_bg)))
         .active(move |s| s.bg(rgba(theme.press_bg)))
-        .cursor_pointer()
         .on_click(on_click)
         .child(svg().path(icon_path).size(px(14.0)).text_color(if active {
             rgba(theme.ink_strong)

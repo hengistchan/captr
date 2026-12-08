@@ -154,7 +154,6 @@ pub fn render_inline_toolbar(
             .gap(px(5.0))
             .text_color(rgba(theme.cta_ink))
             .text_xs()
-            .cursor_pointer()
             .on_hover(cx.listener(|this, hovered, _, cx| {
                 this.on_toolbar_btn_hover("action-copy", *hovered, cx);
             }))
@@ -475,7 +474,6 @@ pub fn render_inline_toolbar(
                     } else {
                         rgba(0x00000000)
                     })
-                    .cursor_pointer()
                     .hover(|s| s.bg(rgba(theme.hover_bg)))
                     .active(|s| s.bg(rgba(theme.press_bg)))
                     .on_click(cx.listener(move |this, _, _, cx| this.set_color(preset, cx)))
@@ -731,7 +729,6 @@ pub fn render_recording_setup_bar(
             .text_xs()
             .text_color(rgba(ink))
             .whitespace_nowrap()
-            .cursor_pointer()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |e, w, cx| on_click(e, w, cx))
             .child(label)
@@ -857,7 +854,6 @@ pub fn render_recording_setup_bar(
                 .items_center()
                 .justify_center()
                 .rounded(px(metrics::CAPSULE_INNER_RADIUS))
-                .cursor_pointer()
                 .hover(move |s| s.bg(rgba(theme.hover_bg)))
                 .active(move |s| s.bg(rgba(theme.press_bg)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -884,7 +880,6 @@ pub fn render_recording_setup_bar(
                 .text_xs()
                 .text_color(rgba(0xFFFFFFFF))
                 .whitespace_nowrap()
-                .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| this.start_recording_and_close(cx)))
                 .child(
@@ -1134,7 +1129,6 @@ fn size_dot_btn(
         .justify_center()
         .rounded(px(metrics::CAPSULE_INNER_RADIUS))
         .bg(bg)
-        .cursor_pointer()
         .hover(move |s| s.bg(rgba(theme.hover_bg)))
         .active(move |s| s.bg(rgba(theme.press_bg)))
         .on_hover(on_hover)
@@ -1186,7 +1180,6 @@ fn fill_mode_btn(
         .justify_center()
         .rounded(px(metrics::CAPSULE_INNER_RADIUS))
         .bg(bg)
-        .cursor_pointer()
         .hover(move |s| s.bg(rgba(theme.hover_bg)))
         .active(move |s| s.bg(rgba(theme.press_bg)))
         .on_hover(on_hover)
@@ -1232,7 +1225,6 @@ fn toolbar_numbered_btn(
         .justify_center()
         .rounded(px(metrics::CAPSULE_INNER_RADIUS))
         .bg(bg)
-        .cursor_pointer()
         .hover(move |s| s.bg(rgba(theme.hover_bg)))
         .active(move |s| s.bg(rgba(theme.press_bg)))
         .on_hover(on_hover)
@@ -1295,7 +1287,6 @@ fn toolbar_mosaic_btn(
         .justify_center()
         .rounded(px(metrics::CAPSULE_INNER_RADIUS))
         .bg(bg)
-        .cursor_pointer()
         .hover(move |s| s.bg(rgba(theme.hover_bg)))
         .active(move |s| s.bg(rgba(theme.press_bg)))
         .on_hover(on_hover)
@@ -1344,7 +1335,6 @@ fn toolbar_spotlight_btn(
         .justify_center()
         .rounded(px(metrics::CAPSULE_INNER_RADIUS))
         .bg(bg)
-        .cursor_pointer()
         .hover(move |s| s.bg(rgba(theme.hover_bg)))
         .active(move |s| s.bg(rgba(theme.press_bg)))
         .on_hover(on_hover)
@@ -1386,7 +1376,6 @@ fn toolbar_spotlight_dim_btn(
         .bg(bg)
         .text_color(fg)
         .text_xs()
-        .cursor_pointer()
         .hover(move |s| s.bg(rgba(theme.hover_bg)))
         .active(move |s| s.bg(rgba(theme.press_bg)))
         .on_hover(on_hover)
@@ -1435,7 +1424,6 @@ fn toolbar_icon_btn(
 
     if enabled {
         el = el
-            .cursor_pointer()
             .hover(move |s| s.bg(rgba(theme.hover_bg)))
             .active(move |s| s.bg(rgba(theme.press_bg)))
             .on_click(on_click);
@@ -1479,7 +1467,6 @@ fn toolbar_icon_label_btn(
         .active(move |s| s.bg(rgba(theme.press_bg)))
         .text_color(fg)
         .text_xs()
-        .cursor_pointer()
         .on_hover(on_hover)
         .on_click(on_click)
         .child(svg().path(icon_path).size(px(14.0)).text_color(fg))
@@ -1524,7 +1511,6 @@ fn toolbar_text_btn(
 
     if enabled {
         el = el
-            .cursor_pointer()
             .hover(move |s| s.bg(rgba(theme.hover_bg)))
             .active(move |s| s.bg(rgba(theme.press_bg)))
             .on_click(on_click);

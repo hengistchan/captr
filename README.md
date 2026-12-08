@@ -36,7 +36,7 @@ Press `⌘⇧R` (or pick **Record Screen** from the menu bar) to select any wind
 - **MP4 (H.264 / HEVC) at 30 / 60 FPS**: Uses macOS 15+ `ScreenCaptureKit` (`SCStream` + `SCRecordingOutput`) for zero-copy hardware Media Engine encoding. Switch between universal **H.264** and compact high-clarity **HEVC** right in the setup bar.
 - **Crisp, Compact GIFs at 10 / 15 FPS**: GPU-side hardware downscaling with cursor capture, frame-delta dirty-rectangle compression, and NeuQuant palette optimization keep GIFs sharp and lightweight.
 - **System Audio & Microphone**: Capture system audio (with automatic self-audio exclusion to prevent feedback loops) and toggle microphone input with progressive permission prompting.
-- **Presentation Overlays (Clicks & Keystrokes)**: Optional live animated click highlight ripples and floating Keystroke HUD pill recorded right into your MP4/GIF (honoring macOS Reduce Motion).
+- **Presentation Overlays (Clicks & Keystrokes)**: Optional live animated click highlight ripples and an adaptive-width floating Keystroke HUD pill (capped at 80% of the recording region / 560px with smooth fade-out) recorded right into your MP4/GIF (honoring macOS Reduce Motion).
 - **Floating Recording HUD, Timeline Trim & Instant Preview**: A minimal floating pill shows live elapsed time and Stop (`■`) outside your capture region (press `⌘⇧R` again anytime to stop globally). Stopping opens a native preview modal with instant streaming Frame 0 playback, interactive **In/Out timeline Trim handles** (lossless MP4 Passthrough + GIF frame trimming), **Open in Player**, **Save to Disk (`⌘S`)**, **Copy to Clipboard (`⌘C`)**, or **Discard (`Esc`)**.
 
 ### 🎯 Instant Multi-Monitor Capture & Smart Snap
@@ -98,7 +98,7 @@ A clean, bilingual (English / 简体中文, auto-following macOS locale) Prefere
 | **Capture Overlay** | Copy image (or selected OCR text) | `⌘C` / `Enter` |
 | **Capture Overlay** | Save PNG to default / custom folder | `⌘S` |
 | **Capture Overlay** | Undo / Redo annotation | `⌘Z` / `⌘⇧Z` |
-| **Capture Overlay** | Cancel while hovering, before the drag starts | `Right-Click` |
+| **Capture Overlay** | Cancel while hovering, before the drag starts | `Right-click` |
 | **Capture Overlay** | Exit OCR / cancel capture | `Esc` |
 | **Recording Preview** | Play / Pause preview | `Space` |
 | **Recording Preview** | Save recording / Copy file to clipboard | `⌘S` / `⌘C` |
@@ -106,7 +106,7 @@ A clean, bilingual (English / 简体中文, auto-following macOS locale) Prefere
 | **Smart Pin** | Cursor-anchored zoom | Two-finger pinch / `Scroll` / drag edge |
 | **Smart Pin** | Adjust opacity | `⌘ + Scroll` or `[` / `]` |
 | **Smart Pin** | Reset 100% scale & opacity | `0` |
-| **Smart Pin** | Open quick actions menu | `Right-Click` |
+| **Smart Pin** | Open quick actions menu | `Right-click` |
 
 ---
 

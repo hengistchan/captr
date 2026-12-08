@@ -479,7 +479,6 @@ impl Render for ScrollHudView {
                             .gap(px(4.0))
                             .text_xs()
                             .text_color(rgba(theme.cta_ink))
-                            .cursor_pointer()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.copy_and_close(window, cx);
                             }))
@@ -504,7 +503,6 @@ fn hud_icon_btn(
         .items_center()
         .justify_center()
         .rounded(px(metrics::CAPSULE_INNER_RADIUS))
-        .cursor_pointer()
         .hover(move |s| s.bg(rgba(theme.hover_bg)))
         .active(move |s| s.bg(rgba(theme.press_bg)))
         .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))

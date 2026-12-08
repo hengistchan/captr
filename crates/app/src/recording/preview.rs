@@ -23,19 +23,18 @@ use captr_platform::{
     GifExportOptions, NativeVideoPlayer, PlatformServices, attach_native_video_player,
     export_mp4_to_gif, open_file_in_default_app, trim_recording,
 };
-use gpui_kit::component::ActiveTheme;
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants};
+use gpui_kit::component::{ActiveTheme, Colorize, Disableable, Icon, Selectable, Sizable};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, AsyncApp, Bounds, Context, FocusHandle, Focusable,
-    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render, StatefulInteractiveElement,
-    Styled, TitlebarOptions, Window, WindowBounds, WindowOptions, canvas as gpui_canvas, div, px,
-    rgba, size, svg,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Render, Styled, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, canvas as gpui_canvas, div, px, size,
 };
 use raw_window_handle::HasWindowHandle;
 
 use crate::i18n::strings;
 use crate::settings::{SharedSettings, apply_theme_preference};
-use crate::tokens::SurfaceTheme;
 
 const PREVIEW_W: f32 = 660.0;
 const PREVIEW_H: f32 = 500.0;
@@ -870,18 +869,12 @@ impl Focusable for RecordingPreviewView {
 impl Render for RecordingPreviewView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = strings(self.lang);
-        let is_dark = cx.theme().is_dark();
-        let theme = SurfaceTheme::from_is_dark(is_dark);
-
-        let window_bg = if is_dark { 0x141416FF } else { 0xFAFAFAFF };
-        let bar_bg = if is_dark { 0x18181BFF } else { 0xF4F4F5FF };
-        let stage_bg = if is_dark { 0x0B0B0DFF } else { 0xE4E4E7FF };
-        let divider = if is_dark { 0xFFFFFF12 } else { 0x18181B14 };
-        let subtle_border = if is_dark { 0xFFFFFF1A } else { 0x18181B1C };
-        let btn_bg = if is_dark { 0xFFFFFF14 } else { 0x18181B0D };
-        let btn_hover = if is_dark { 0xFFFFFF22 } else { 0x18181B18 };
-        let badge_bg = if is_dark { 0xFFFFFF10 } else { 0x18181B0B };
-        let active_pill_bg = if is_dark { 0xFFFFFF26 } else { 0x18181B1E };
+        let theme = cx.theme();
+        let stage_bg = if theme.is_dark() {
+            theme.background.darken(0.35)
+        } else {
+            theme.muted
+        };
 
         let duration_label = format_recording_duration(self.duration_secs);
         let meta_badge = match self.format {
@@ -915,118 +908,65 @@ impl Render for RecordingPreviewView {
         let is_gif = self.format == RecordingFormat::Gif;
 
         // 1. Native macOS unified titlebar header (format switcher + metadata + player).
+        let format_group = ButtonGroup::new("rec-preview-fmt-group")
+            .xsmall()
+            .outline()
+            .child(
+                Button::new("rec-preview-fmt-mp4")
+                    .label("MP4")
+                    .selected(is_mp4),
+            )
+            .child(
+                Button::new("rec-preview-fmt-gif")
+                    .label("GIF")
+                    .selected(is_gif),
+            )
+            .on_click(cx.listener(|this, clicks: &Vec<usize>, _, cx| {
+                if clicks.contains(&0) {
+                    this.set_export_format(RecordingFormat::Mp4, cx);
+                } else if clicks.contains(&1) {
+                    this.set_export_format(RecordingFormat::Gif, cx);
+                }
+            }));
+
         let header = div()
             .flex_shrink_0()
             .w_full()
-            .h(px(40.0))
-            .px(px(14.0))
-            .bg(rgba(bar_bg))
+            .h_10()
+            .px_3p5()
+            .bg(theme.title_bar)
             .border_b_1()
-            .border_color(rgba(divider))
+            .border_color(theme.title_bar_border)
             .flex()
             .items_center()
             .justify_between()
-            .child(div().w(px(120.0)))
+            .child(div().w_32())
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        // Compact MP4 / GIF export format switcher capsule.
-                        div()
-                            .p(px(2.0))
-                            .rounded(px(6.0))
-                            .bg(rgba(badge_bg))
-                            .border_1()
-                            .border_color(rgba(divider))
-                            .flex()
-                            .items_center()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .id("rec-preview-fmt-mp4")
-                                    .px(px(7.0))
-                                    .h(px(20.0))
-                                    .rounded(px(4.5))
-                                    .bg(rgba(if is_mp4 { active_pill_bg } else { 0x00000000 }))
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(10.5))
-                                    .font_weight(if is_mp4 {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(rgba(if is_mp4 {
-                                        theme.ink_primary
-                                    } else {
-                                        theme.ink_muted
-                                    }))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_export_format(RecordingFormat::Mp4, cx);
-                                    }))
-                                    .child("MP4"),
-                            )
-                            .child(
-                                div()
-                                    .id("rec-preview-fmt-gif")
-                                    .px(px(7.0))
-                                    .h(px(20.0))
-                                    .rounded(px(4.5))
-                                    .bg(rgba(if is_gif { active_pill_bg } else { 0x00000000 }))
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(10.5))
-                                    .font_weight(if is_gif {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(rgba(if is_gif {
-                                        theme.ink_primary
-                                    } else {
-                                        theme.ink_muted
-                                    }))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_export_format(RecordingFormat::Gif, cx);
-                                    }))
-                                    .child("GIF"),
-                            ),
-                    )
+                    .gap_2()
+                    .child(format_group)
                     .child(
                         div()
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded(px(5.0))
-                            .bg(rgba(badge_bg))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .bg(theme.muted)
                             .border_1()
-                            .border_color(rgba(divider))
-                            .text_size(px(10.5))
-                            .text_color(rgba(theme.ink_muted))
+                            .border_color(theme.border)
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
                             .whitespace_nowrap()
                             .child(meta_badge),
                     ),
             )
             .child(
-                div().w(px(120.0)).flex().justify_end().child(
-                    div()
-                        .id("rec-preview-open-player")
-                        .px(px(9.0))
-                        .h(px(24.0))
-                        .rounded(px(6.0))
-                        .bg(rgba(btn_bg))
-                        .border_1()
-                        .border_color(rgba(subtle_border))
-                        .hover(move |s| s.bg(rgba(btn_hover)))
-                        .flex()
-                        .items_center()
-                        .text_size(px(11.0))
-                        .text_color(rgba(theme.ink_primary))
-                        .whitespace_nowrap()
-                        .cursor_pointer()
+                div().w_32().flex().justify_end().child(
+                    Button::new("rec-preview-open-player")
+                        .xsmall()
+                        .outline()
+                        .label(t.rec_open_player)
                         .on_click(cx.listener(|this, _, _, _| {
                             let target = match (this.format, &this.prebaked_gif) {
                                 (RecordingFormat::Gif, PrebakedGifState::Ready { path, .. }) => {
@@ -1035,8 +975,7 @@ impl Render for RecordingPreviewView {
                                 _ => &this.temp_path,
                             };
                             let _ = open_file_in_default_app(target);
-                        }))
-                        .child(t.rec_open_player),
+                        })),
                 ),
             );
 
@@ -1046,14 +985,15 @@ impl Render for RecordingPreviewView {
                 .flex_1()
                 .w_full()
                 .min_h_0()
-                .rounded(px(10.0))
+                .rounded_lg()
                 .overflow_hidden()
-                .bg(rgba(stage_bg))
+                .bg(stage_bg)
                 .border_1()
-                .border_color(rgba(subtle_border))
+                .border_color(theme.border)
                 .child(
                     gpui_canvas(
                         move |bounds, _, _| {
+                            // 1px physical hairline inset for native AVPlayerLayer border clearance.
                             let inset = 1.0_f64;
                             let rect = LogicalRect::new(
                                 f64::from(f32::from(bounds.origin.x)) + inset,
@@ -1072,123 +1012,113 @@ impl Render for RecordingPreviewView {
                 .flex_1()
                 .w_full()
                 .min_h_0()
-                .rounded(px(10.0))
-                .bg(rgba(stage_bg))
+                .rounded_lg()
+                .bg(stage_bg)
                 .border_1()
-                .border_color(rgba(subtle_border))
+                .border_color(theme.border)
                 .flex()
                 .items_center()
                 .justify_center()
                 .text_sm()
-                .text_color(rgba(theme.ink_muted))
+                .text_color(theme.muted_foreground)
                 .child(t.rec_preview_ready)
         };
 
         // 3. Compact playback control bar beneath the video stage.
+        let is_trimmed = self.trim.is_trimmed(self.total_ms);
+        let handle_color = if is_trimmed {
+            theme.warning
+        } else {
+            theme.muted_foreground
+        };
+        let range_fill = if is_trimmed {
+            theme.warning.opacity(0.22)
+        } else {
+            theme.accent
+        };
+
         let playback_row = div()
             .flex_shrink_0()
             .w_full()
-            .px(px(10.0))
-            .py(px(7.0))
-            .rounded(px(8.0))
-            .bg(rgba(bar_bg))
+            .px_2p5()
+            .py_2()
+            .rounded_lg()
+            .bg(theme.title_bar)
             .border_1()
-            .border_color(rgba(divider))
+            .border_color(theme.border)
             .flex()
             .items_center()
-            .gap(px(10.0))
+            .gap_2p5()
             .child(
-                div()
-                    .id("rec-preview-play-toggle")
-                    .px(px(10.0))
-                    .h(px(24.0))
-                    .rounded(px(6.0))
-                    .bg(rgba(btn_bg))
-                    .border_1()
-                    .border_color(rgba(subtle_border))
-                    .hover(move |s| s.bg(rgba(btn_hover)))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(11.5))
-                    .text_color(rgba(theme.ink_primary))
-                    .whitespace_nowrap()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_play(cx)))
-                    .child(if self.playing {
+                Button::new("rec-preview-play-toggle")
+                    .xsmall()
+                    .outline()
+                    .label(if self.playing {
                         t.rec_pause
                     } else {
                         t.rec_play
-                    }),
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_play(cx))),
             )
             .child({
                 let track_bounds_cell = Rc::clone(&self.track_bounds);
                 let start_ratio = (self.trim.start_ms as f32) / (self.total_ms.max(1) as f32);
                 let end_ratio = (self.trim.end_ms as f32) / (self.total_ms.max(1) as f32);
                 let span_ratio = (end_ratio - start_ratio).clamp(0.0, 1.0);
-                let is_trimmed = self.trim.is_trimmed(self.total_ms);
-                let handle_color = if is_trimmed { 0xF59E0BFF } else { 0xA1A1AAFF };
-                let range_fill = if is_trimmed { 0xF59E0B38 } else { 0xFFFFFF16 };
+                // Custom interactive timeline scrubber geometry (physical hit-test track).
                 div()
                     .id("rec-preview-scrubber")
                     .relative()
                     .flex_1()
-                    .h(px(22.0))
+                    .h_6()
                     .flex()
                     .items_center()
-                    .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, event, _, cx| this.on_track_mouse_down(event, cx)),
                     )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(6.0))
-                            .rounded_full()
-                            .bg(rgba(subtle_border)),
-                    )
+                    .child(div().w_full().h_1p5().rounded_full().bg(theme.border))
                     .child(
                         div()
                             .absolute()
-                            .top(px(4.0))
-                            .h(px(14.0))
+                            .top_1()
+                            .h_4()
                             .left(gpui_kit::relative(start_ratio.clamp(0.0, 1.0)))
                             .w(gpui_kit::relative(span_ratio))
-                            .rounded(px(3.0))
-                            .bg(rgba(range_fill))
+                            .rounded_sm()
+                            .bg(range_fill)
                             .border_y_1()
-                            .border_color(rgba(handle_color)),
+                            .border_color(handle_color),
                     )
                     .child(
                         div()
                             .absolute()
-                            .top(px(2.0))
-                            .h(px(18.0))
-                            .w(px(2.5))
+                            .top_0p5()
+                            .h_5()
+                            .w_0p5()
                             .left(gpui_kit::relative(progress_ratio))
                             .rounded_full()
-                            .bg(rgba(theme.cta_bg)),
+                            .bg(theme.primary),
                     )
                     .child(
                         div()
                             .absolute()
-                            .top(px(2.0))
-                            .h(px(18.0))
-                            .w(px(7.0))
+                            .top_0p5()
+                            .h_5()
+                            .w_2()
                             .left(gpui_kit::relative(start_ratio.clamp(0.0, 1.0)))
-                            .rounded(px(3.0))
-                            .bg(rgba(handle_color)),
+                            .rounded_sm()
+                            .bg(handle_color),
                     )
                     .child(
                         div()
                             .absolute()
-                            .top(px(2.0))
-                            .h(px(18.0))
-                            .w(px(7.0))
+                            .top_0p5()
+                            .h_5()
+                            .w_2()
                             .left(gpui_kit::relative((end_ratio - 0.014).clamp(0.0, 0.986)))
-                            .rounded(px(3.0))
-                            .bg(rgba(handle_color)),
+                            .rounded_sm()
+                            .bg(handle_color),
                     )
                     .child(
                         gpui_canvas(
@@ -1206,17 +1136,17 @@ impl Render for RecordingPreviewView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap_1p5()
                     .child(
                         div()
-                            .text_size(px(11.0))
-                            .text_color(rgba(if self.trim.is_trimmed(self.total_ms) {
-                                0xF59E0BFF
+                            .text_xs()
+                            .text_color(if is_trimmed {
+                                theme.warning
                             } else {
-                                theme.ink_muted
-                            }))
+                                theme.muted_foreground
+                            })
                             .whitespace_nowrap()
-                            .child(if self.trim.is_trimmed(self.total_ms) {
+                            .child(if is_trimmed {
                                 format!(
                                     "{} – {}",
                                     format_trim_time_ms(self.trim.start_ms),
@@ -1226,21 +1156,12 @@ impl Render for RecordingPreviewView {
                                 duration_label
                             }),
                     )
-                    .children(self.trim.is_trimmed(self.total_ms).then(|| {
-                        div()
-                            .id("rec-preview-reset-trim")
-                            .px(px(6.0))
-                            .h(px(20.0))
-                            .rounded(px(4.0))
-                            .bg(rgba(btn_bg))
-                            .hover(move |s| s.bg(rgba(btn_hover)))
-                            .flex()
-                            .items_center()
-                            .text_size(px(10.5))
-                            .text_color(rgba(theme.ink_muted))
-                            .cursor_pointer()
+                    .children(is_trimmed.then(|| {
+                        Button::new("rec-preview-reset-trim")
+                            .xsmall()
+                            .ghost()
+                            .label(t.rec_trim_reset)
                             .on_click(cx.listener(|this, _, _, cx| this.reset_trim(cx)))
-                            .child(t.rec_trim_reset)
                     })),
             );
 
@@ -1248,47 +1169,30 @@ impl Render for RecordingPreviewView {
         let mut footer = div()
             .flex_shrink_0()
             .w_full()
-            .px(px(16.0))
-            .py(px(12.0))
-            .bg(rgba(bar_bg))
+            .px_4()
+            .py_3()
+            .bg(theme.title_bar)
             .border_t_1()
-            .border_color(rgba(divider))
+            .border_color(theme.title_bar_border)
             .flex()
             .items_center()
             .justify_between()
             .child(
-                div()
-                    .id("rec-preview-discard")
-                    .h(px(30.0))
-                    .px(px(12.0))
-                    .rounded(px(7.0))
-                    .bg(rgba(btn_bg))
-                    .border_1()
-                    .border_color(rgba(subtle_border))
-                    .hover(move |s| s.bg(rgba(btn_hover)))
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .text_xs()
-                    .text_color(rgba(theme.ink_muted))
-                    .cursor_pointer()
+                Button::new("rec-preview-discard")
+                    .small()
+                    .ghost()
+                    .icon(Icon::empty().path("icons/x.svg"))
+                    .label(format!("{} (Esc)", t.rec_discard))
                     .on_click(cx.listener(|this, _, window, _| {
                         this.discard_and_close(window);
-                    }))
-                    .child(
-                        svg()
-                            .path("icons/x.svg")
-                            .size(px(12.0))
-                            .text_color(rgba(theme.ink_muted)),
-                    )
-                    .child(format!("{} (Esc)", t.rec_discard)),
+                    })),
             );
 
         if let Some(note) = &self.status_note {
             footer = footer.child(
                 div()
                     .text_xs()
-                    .text_color(rgba(0xF59E0BFF))
+                    .text_color(theme.warning)
                     .child(note.clone()),
             );
         }
@@ -1297,60 +1201,29 @@ impl Render for RecordingPreviewView {
             div()
                 .flex()
                 .items_center()
-                .gap(px(8.0))
+                .gap_2()
                 .child(
-                    div()
-                        .id("rec-preview-copy")
-                        .h(px(30.0))
-                        .px(px(12.0))
-                        .rounded(px(7.0))
-                        .bg(rgba(btn_bg))
-                        .border_1()
-                        .border_color(rgba(subtle_border))
-                        .hover(move |s| s.bg(rgba(btn_hover)))
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .text_xs()
-                        .text_color(rgba(theme.ink_primary))
-                        .cursor_pointer()
+                    Button::new("rec-preview-copy")
+                        .small()
+                        .outline()
+                        .disabled(self.exporting)
+                        .icon(Icon::empty().path("icons/copy.svg"))
+                        .label(format!("{} (⌘C)", t.rec_copy_file))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.copy_to_clipboard(window, cx);
-                        }))
-                        .child(
-                            svg()
-                                .path("icons/copy.svg")
-                                .size(px(13.0))
-                                .text_color(rgba(theme.ink_primary)),
-                        )
-                        .child(format!("{} (⌘C)", t.rec_copy_file)),
+                        })),
                 )
                 .child(
-                    div()
-                        .id("rec-preview-save")
-                        .h(px(30.0))
-                        .px(px(14.0))
-                        .rounded(px(7.0))
-                        .bg(rgba(theme.cta_bg))
-                        .hover(move |s| s.bg(rgba(theme.cta_hover_bg)))
-                        .active(move |s| s.bg(rgba(theme.cta_press_bg)))
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgba(theme.cta_ink))
-                        .cursor_pointer()
+                    Button::new("rec-preview-save")
+                        .small()
+                        .primary()
+                        .loading(self.exporting)
+                        .disabled(self.exporting)
+                        .icon(Icon::empty().path("icons/download.svg"))
+                        .label(format!("{} (⌘S)", t.rec_save_local))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.save_to_disk(window, cx);
-                        }))
-                        .child(
-                            svg()
-                                .path("icons/download.svg")
-                                .size(px(13.0))
-                                .text_color(rgba(theme.cta_ink)),
-                        )
-                        .child(format!("{} (⌘S)", t.rec_save_local)),
+                        })),
                 ),
         );
 
@@ -1364,7 +1237,8 @@ impl Render for RecordingPreviewView {
                 cx.listener(|this, event, _, cx| this.on_root_mouse_up(event, cx)),
             )
             .size_full()
-            .bg(rgba(window_bg))
+            .bg(theme.background)
+            .text_color(theme.foreground)
             .flex()
             .flex_col()
             .child(header)
@@ -1373,10 +1247,10 @@ impl Render for RecordingPreviewView {
                     .flex_1()
                     .w_full()
                     .min_h_0()
-                    .p(px(14.0))
+                    .p_3p5()
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
+                    .gap_2p5()
                     .child(stage)
                     .child(playback_row),
             )
@@ -1408,12 +1282,14 @@ pub fn open_recording_preview(
 ) {
     let t = strings(lang);
     cx.update(|cx| {
+        // Window dimensions and traffic-light coordinates are platform window boundaries.
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
                 size(px(PREVIEW_W), px(PREVIEW_H)),
                 cx,
             ))),
+            window_min_size: Some(size(px(540.0), px(420.0))),
             titlebar: Some(TitlebarOptions {
                 title: Some(t.rec_preview_title.into()),
                 appears_transparent: true,
@@ -1427,7 +1303,7 @@ pub fn open_recording_preview(
             ..WindowOptions::default()
         };
 
-        let _ = cx.open_window(options, |window, cx| {
+        let _ = gpui_kit::open_window(options, cx, |window, cx| {
             apply_theme_preference(settings.get().theme, Some(window), cx);
             window.activate_window();
             cx.new(|cx| {
