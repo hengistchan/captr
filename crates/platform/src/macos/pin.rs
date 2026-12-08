@@ -590,15 +590,15 @@ impl NativePinView {
         if ivars.menu_open.get() {
             let (bar_rect, buttons) = self.toolbar_layout();
             for (hit, rect) in buttons {
-                if rect.contains(pos) {
+                if rect.contains_point(pos) {
                     return Some(hit);
                 }
             }
-            if bar_rect.contains(pos) {
+            if bar_rect.contains_point(pos) {
                 return Some(ChromeHit::BarBackground);
             }
             None
-        } else if ivars.hovered.get() && self.trigger_rect().contains(pos) {
+        } else if ivars.hovered.get() && self.trigger_rect().contains_point(pos) {
             Some(ChromeHit::Trigger)
         } else {
             None
@@ -634,7 +634,11 @@ impl NativePinView {
         changed
     }
 
-    fn apply_zoom(&self, mutate: impl FnOnce(&mut PinState), anchor: Option<LogicalPoint>) {
+    fn apply_zoom(
+        &self,
+        mutate: impl FnOnce(&mut PinState) -> LogicalSize,
+        anchor: Option<LogicalPoint>,
+    ) {
         let Some(window) = self.window() else {
             return;
         };
@@ -646,7 +650,7 @@ impl NativePinView {
 
         let next_bounds = {
             let mut state = ivars.state.borrow_mut();
-            mutate(&mut state);
+            let _ = mutate(&mut state);
             match anchor {
                 Some(local_anchor) => state.anchored_bounds_from(current_bounds, local_anchor),
                 None => state.centered_bounds_from(current_bounds),
@@ -766,7 +770,7 @@ impl NativePinView {
         let phys_size = ivars.phys_size;
         let ocr = Arc::clone(&ivars.ocr);
         std::thread::spawn(move || {
-            let result = ocr.recognize_text_in_rgba(&rgba, phys_size);
+            let result = ocr.recognize_rgba(&rgba, phys_size);
             dispatch2::DispatchQueue::main().exec_async(move || {
                 ACTIVE_PINS.with(|map| {
                     if let Some(view) = map.borrow().get(&pin_id) {
@@ -1225,7 +1229,9 @@ fn paint_status_toast(text: &str, view_height: f64, palette: PinChromePalette) {
         let vals: [&AnyObject; 2] = [&*font, &*ns_color];
         NSDictionary::from_slices(&keys, &vals)
     };
-    let text_size = ns_text.sizeWithAttributes(Some(&attrs));
+    // SAFETY: `attrs` contains valid `NSFont` and `NSColor` values for standard
+    // `NSAttributedStringKey` keys on the main thread during `drawRect:`.
+    let text_size = unsafe { ns_text.sizeWithAttributes(Some(&attrs)) };
     let pad_x = 8.0;
     let pad_y = 3.0;
     let pill_w = text_size.width.ceil() + pad_x * 2.0;
@@ -1239,7 +1245,11 @@ fn paint_status_toast(text: &str, view_height: f64, palette: PinChromePalette) {
         palette.bg,
         palette.hairline,
     );
-    ns_text.drawAtPoint_withAttributes(NSPoint::new(pill_x + pad_x, pill_y + pad_y), Some(&attrs));
+    // SAFETY: Draws into the active `NSView` graphics context during `drawRect:`.
+    unsafe {
+        ns_text
+            .drawAtPoint_withAttributes(NSPoint::new(pill_x + pad_x, pill_y + pad_y), Some(&attrs));
+    }
 }
 
 struct MainThreadPin {
