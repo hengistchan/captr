@@ -552,7 +552,7 @@ mod update_tests {
 
     #[test]
     fn ungh_release_tag_parses_nested_release_object_and_ignores_markdown() {
-        let sample = r#"{"release":{"id":473292152,"tag":"v0.0.8","markdown":"Mentions "tag":"v9.9.9""}}"#;
+        let sample = r#"{"release":{"id":473292152,"tag":"v0.0.8","markdown":"Mentions \"tag\":\"v9.9.9\""}}"#;
         assert_eq!(extract_ungh_release_tag(sample).as_deref(), Some("v0.0.8"));
     }
 
