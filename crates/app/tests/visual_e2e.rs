@@ -362,6 +362,7 @@ fn send_click(cx: &mut VisualTestAppContext, window: gpui_kit::AnyWindowHandle, 
 fn main() {
     #[cfg(target_os = "macos")]
     {
+        e2e_right_click_cancels_only_while_hovering();
         e2e_overlay_visual_and_interaction_flows();
         e2e_multimonitor_loupe_exclusivity_and_fullscreen_toolbar();
         e2e_stage4_ocr_and_smart_pin_flows();
@@ -370,6 +371,107 @@ fn main() {
         e2e_stage_e_screen_recording_flow();
         e2e_perf_memory_stability_multi_cycle();
     }
+}
+
+#[cfg(target_os = "macos")]
+fn open_synthetic_overlay(
+    cx: &mut VisualTestAppContext,
+    frame: &CapturedFrame,
+    snapshot: Arc<WindowSnapshot>,
+    registry: &OverlayWindowRegistry,
+) -> gpui_kit::AnyWindowHandle {
+    let render_image = build_render_image(&frame.pixels, frame.size);
+    let (services, _) = mock_services();
+    let registry_for_view = registry.clone();
+    let window_handle: gpui_kit::AnyWindowHandle = cx
+        .open_offscreen_window(size(px(1280.0), px(800.0)), |window, cx| {
+            cx.new(|cx| {
+                CaptureOverlayView::new(
+                    frame.display,
+                    frame.size,
+                    render_image,
+                    snapshot,
+                    services,
+                    registry_for_view,
+                    PinWindowRegistry::default(),
+                    SharedSettings::default(),
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("open overlay for right-click cancel test")
+        .into();
+    registry.register(frame.display.id, window_handle, None);
+    cx.run_until_parked();
+    window_handle
+}
+
+#[cfg(target_os = "macos")]
+fn send_right_click(
+    cx: &mut VisualTestAppContext,
+    window: gpui_kit::AnyWindowHandle,
+    x: f32,
+    y: f32,
+) {
+    cx.simulate_mouse_down(
+        window,
+        point(px(x), px(y)),
+        MouseButton::Right,
+        Modifiers::none(),
+    );
+    cx.simulate_mouse_up(
+        window,
+        point(px(x), px(y)),
+        MouseButton::Right,
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+}
+
+#[cfg(target_os = "macos")]
+fn e2e_right_click_cancels_only_while_hovering() {
+    let platform = gpui_kit::platform::current_platform(false);
+    let mut cx = VisualTestAppContext::new(platform);
+    cx.update(gpui_kit::init);
+
+    let (frame, snapshot) = synthetic_desktop_frame();
+    let snapshot = Arc::new(snapshot);
+
+    let hover_registry = OverlayWindowRegistry::default();
+    let hover_win = open_synthetic_overlay(&mut cx, &frame, Arc::clone(&snapshot), &hover_registry);
+    send_right_click(&mut cx, hover_win, 100.0, 100.0);
+    assert!(
+        !hover_registry.is_open(),
+        "right-click while hovering should close the capture session"
+    );
+
+    let drag_registry = OverlayWindowRegistry::default();
+    let drag_win = open_synthetic_overlay(&mut cx, &frame, Arc::clone(&snapshot), &drag_registry);
+    cx.simulate_mouse_down(
+        drag_win,
+        point(px(200.0), px(200.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    send_right_click(&mut cx, drag_win, 260.0, 280.0);
+    assert!(
+        drag_registry.is_open(),
+        "right-click while dragging a new selection should keep the session open"
+    );
+
+    let locked_registry = OverlayWindowRegistry::default();
+    let locked_win =
+        open_synthetic_overlay(&mut cx, &frame, Arc::clone(&snapshot), &locked_registry);
+    send_move(&mut cx, locked_win, 276.0, 232.0);
+    send_click(&mut cx, locked_win, 290.0, 235.0);
+    assert_eq!(locked_registry.locked_display(), Some(frame.display.id));
+    send_right_click(&mut cx, locked_win, 290.0, 235.0);
+    assert!(
+        locked_registry.is_open(),
+        "right-click after the selection is locked should keep the session open"
+    );
 }
 
 #[cfg(target_os = "macos")]

@@ -1699,6 +1699,24 @@ impl CaptureOverlayView {
         }
     }
 
+    /// Cancels the capture on right-click only while still hovering.
+    ///
+    /// `DraggingNew` keeps the left button down, and a locked selection is
+    /// already past framing (text, annotations, move, resize). Those phases
+    /// ignore the click. `Esc` keeps its own step-by-step exit.
+    fn on_right_mouse_down(
+        &mut self,
+        _event: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.phase() != CapturePhase::HoverSnap {
+            return;
+        }
+        cx.stop_propagation();
+        self.close_session(cx);
+    }
+
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -2421,6 +2439,7 @@ impl Render for CaptureOverlayView {
         root = root
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_key_down(cx.listener(Self::on_key_down))
             .child(

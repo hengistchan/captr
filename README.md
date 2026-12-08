@@ -98,6 +98,7 @@ A clean, bilingual (English / 简体中文, auto-following macOS locale) Prefere
 | **Capture Overlay** | Copy image (or selected OCR text) | `⌘C` / `Enter` |
 | **Capture Overlay** | Save PNG to default / custom folder | `⌘S` |
 | **Capture Overlay** | Undo / Redo annotation | `⌘Z` / `⌘⇧Z` |
+| **Capture Overlay** | Cancel while hovering, before the drag starts | `Right-Click` |
 | **Capture Overlay** | Exit OCR / cancel capture | `Esc` |
 | **Recording Preview** | Play / Pause preview | `Space` |
 | **Recording Preview** | Save recording / Copy file to clipboard | `⌘S` / `⌘C` |
