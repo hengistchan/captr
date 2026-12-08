@@ -16,6 +16,28 @@ use objc2_core_graphics::{
 use crate::error::PlatformError;
 use crate::traits::WindowDetector;
 
+/// Maximum `kCGWindowLayer` included in Smart Snap window detection.
+///
+/// Covers standard desktop windows (`0`), floating/always-on-top windows (`3`),
+/// modal dialogs (`8`), utility panels (`19`), and status-level popovers (`25`).
+const MAX_SNAP_WINDOW_LAYER: i32 = 25;
+
+/// Window layer at or above which macOS system chrome (Dock, menu bar strips,
+/// status bar icons) resides.
+const SYSTEM_CHROME_LAYER_THRESHOLD: i32 = 20;
+
+/// Maximum height (in logical points) treated as a menu bar strip or status
+/// bar icon at [`SYSTEM_CHROME_LAYER_THRESHOLD`] and above (covers both
+/// standard 24pt and notched ~38pt macOS menu bars across displays).
+const MAX_MENU_BAR_STRIP_HEIGHT: f64 = 44.0;
+
+/// Minimum window alpha to be considered visible for Smart Snap.
+const MIN_VISIBLE_WINDOW_ALPHA: f64 = 0.01;
+
+/// Minimum window width and height (in logical points) to exclude invisible
+/// tracking/helper windows.
+const MIN_SNAP_WINDOW_EXTENT: f64 = 16.0;
+
 /// macOS [`WindowDetector`] using `CGWindowListCopyWindowInfo`.
 ///
 /// Requires zero Accessibility permissions; called once when capture triggers
@@ -45,22 +67,21 @@ impl WindowDetector for MacWindowDetector {
             let dict = unsafe { &*raw_ptr.cast::<CFDictionary>() };
 
             let layer = dict_i32(dict, "kCGWindowLayer").unwrap_or(0);
-            // Keep standard desktop windows (layer 0) and floating panels, skipping
-            // menu bar / Dock / screensaver chrome layers.
-            if layer != 0 {
+            if !(0..=MAX_SNAP_WINDOW_LAYER).contains(&layer) {
                 continue;
             }
 
+            let alpha = dict_f64(dict, "kCGWindowAlpha").unwrap_or(1.0);
             let Some(bounds) = dict_rect(dict, "kCGWindowBounds") else {
                 continue;
             };
-            if bounds.is_empty() {
+            let owner_name = dict_string(dict, "kCGWindowOwnerName").unwrap_or_default();
+            if !should_include_window(layer, alpha, bounds, &owner_name) {
                 continue;
             }
 
             let id = dict_i32(dict, "kCGWindowNumber").unwrap_or(0).max(0) as u32;
             let owner_pid = dict_i32(dict, "kCGWindowOwnerPID").unwrap_or(0);
-            let owner_name = dict_string(dict, "kCGWindowOwnerName").unwrap_or_default();
             let title = dict_string(dict, "kCGWindowName").unwrap_or_default();
             let is_on_screen = dict_bool(dict, "kCGWindowIsOnscreen").unwrap_or(true);
 
@@ -79,6 +100,36 @@ impl WindowDetector for MacWindowDetector {
         let _: CFRetained<CFArray> = list;
         Ok(WindowSnapshot::new(windows))
     }
+}
+
+/// Pure filter determining whether a `CGWindowListCopyWindowInfo` entry should
+/// participate in Smart Snap hit-testing.
+fn should_include_window(layer: i32, alpha: f64, bounds: LogicalRect, owner_name: &str) -> bool {
+    if !(0..=MAX_SNAP_WINDOW_LAYER).contains(&layer) {
+        return false;
+    }
+    if !alpha.is_finite() || alpha <= MIN_VISIBLE_WINDOW_ALPHA {
+        return false;
+    }
+    if !bounds.width.is_finite()
+        || !bounds.height.is_finite()
+        || bounds.width < MIN_SNAP_WINDOW_EXTENT
+        || bounds.height < MIN_SNAP_WINDOW_EXTENT
+    {
+        return false;
+    }
+    if owner_name == "Window Server" {
+        return false;
+    }
+    if layer >= SYSTEM_CHROME_LAYER_THRESHOLD {
+        if bounds.height <= MAX_MENU_BAR_STRIP_HEIGHT {
+            return false;
+        }
+        if matches!(owner_name, "Dock" | "Wallpaper") {
+            return false;
+        }
+    }
+    true
 }
 
 fn dict_value(dict: &CFDictionary, key: &'static str) -> Option<*const c_void> {
@@ -101,6 +152,25 @@ fn dict_i32(dict: &CFDictionary, key: &'static str) -> Option<i32> {
     let ok = unsafe {
         num.value(
             CFNumberType::SInt32Type,
+            std::ptr::from_mut(&mut out).cast::<c_void>(),
+        )
+    };
+    ok.then_some(out)
+}
+
+fn dict_f64(dict: &CFDictionary, key: &'static str) -> Option<f64> {
+    let ptr = dict_value(dict, key)?;
+    // SAFETY: Caller requests a floating-point property (`kCGWindowAlpha`);
+    // verify the CoreFoundation runtime type ID before reading as `CFNumber`.
+    let num = unsafe { &*ptr.cast::<CFNumber>() };
+    if objc2_core_foundation::CFGetTypeID(Some(num)) != CFNumber::type_id() {
+        return None;
+    }
+    let mut out: f64 = 0.0;
+    // SAFETY: `out` is a valid mutable `f64` matching `CFNumberType::Float64Type`.
+    let ok = unsafe {
+        num.value(
+            CFNumberType::Float64Type,
             std::ptr::from_mut(&mut out).cast::<c_void>(),
         )
     };
@@ -147,4 +217,78 @@ fn dict_rect(dict: &CFDictionary, key: &'static str) -> Option<LogicalRect> {
             rect.size.height,
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn includes_standard_floating_modal_utility_and_popover_windows() {
+        let normal_rect = LogicalRect::new(100.0, 100.0, 800.0, 600.0);
+        let popover_rect = LogicalRect::new(900.0, 38.0, 320.0, 420.0);
+
+        assert!(should_include_window(0, 1.0, normal_rect, "Safari"));
+        assert!(should_include_window(3, 1.0, normal_rect, "Raycast"));
+        assert!(should_include_window(8, 1.0, normal_rect, "Finder"));
+        assert!(should_include_window(19, 1.0, normal_rect, "Keynote"));
+        assert!(should_include_window(
+            25,
+            1.0,
+            popover_rect,
+            "Control Center"
+        ));
+    }
+
+    #[test]
+    fn excludes_out_of_range_layers() {
+        let rect = LogicalRect::new(0.0, 0.0, 1440.0, 900.0);
+
+        assert!(!should_include_window(-1, 1.0, rect, "Wallpaper"));
+        assert!(!should_include_window(26, 1.0, rect, "SystemUIServer"));
+        assert!(!should_include_window(1000, 1.0, rect, "ScreenSaver"));
+    }
+
+    #[test]
+    fn excludes_transparent_ghost_and_tiny_helper_windows() {
+        let rect = LogicalRect::new(0.0, 0.0, 1440.0, 900.0);
+
+        assert!(!should_include_window(0, 0.0, rect, "Google Chrome"));
+        assert!(!should_include_window(0, 0.01, rect, "Electron"));
+        assert!(!should_include_window(0, f64::NAN, rect, "Electron"));
+        assert!(should_include_window(0, 0.02, rect, "Finder"));
+
+        let tiny_width = LogicalRect::new(10.0, 10.0, 15.0, 200.0);
+        let tiny_height = LogicalRect::new(10.0, 10.0, 200.0, 15.0);
+        let min_ok = LogicalRect::new(10.0, 10.0, 16.0, 16.0);
+        assert!(!should_include_window(0, 1.0, tiny_width, "InputMethod"));
+        assert!(!should_include_window(0, 1.0, tiny_height, "InputMethod"));
+        assert!(should_include_window(0, 1.0, min_ok, "MiniPanel"));
+    }
+
+    #[test]
+    fn excludes_menu_bar_strips_and_system_chrome_layers() {
+        let menu_bar_strip = LogicalRect::new(0.0, 0.0, 1440.0, 38.0);
+        let secondary_menu_bar = LogicalRect::new(1440.0, 0.0, 1920.0, 24.0);
+        let status_item = LogicalRect::new(1200.0, 0.0, 32.0, 44.0);
+        let dock_bar = LogicalRect::new(0.0, 820.0, 1440.0, 80.0);
+        let full_screen = LogicalRect::new(0.0, 0.0, 1440.0, 900.0);
+
+        assert!(!should_include_window(
+            24,
+            1.0,
+            menu_bar_strip,
+            "Window Server"
+        ));
+        assert!(!should_include_window(
+            25,
+            1.0,
+            secondary_menu_bar,
+            "SystemUIServer"
+        ));
+        assert!(!should_include_window(25, 1.0, status_item, "Bartender"));
+        assert!(!should_include_window(20, 1.0, dock_bar, "Dock"));
+        assert!(!should_include_window(20, 1.0, full_screen, "Wallpaper"));
+        assert!(!should_include_window(0, 1.0, full_screen, "Window Server"));
+    }
 }
