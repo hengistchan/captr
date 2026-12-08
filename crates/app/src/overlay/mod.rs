@@ -1710,7 +1710,9 @@ impl CaptureOverlayView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.session.phase() != CapturePhase::HoverSnap {
+        if self.session.phase() != CapturePhase::HoverSnap
+            || self.registry.locked_display().is_some()
+        {
             return;
         }
         cx.stop_propagation();
