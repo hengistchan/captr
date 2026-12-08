@@ -244,6 +244,10 @@ impl PreferencesWindowRegistry {
             && let Some(existing) = *guard
             && existing
                 .update(cx, |root, window, cx| {
+                    // Menu-bar (Accessory) apps stay behind the frontmost app
+                    // unless the process is activated. `makeKeyAndOrderFront`
+                    // alone does not raise an already-open Preferences window.
+                    cx.activate(true);
                     window.activate_window();
                     if trigger_update_check && let Ok(view) = root.downcast::<PreferencesView>() {
                         view.update(cx, |prefs, cx| {
