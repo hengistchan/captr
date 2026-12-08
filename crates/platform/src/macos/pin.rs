@@ -567,10 +567,7 @@ pub fn spawn_native_pin_window(
     let appkit_rect = top_left_rect_to_appkit(config.global_bounds, primary_height);
     let ns_frame = NSRect::new(
         NSPoint::new(appkit_rect.x, appkit_rect.y),
-        NSSize::new(
-            appkit_rect.width.max(48.0),
-            appkit_rect.height.max(48.0),
-        ),
+        NSSize::new(appkit_rect.width.max(48.0), appkit_rect.height.max(48.0)),
     );
 
     let style_mask = NSWindowStyleMask::Borderless | NSWindowStyleMask::Resizable;
@@ -668,10 +665,7 @@ fn apply_window_top_left_bounds(window: &objc2_app_kit::NSWindow, bounds: Logica
     let appkit_rect = top_left_rect_to_appkit(bounds, primary_height);
     let ns_frame = NSRect::new(
         NSPoint::new(appkit_rect.x, appkit_rect.y),
-        NSSize::new(
-            appkit_rect.width.max(48.0),
-            appkit_rect.height.max(48.0),
-        ),
+        NSSize::new(appkit_rect.width.max(48.0), appkit_rect.height.max(48.0)),
     );
     window.setFrame_display(ns_frame, true);
     window.invalidateShadow();
@@ -695,10 +689,8 @@ fn rgba_to_cg_image(rgba: &[u8], size: PhysicalSize) -> Result<CFRetained<CGImag
 
     let mut owned = rgba[..expected_len].to_vec();
     // SAFETY: `kCGColorSpaceSRGB` is an immutable CoreGraphics global constant.
-    let color_space =
-        CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })).ok_or_else(|| {
-            PlatformError::Backend("failed to create sRGB CGColorSpace".to_string())
-        })?;
+    let color_space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
+        .ok_or_else(|| PlatformError::Backend("failed to create sRGB CGColorSpace".to_string()))?;
     let bitmap_info = CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
 
     // SAFETY: `owned` has exact capacity `bytes_per_row * height` and outlives

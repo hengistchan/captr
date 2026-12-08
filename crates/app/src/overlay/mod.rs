@@ -54,9 +54,9 @@ use gpui_kit::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use self::canvas::{
-    build_loupe_render_image,
-    build_render_image_owned_bgra, pack_rgba, paint_annotations, paint_dimmed_mask_and_guides,
-    paint_ocr_layer, paint_selected_annotation_overlay, paint_spotlight_cutouts,
+    build_loupe_render_image, build_render_image_owned_bgra, pack_rgba, paint_annotations,
+    paint_dimmed_mask_and_guides, paint_ocr_layer, paint_selected_annotation_overlay,
+    paint_spotlight_cutouts,
 };
 use self::registry::OverlayWindowRegistry;
 use self::text_edit::ActiveTextEdit;

@@ -25,10 +25,10 @@ pub use services::{
 pub use traits::{
     ActiveRecording, CapturedFrame, ClipboardProvider, GlobalHotkeyManager, HotkeySpec,
     ImageFilterBackend, InputActivityEvent, InputActivityMonitor, InputMonitorGuard,
-    LaunchAtLoginProvider, NativePinConfig, NativePinWindow, NativeVideoPlayer, OcrBlock, OcrEngine, OverlayWindowMode,
-    PermissionChecker, PermissionStatus, PreviewFrame, RecordingRequest, RegionFrameStream,
-    ScreenCapturer, ScreenRecorder, TextRasterizer, TrayAction, TrayManager, UiElementDetector,
-    WindowDetector, WindowOverlayExt,
+    LaunchAtLoginProvider, NativePinConfig, NativePinWindow, NativeVideoPlayer, OcrBlock,
+    OcrEngine, OverlayWindowMode, PermissionChecker, PermissionStatus, PreviewFrame,
+    RecordingRequest, RegionFrameStream, ScreenCapturer, ScreenRecorder, TextRasterizer,
+    TrayAction, TrayManager, UiElementDetector, WindowDetector, WindowOverlayExt,
 };
 
 /// Returns `true` when the user enabled the system "Reduce motion" preference.
