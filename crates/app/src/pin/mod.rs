@@ -1078,7 +1078,6 @@ pub fn spawn_smart_pin(
     // Prefer pure native `NSPanel` + `CALayer` Smart Pin on macOS so each pin
     // consumes only ~4–6 MiB instead of a full GPUI Metal window (~20 MiB).
     let save_directory = crate::settings::SharedSettings::load_default().save_directory();
-    let reg_on_close = pin_registry.clone();
     let native_config = captr_platform::NativePinConfig {
         pin_id,
         rgba: Arc::clone(&rgba),
@@ -1088,9 +1087,7 @@ pub fn spawn_smart_pin(
         save_directory,
         clipboard: Arc::clone(&services.clipboard),
         ocr: Arc::clone(&services.ocr),
-        on_close: Arc::new(move |closed_id| {
-            reg_on_close.unregister(closed_id);
-        }),
+        on_close: pin_registry.native_unregister_callback(),
     };
     // Invoke outside `cx.update` so AppKit window ordering never collides with GPUI's `App` borrow.
     let native_res = captr_platform::spawn_native_pin_window(native_config);

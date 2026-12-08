@@ -251,17 +251,21 @@ pub fn check_for_update(
     #[cfg(target_os = "macos")]
     {
         let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-        let output = std::process::Command::new("/usr/bin/curl")
-            .args([
-                "-fsSL",
-                "--max-time",
-                "8",
-                "-H",
-                "Accept: application/vnd.github+json",
-                "-H",
-                "User-Agent: Captr",
-                &url,
-            ])
+        let mut cmd = std::process::Command::new("/usr/bin/curl");
+        cmd.args([
+            "-fsSL",
+            "--max-time",
+            "15",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: Captr",
+        ]);
+        if let Some(proxy_url) = detect_macos_system_proxy() {
+            cmd.args(["--proxy", &proxy_url]);
+        }
+        let output = cmd
+            .arg(&url)
             .output()
             .map_err(|e| PlatformError::Backend(format!("update check failed to run curl: {e}")))?;
 
@@ -294,6 +298,69 @@ pub fn check_for_update(
         let _ = (repo, current_version);
         Err(PlatformError::Unimplemented("update check"))
     }
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_system_proxy() -> Option<String> {
+    let output = std::process::Command::new("/usr/sbin/scutil")
+        .arg("--proxy")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_scutil_proxy(&text)
+}
+
+#[cfg(target_os = "macos")]
+fn parse_scutil_proxy(text: &str) -> Option<String> {
+    let mut https_en = false;
+    let mut https_host = None::<String>;
+    let mut https_port = None::<String>;
+    let mut http_en = false;
+    let mut http_host = None::<String>;
+    let mut http_port = None::<String>;
+    let mut socks_en = false;
+    let mut socks_host = None::<String>;
+    let mut socks_port = None::<String>;
+
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "HTTPSEnable" => https_en = val == "1",
+            "HTTPSProxy" if !val.is_empty() => https_host = Some(val.to_string()),
+            "HTTPSPort" if !val.is_empty() => https_port = Some(val.to_string()),
+            "HTTPEnable" => http_en = val == "1",
+            "HTTPProxy" if !val.is_empty() => http_host = Some(val.to_string()),
+            "HTTPPort" if !val.is_empty() => http_port = Some(val.to_string()),
+            "SOCKSEnable" => socks_en = val == "1",
+            "SOCKSProxy" if !val.is_empty() => socks_host = Some(val.to_string()),
+            "SOCKSPort" if !val.is_empty() => socks_port = Some(val.to_string()),
+            _ => {}
+        }
+    }
+
+    if https_en
+        && let (Some(h), Some(p)) = (https_host, https_port)
+    {
+        return Some(format!("http://{h}:{p}"));
+    }
+    if http_en
+        && let (Some(h), Some(p)) = (http_host, http_port)
+    {
+        return Some(format!("http://{h}:{p}"));
+    }
+    if socks_en
+        && let (Some(h), Some(p)) = (socks_host, socks_port)
+    {
+        return Some(format!("socks5h://{h}:{p}"));
+    }
+    None
 }
 
 /// Extracts a string value for a **top-level** key (`depth == 1`) from a JSON

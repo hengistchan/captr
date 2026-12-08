@@ -184,8 +184,12 @@ jobs:
           p = pathlib.Path("Casks/captr.rb")
           text = p.read_text(encoding="utf-8")
           text = re.sub(r'version "[^"]+"', f'version "{version}"', text, count=1)
-          text = re.sub(r'sha256 arm:\s+"[^"]+"', f'sha256 arm:   "{arm_sha}"', text, count=1)
-          text = re.sub(r'intel:\s+"[^"]+"', f'intel: "{x64_sha}"', text, count=1)
+          text = re.sub(
+              r'sha256 arm:\s+"[^"]+",\s*\n\s*intel:\s+"[^"]+"',
+              f'sha256 arm:   "{arm_sha}",\n         intel: "{x64_sha}"',
+              text,
+              count=1,
+          )
           p.write_text(text, encoding="utf-8")
           PY
 
