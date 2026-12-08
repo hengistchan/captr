@@ -24,7 +24,7 @@ const AX_VALUE_CGSIZE_TYPE: AXValueType = 2;
 // SAFETY: Standard ApplicationServices C ABI symbols for macOS AXUIElement inspection.
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
-    fn AXUIElementCreateSystemWide() -> *const c_void;
+    fn AXUIElementCreateApplication(pid: i32) -> *const c_void;
     fn AXUIElementCopyElementAtPosition(
         application: *const c_void,
         x: f32,
@@ -45,6 +45,9 @@ unsafe extern "C" {
     fn CFRelease(cf: *const c_void);
 }
 
+/// Minimum UI-element width/height (in logical points) accepted from AX hit-testing.
+const MIN_AX_ELEMENT_EXTENT: f64 = 8.0;
+
 /// macOS [`UiElementDetector`] backed by `AXUIElementCopyElementAtPosition`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MacUiElementDetector;
@@ -53,30 +56,38 @@ impl UiElementDetector for MacUiElementDetector {
     fn hit_test_element(
         &self,
         global_point: LogicalPoint,
+        target_pid: Option<i32>,
     ) -> Result<Option<LogicalRect>, PlatformError> {
         if MacPermissionChecker.accessibility_status() != PermissionStatus::Granted {
             return Ok(None);
         }
 
-        // SAFETY: `AXUIElementCreateSystemWide` returns a newly created CF object
+        // Query the target application directly rather than `AXUIElementCreateSystemWide()`:
+        // while Captr's full-screen overlay is visible, system-wide hit-testing
+        // always strikes Captr's own overlay window and overrides every snap target.
+        let Some(pid) = target_pid.filter(|&p| p > 0) else {
+            return Ok(None);
+        };
+
+        // SAFETY: `AXUIElementCreateApplication` returns a newly created CF object
         // that we release via `CFRelease` before returning.
-        let system = unsafe { AXUIElementCreateSystemWide() };
-        if system.is_null() {
+        let app = unsafe { AXUIElementCreateApplication(pid) };
+        if app.is_null() {
             return Ok(None);
         }
 
         let mut element: *const c_void = ptr::null();
-        // SAFETY: `system` is non-null and `element` is a valid out-pointer.
+        // SAFETY: `app` is non-null and `element` is a valid out-pointer.
         let err = unsafe {
             AXUIElementCopyElementAtPosition(
-                system,
+                app,
                 global_point.x as f32,
                 global_point.y as f32,
                 &mut element,
             )
         };
-        // SAFETY: `system` was created by `AXUIElementCreateSystemWide`.
-        unsafe { CFRelease(system) };
+        // SAFETY: `app` was created by `AXUIElementCreateApplication`.
+        unsafe { CFRelease(app) };
 
         if err != AX_ERROR_SUCCESS || element.is_null() {
             return Ok(None);
@@ -86,7 +97,12 @@ impl UiElementDetector for MacUiElementDetector {
         // SAFETY: `element` was returned with +1 retain count by `AXUIElementCopyElementAtPosition`.
         unsafe { CFRelease(element) };
 
-        Ok(rect.filter(|r| !r.is_empty()))
+        Ok(rect.filter(|r| {
+            r.width.is_finite()
+                && r.height.is_finite()
+                && r.width >= MIN_AX_ELEMENT_EXTENT
+                && r.height >= MIN_AX_ELEMENT_EXTENT
+        }))
     }
 }
 

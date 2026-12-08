@@ -72,7 +72,11 @@ impl WindowDetector for NoopPlatform {
 }
 
 impl UiElementDetector for NoopPlatform {
-    fn hit_test_element(&self, _: LogicalPoint) -> Result<Option<LogicalRect>, PlatformError> {
+    fn hit_test_element(
+        &self,
+        _: LogicalPoint,
+        _: Option<i32>,
+    ) -> Result<Option<LogicalRect>, PlatformError> {
         Ok(None)
     }
 }

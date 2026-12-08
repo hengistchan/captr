@@ -26,6 +26,8 @@ pub struct WindowInfo {
 pub struct SnapTarget {
     /// Matched window ID.
     pub window_id: u32,
+    /// Owning process identifier of the matched window.
+    pub owner_pid: i32,
     /// Window bounds clamped to the target display, in display-local logical points.
     pub local_bounds: LogicalRect,
 }
@@ -82,6 +84,7 @@ impl WindowSnapshot {
             if let Some(clipped_global) = window.bounds.intersect(&display.bounds) {
                 return Some(SnapTarget {
                     window_id: window.id,
+                    owner_pid: window.owner_pid,
                     local_bounds: global_to_display_local(clipped_global, display),
                 });
             }

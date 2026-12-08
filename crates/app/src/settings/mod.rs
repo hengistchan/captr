@@ -1638,8 +1638,7 @@ impl Render for PreferencesView {
             self.cached_settings = self.settings.get();
             self.cached_settings_rev = rev;
         }
-        let current = self.cached_settings.clone();
-        let lang = resolve_language(current.language);
+        let lang = resolve_language(self.cached_settings.language);
         let t = strings(lang);
 
         let is_dark = cx.theme().is_dark();
@@ -1772,11 +1771,13 @@ impl Render for PreferencesView {
 
         let tab_content = match self.active_tab {
             PreferencesTab::General => {
-                div().child(self.render_general_tab(&current, lang, t, p, cx))
+                div().child(self.render_general_tab(&self.cached_settings, lang, t, p, cx))
             }
-            PreferencesTab::Toolbar => div().child(self.render_toolbar_tab(&current, t, p, cx)),
+            PreferencesTab::Toolbar => {
+                div().child(self.render_toolbar_tab(&self.cached_settings, t, p, cx))
+            }
             PreferencesTab::Permissions => {
-                div().child(self.render_permissions_tab(&current, t, p, cx))
+                div().child(self.render_permissions_tab(&self.cached_settings, t, p, cx))
             }
             PreferencesTab::Shortcuts => div().child(self.render_shortcuts_tab(t, p)),
         };

@@ -330,6 +330,8 @@ pub struct CaptureOverlayView {
     safe_area_top: f64,
     ui_element_snap_enabled: bool,
     last_ui_probe: Option<Instant>,
+    last_ui_probe_window_id: Option<u32>,
+    last_ui_probe_pos: Option<LogicalPoint>,
     cached_ui_rect: Option<LogicalRect>,
     ui_probe_in_flight: bool,
     ui_probe_seq: u64,
@@ -421,6 +423,8 @@ impl CaptureOverlayView {
             safe_area_top,
             ui_element_snap_enabled: cfg.ui_element_snap,
             last_ui_probe: None,
+            last_ui_probe_window_id: None,
+            last_ui_probe_pos: None,
             cached_ui_rect: None,
             ui_probe_in_flight: false,
             ui_probe_seq: 0,
@@ -538,6 +542,8 @@ impl CaptureOverlayView {
         self.ocr_seq = self.ocr_seq.wrapping_add(1);
         self.ocr_layer = None;
         self.last_ui_probe = None;
+        self.last_ui_probe_window_id = None;
+        self.last_ui_probe_pos = None;
         self.cached_ui_rect = None;
         self.ui_probe_in_flight = false;
         self.ui_probe_seq = self.ui_probe_seq.wrapping_add(1);
@@ -1621,74 +1627,105 @@ impl CaptureOverlayView {
 
         let ui_element_rect =
             if self.session.phase() == CapturePhase::HoverSnap && self.ui_element_snap_enabled {
-                let now = Instant::now();
-                let should_probe = !self.ui_probe_in_flight
-                    && self
-                        .last_ui_probe
-                        .is_none_or(|prev| now.duration_since(prev) >= UI_ELEMENT_PROBE_INTERVAL);
-                if should_probe {
-                    self.last_ui_probe = Some(now);
-                    self.ui_probe_in_flight = true;
+                // Resolve the target window from the pre-overlay Z-ordered snapshot
+                // so AXUIElement queries the target app directly instead of striking
+                // Captr's own full-screen overlay window. Skip AX probing for Captr's
+                // own PID (Preferences / Smart Pin) so the window-level snap is used.
+                let hit = self.window_snapshot.hit_test(pos, &self.display, None);
+                let hit_window_id = hit.as_ref().map(|target| target.window_id);
+                let target_pid = hit
+                    .map(|target| target.owner_pid)
+                    .filter(|&pid| pid != self.own_pid);
+
+                // Invalidate stale cached UI rect and any in-flight probe immediately
+                // when crossing into a different window or empty desktop.
+                if hit_window_id != self.last_ui_probe_window_id {
+                    self.last_ui_probe_window_id = hit_window_id;
+                    self.cached_ui_rect = None;
+                    self.last_ui_probe = None;
+                    self.last_ui_probe_pos = None;
                     self.ui_probe_seq = self.ui_probe_seq.wrapping_add(1);
-                    let seq = self.ui_probe_seq;
-                    let ui_elements = Arc::clone(&self.services.ui_elements);
-                    let disp_x = self.display.bounds.x;
-                    let disp_y = self.display.bounds.y;
-                    let global_pt = LogicalPoint::new(disp_x + pos.x, disp_y + pos.y);
-                    // Run AXUIElement Mach IPC off the main thread so 120Hz cursor
-                    // tracking and loupe updates never stall behind slow Electron/browser apps.
-                    cx.spawn(async move |weak, cx| {
-                        let local_rect =
-                            cx.background_executor()
+                }
+
+                if target_pid.is_none() {
+                    self.cached_ui_rect = None;
+                    None
+                } else {
+                    let moved_enough = self.last_ui_probe_pos.is_none_or(|prev| {
+                        (pos.x - prev.x).abs() >= 2.0 || (pos.y - prev.y).abs() >= 2.0
+                    });
+                    let now = Instant::now();
+                    let should_probe = !self.ui_probe_in_flight
+                        && moved_enough
+                        && self.last_ui_probe.is_none_or(|prev| {
+                            now.duration_since(prev) >= UI_ELEMENT_PROBE_INTERVAL
+                        });
+                    if should_probe {
+                        self.last_ui_probe = Some(now);
+                        self.last_ui_probe_pos = Some(pos);
+                        self.ui_probe_in_flight = true;
+                        self.ui_probe_seq = self.ui_probe_seq.wrapping_add(1);
+                        let seq = self.ui_probe_seq;
+                        let ui_elements = Arc::clone(&self.services.ui_elements);
+                        let disp_x = self.display.bounds.x;
+                        let disp_y = self.display.bounds.y;
+                        let global_pt = LogicalPoint::new(disp_x + pos.x, disp_y + pos.y);
+                        // Run AXUIElement Mach IPC off the main thread so 120Hz cursor
+                        // tracking and loupe updates never stall behind slow Electron/browser apps.
+                        cx.spawn(async move |weak, cx| {
+                            let local_rect = cx
+                                .background_executor()
                                 .spawn(async move {
-                                    ui_elements.hit_test_element(global_pt).ok().flatten().map(
-                                        |rect| {
+                                    ui_elements
+                                        .hit_test_element(global_pt, target_pid)
+                                        .ok()
+                                        .flatten()
+                                        .map(|rect| {
                                             LogicalRect::new(
                                                 rect.x - disp_x,
                                                 rect.y - disp_y,
                                                 rect.width,
                                                 rect.height,
                                             )
-                                        },
-                                    )
+                                        })
                                 })
                                 .await;
-                        let _ = weak.update(cx, |view, cx| {
-                            view.ui_probe_in_flight = false;
-                            if view.ui_probe_seq != seq
-                                || view.session.phase() != CapturePhase::HoverSnap
-                            {
-                                return;
-                            }
-                            if view.cached_ui_rect != local_rect {
-                                view.cached_ui_rect = local_rect;
-                                let prev_snap = view.session.hovered_snap();
-                                let cursor = view.session.cursor();
-                                view.session.on_pointer_move(
-                                    cursor,
-                                    &view.window_snapshot,
-                                    Some(view.own_pid),
-                                    local_rect,
-                                );
-                                if view.session.hovered_snap() != prev_snap {
-                                    cx.notify();
+                            let _ = weak.update(cx, |view, cx| {
+                                view.ui_probe_in_flight = false;
+                                if view.ui_probe_seq != seq
+                                    || view.session.phase() != CapturePhase::HoverSnap
+                                {
+                                    return;
                                 }
-                            }
-                        });
-                    })
-                    .detach();
+                                if view.cached_ui_rect != local_rect {
+                                    view.cached_ui_rect = local_rect;
+                                    let prev_snap = view.session.hovered_snap();
+                                    let cursor = view.session.cursor();
+                                    view.session.on_pointer_move(
+                                        cursor,
+                                        &view.window_snapshot,
+                                        None,
+                                        local_rect,
+                                    );
+                                    if view.session.hovered_snap() != prev_snap {
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                        })
+                        .detach();
+                    }
+                    self.cached_ui_rect
                 }
-                self.cached_ui_rect
             } else {
                 None
             };
 
-        self.session.on_pointer_move(
-            pos,
-            &self.window_snapshot,
-            Some(self.own_pid),
-            ui_element_rect,
-        );
+        // Overlays are hidden before `snapshot_windows` and reside at layer 1000
+        // (excluded by `MacWindowDetector`), so `None` lets users snap Captr's
+        // own Preferences and Smart Pin windows too.
+        self.session
+            .on_pointer_move(pos, &self.window_snapshot, None, ui_element_rect);
 
         if newly_active
             || self.session.cursor_physical() != prev_phys

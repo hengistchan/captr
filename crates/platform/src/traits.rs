@@ -171,11 +171,13 @@ pub trait WindowDetector: Send + Sync {
 /// Optional UI-element detector (e.g. `AXUIElement` on macOS) for fine-grained
 /// Smart Snap when Accessibility permission is granted.
 pub trait UiElementDetector: Send + Sync {
-    /// Returns the bounding rectangle of the UI control under `global_point`,
-    /// or `None` if unavailable or permission is not granted.
+    /// Returns the bounding rectangle of the UI control under `global_point`
+    /// within `target_pid`'s window hierarchy, or `None` if unavailable,
+    /// permission is not granted, or `target_pid` is `None`.
     fn hit_test_element(
         &self,
         global_point: LogicalPoint,
+        target_pid: Option<i32>,
     ) -> Result<Option<LogicalRect>, PlatformError>;
 }
 

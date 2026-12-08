@@ -1,9 +1,11 @@
 //! Fast in-memory desktop window snapshot via `CGWindowListCopyWindowInfo`.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 
 use captr_core::coords::LogicalRect;
 use captr_core::window::{WindowInfo, WindowSnapshot};
+use objc2_app_kit::NSRunningApplication;
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFDictionary, CFNumber, CFNumberType, CFRetained, CFString, CGRect,
     ConcreteType,
@@ -55,6 +57,7 @@ impl WindowDetector for MacWindowDetector {
 
         let count = list.count();
         let mut windows = Vec::with_capacity(count as usize);
+        let mut bundle_id_cache: HashMap<i32, Option<String>> = HashMap::new();
 
         for index in 0..count {
             // SAFETY: `index < list.count()`, and `CGWindowListCopyWindowInfo` returns
@@ -72,16 +75,42 @@ impl WindowDetector for MacWindowDetector {
             }
 
             let alpha = dict_f64(dict, "kCGWindowAlpha").unwrap_or(1.0);
+            if !alpha.is_finite() || alpha <= MIN_VISIBLE_WINDOW_ALPHA {
+                continue;
+            }
+
             let Some(bounds) = dict_rect(dict, "kCGWindowBounds") else {
                 continue;
             };
+            if !bounds.width.is_finite()
+                || !bounds.height.is_finite()
+                || bounds.width < MIN_SNAP_WINDOW_EXTENT
+                || bounds.height < MIN_SNAP_WINDOW_EXTENT
+            {
+                continue;
+            }
+            if layer >= SYSTEM_CHROME_LAYER_THRESHOLD && bounds.height <= MAX_MENU_BAR_STRIP_HEIGHT
+            {
+                continue;
+            }
+
+            let owner_pid = dict_i32(dict, "kCGWindowOwnerPID").unwrap_or(0);
             let owner_name = dict_string(dict, "kCGWindowOwnerName").unwrap_or_default();
-            if !should_include_window(layer, alpha, bounds, &owner_name) {
+            // Resolve locale-invariant bundle IDs only for system-chrome layers (>= 20)
+            // after cheap geometry/alpha guards, avoiding unnecessary AppKit lookups.
+            let owner_bundle_id = if layer >= SYSTEM_CHROME_LAYER_THRESHOLD {
+                bundle_id_cache
+                    .entry(owner_pid)
+                    .or_insert_with(|| bundle_id_for_pid(owner_pid))
+                    .as_deref()
+            } else {
+                None
+            };
+            if !should_include_window(layer, alpha, bounds, &owner_name, owner_bundle_id) {
                 continue;
             }
 
             let id = dict_i32(dict, "kCGWindowNumber").unwrap_or(0).max(0) as u32;
-            let owner_pid = dict_i32(dict, "kCGWindowOwnerPID").unwrap_or(0);
             let title = dict_string(dict, "kCGWindowName").unwrap_or_default();
             let is_on_screen = dict_bool(dict, "kCGWindowIsOnscreen").unwrap_or(true);
 
@@ -102,9 +131,34 @@ impl WindowDetector for MacWindowDetector {
     }
 }
 
+fn bundle_id_for_pid(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    objc2::rc::autoreleasepool(|_| {
+        let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
+        app.bundleIdentifier().map(|id| id.to_string())
+    })
+}
+
+/// Returns `true` for locale-invariant Apple system chrome bundle identifiers
+/// whose overlay/container windows (layer >= 20) should never capture Smart Snap.
+fn is_system_chrome_bundle_id(bundle_id: &str) -> bool {
+    matches!(
+        bundle_id,
+        "com.apple.dock" | "com.apple.notificationcenterui"
+    ) || bundle_id.starts_with("com.apple.wallpaper.")
+}
+
 /// Pure filter determining whether a `CGWindowListCopyWindowInfo` entry should
 /// participate in Smart Snap hit-testing.
-fn should_include_window(layer: i32, alpha: f64, bounds: LogicalRect, owner_name: &str) -> bool {
+fn should_include_window(
+    layer: i32,
+    alpha: f64,
+    bounds: LogicalRect,
+    owner_name: &str,
+    owner_bundle_id: Option<&str>,
+) -> bool {
     if !(0..=MAX_SNAP_WINDOW_LAYER).contains(&layer) {
         return false;
     }
@@ -118,6 +172,7 @@ fn should_include_window(layer: i32, alpha: f64, bounds: LogicalRect, owner_name
     {
         return false;
     }
+    // `WindowServer` is a non-localized Mach daemon with no bundle identifier.
     if owner_name == "Window Server" {
         return false;
     }
@@ -125,7 +180,7 @@ fn should_include_window(layer: i32, alpha: f64, bounds: LogicalRect, owner_name
         if bounds.height <= MAX_MENU_BAR_STRIP_HEIGHT {
             return false;
         }
-        if matches!(owner_name, "Dock" | "Wallpaper") {
+        if owner_bundle_id.is_some_and(is_system_chrome_bundle_id) {
             return false;
         }
     }
@@ -228,15 +283,16 @@ mod tests {
         let normal_rect = LogicalRect::new(100.0, 100.0, 800.0, 600.0);
         let popover_rect = LogicalRect::new(900.0, 38.0, 320.0, 420.0);
 
-        assert!(should_include_window(0, 1.0, normal_rect, "Safari"));
-        assert!(should_include_window(3, 1.0, normal_rect, "Raycast"));
-        assert!(should_include_window(8, 1.0, normal_rect, "Finder"));
-        assert!(should_include_window(19, 1.0, normal_rect, "Keynote"));
+        assert!(should_include_window(0, 1.0, normal_rect, "Safari", None));
+        assert!(should_include_window(3, 1.0, normal_rect, "Raycast", None));
+        assert!(should_include_window(8, 1.0, normal_rect, "Finder", None));
+        assert!(should_include_window(19, 1.0, normal_rect, "Keynote", None));
         assert!(should_include_window(
             25,
             1.0,
             popover_rect,
-            "Control Center"
+            "控制中心",
+            Some("com.apple.controlcenter")
         ));
     }
 
@@ -244,26 +300,50 @@ mod tests {
     fn excludes_out_of_range_layers() {
         let rect = LogicalRect::new(0.0, 0.0, 1440.0, 900.0);
 
-        assert!(!should_include_window(-1, 1.0, rect, "Wallpaper"));
-        assert!(!should_include_window(26, 1.0, rect, "SystemUIServer"));
-        assert!(!should_include_window(1000, 1.0, rect, "ScreenSaver"));
+        assert!(!should_include_window(
+            -1,
+            1.0,
+            rect,
+            "Wallpaper",
+            Some("com.apple.wallpaper.agent")
+        ));
+        assert!(!should_include_window(
+            26,
+            1.0,
+            rect,
+            "SystemUIServer",
+            Some("com.apple.systemuiserver")
+        ));
+        assert!(!should_include_window(1000, 1.0, rect, "ScreenSaver", None));
     }
 
     #[test]
     fn excludes_transparent_ghost_and_tiny_helper_windows() {
         let rect = LogicalRect::new(0.0, 0.0, 1440.0, 900.0);
 
-        assert!(!should_include_window(0, 0.0, rect, "Google Chrome"));
-        assert!(!should_include_window(0, 0.01, rect, "Electron"));
-        assert!(!should_include_window(0, f64::NAN, rect, "Electron"));
-        assert!(should_include_window(0, 0.02, rect, "Finder"));
+        assert!(!should_include_window(0, 0.0, rect, "Google Chrome", None));
+        assert!(!should_include_window(0, 0.01, rect, "Electron", None));
+        assert!(!should_include_window(0, f64::NAN, rect, "Electron", None));
+        assert!(should_include_window(0, 0.02, rect, "Finder", None));
 
         let tiny_width = LogicalRect::new(10.0, 10.0, 15.0, 200.0);
         let tiny_height = LogicalRect::new(10.0, 10.0, 200.0, 15.0);
         let min_ok = LogicalRect::new(10.0, 10.0, 16.0, 16.0);
-        assert!(!should_include_window(0, 1.0, tiny_width, "InputMethod"));
-        assert!(!should_include_window(0, 1.0, tiny_height, "InputMethod"));
-        assert!(should_include_window(0, 1.0, min_ok, "MiniPanel"));
+        assert!(!should_include_window(
+            0,
+            1.0,
+            tiny_width,
+            "InputMethod",
+            None
+        ));
+        assert!(!should_include_window(
+            0,
+            1.0,
+            tiny_height,
+            "InputMethod",
+            None
+        ));
+        assert!(should_include_window(0, 1.0, min_ok, "MiniPanel", None));
     }
 
     #[test]
@@ -278,17 +358,50 @@ mod tests {
             24,
             1.0,
             menu_bar_strip,
-            "Window Server"
+            "Window Server",
+            None
         ));
         assert!(!should_include_window(
             25,
             1.0,
             secondary_menu_bar,
-            "SystemUIServer"
+            "SystemUIServer",
+            Some("com.apple.systemuiserver")
         ));
-        assert!(!should_include_window(25, 1.0, status_item, "Bartender"));
-        assert!(!should_include_window(20, 1.0, dock_bar, "Dock"));
-        assert!(!should_include_window(20, 1.0, full_screen, "Wallpaper"));
-        assert!(!should_include_window(0, 1.0, full_screen, "Window Server"));
+        assert!(!should_include_window(
+            25,
+            1.0,
+            status_item,
+            "Bartender",
+            Some("com.surteesstudios.Bartender")
+        ));
+        assert!(!should_include_window(
+            20,
+            1.0,
+            dock_bar,
+            "程序坞",
+            Some("com.apple.dock")
+        ));
+        assert!(!should_include_window(
+            20,
+            1.0,
+            full_screen,
+            "墙纸",
+            Some("com.apple.wallpaper.agent")
+        ));
+        assert!(!should_include_window(
+            23,
+            1.0,
+            full_screen,
+            "通知中心",
+            Some("com.apple.notificationcenterui")
+        ));
+        assert!(!should_include_window(
+            0,
+            1.0,
+            full_screen,
+            "Window Server",
+            None
+        ));
     }
 }
