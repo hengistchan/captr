@@ -1,0 +1,591 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Captr — 开源原生 macOS 15+ 截屏与录屏工具</title>
+  <meta name="description" content="用 Rust 与 GPUI 打造的开源、GPU 加速 macOS 15+ 截屏与录屏工具。14 MB 闲置内存、74 ms 双屏抓取、120fps 智能吸附、硬件加速 MP4/GIF 录屏、离线 OCR 与原生贴图。" />
+  <meta property="og:title" content="Captr — Open-Source Native macOS 15+ Screenshot &amp; Screen Recording" />
+  <meta property="og:description" content="Snap, record, annotate, extract text, and pin — in a blink. Built with Rust &amp; GPUI for macOS 15+." />
+  <meta property="og:image" content="./assets/hero.jpg" />
+  <meta property="og:type" content="website" />
+  <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-32.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png" />
+  <script>
+    (function () {
+      try {
+        var savedTheme = localStorage.getItem('captr-theme');
+        var theme = savedTheme === 'dark' || savedTheme === 'light'
+          ? savedTheme
+          : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.setAttribute('data-theme', theme);
+        var savedLang = localStorage.getItem('captr-lang');
+        var lang = savedLang === 'zh-CN' || savedLang === 'en'
+          ? savedLang
+          : ((navigator.language || 'en').toLowerCase().indexOf('zh') === 0 ? 'zh-CN' : 'en');
+        document.documentElement.lang = lang;
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <!-- Sticky Navigation -->
+  <header class="site-header">
+    <div class="container nav-inner">
+      <a class="brand" href="#top">
+        <img class="brand-icon" src="./assets/icon-64.png" alt="Captr icon" width="28" height="28" />
+        <span>Captr</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary navigation">
+        <a href="#benchmarks" data-i18n="nav.benchmarks">性能</a>
+        <a href="#features" data-i18n="nav.features">功能</a>
+        <a href="#install" data-i18n="nav.install">安装</a>
+        <a href="#shortcuts" data-i18n="nav.shortcuts">快捷键</a>
+        <a href="#architecture" data-i18n="nav.architecture">架构</a>
+      </nav>
+
+      <div class="nav-actions">
+        <a class="nav-pill-btn" href="https://github.com/hengistchan/captr" target="_blank" rel="noopener noreferrer" aria-label="GitHub Repository">
+          <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/>
+          </svg>
+          <span class="nav-github-label" data-i18n="nav.github">GitHub</span>
+          <span class="star-count" id="nav-star-count"></span>
+        </a>
+
+        <button class="nav-pill-btn" id="lang-toggle" type="button" data-i18n-aria="nav.langToggleAria" aria-label="Switch language">EN</button>
+
+        <button class="nav-pill-btn nav-icon-btn" id="theme-toggle" type="button" data-i18n-aria="nav.themeToggleAria" aria-label="Toggle theme">
+          <svg id="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:none" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+          </svg>
+          <svg id="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+
+        <button class="nav-pill-btn nav-icon-btn mobile-menu-btn" id="mobile-menu-btn" type="button" aria-expanded="false" aria-controls="mobile-nav-drawer" data-i18n-aria="nav.menuAria" aria-label="Menu">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 7h16M4 12h16M4 17h16"></path>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="mobile-nav-drawer" id="mobile-nav-drawer">
+      <a href="#benchmarks" data-i18n="nav.benchmarks">性能</a>
+      <a href="#features" data-i18n="nav.features">功能</a>
+      <a href="#install" data-i18n="nav.install">安装</a>
+      <a href="#shortcuts" data-i18n="nav.shortcuts">快捷键</a>
+      <a href="#architecture" data-i18n="nav.architecture">架构</a>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero Section -->
+    <section class="hero">
+      <div class="container">
+        <div class="eyebrow" id="hero-eyebrow" data-i18n="hero.eyebrowFallback">macOS 15+ · 开源原生</div>
+        <h1 class="hero-title" data-i18n="hero.title">截取、录屏、标注、识字、贴图 —— 一气呵成。</h1>
+        <p class="hero-subtitle" data-i18n="hero.subtitle">
+          用 Rust 与 GPUI 打造的开源原生 macOS 15+ 截屏录屏工具。常驻菜单栏无 Dock 图标，14 MB 闲置内存，120fps 丝滑响应，全程不打断你的心流。
+        </p>
+
+        <!-- Non-macOS Gentle Notice -->
+        <div class="non-mac-banner" id="non-mac-banner" hidden>
+          <div class="non-mac-banner-head" data-i18n="hero.nonMacNoticeTitle">当前原生版本面向 macOS 15+</div>
+          <div>
+            <span id="non-mac-body"></span>
+            <a href="#architecture" data-i18n="hero.nonMacRoadmapCta">查看跨平台架构 →</a>
+          </div>
+        </div>
+
+        <!-- Smart Download CTAs -->
+        <div class="hero-cta-group">
+          <a class="btn btn-primary" id="hero-primary-download" href="https://github.com/hengistchan/captr/releases/latest">
+            <span id="hero-primary-label" data-i18n="hero.downloadArm64">下载 Apple Silicon 版</span>
+            <span class="btn-badge" id="hero-primary-badge" data-i18n="hero.recommendedTag">推荐本机</span>
+          </a>
+          <a class="btn btn-secondary" href="https://github.com/hengistchan/captr" target="_blank" rel="noopener noreferrer">
+            <span data-i18n="architecture.ctaRepo">前往 GitHub 仓库</span>
+          </a>
+        </div>
+
+        <div class="hero-meta-row">
+          <span id="hero-detected-platform" hidden></span>
+          <a id="hero-alt-download" href="https://github.com/hengistchan/captr/releases/latest" data-i18n="hero.otherArchArm64">Intel Mac (.dmg)</a>
+          <span class="meta-sep">·</span>
+          <a id="hero-checksums-link" href="https://github.com/hengistchan/captr/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="hero.checksumsLink">SHA256 校验</a>
+          <span class="meta-sep">·</span>
+          <a href="https://github.com/hengistchan/captr/releases" target="_blank" rel="noopener noreferrer" data-i18n="hero.allReleasesLink">全部版本</a>
+        </div>
+
+        <!-- Homebrew Quick Copy -->
+        <div class="brew-quickbar">
+          <div class="brew-quickbar-head">
+            <span class="brew-quickbar-label" data-i18n="hero.brewLabel">Homebrew 一键安装</span>
+            <button class="copy-btn" type="button" data-copy-target="hero-brew-cmd">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+              </svg>
+              <span class="copy-label" data-i18n="hero.copyBtn">复制</span>
+            </button>
+          </div>
+          <pre class="brew-quickbar-code" id="hero-brew-cmd">brew tap hengistchan/captr https://github.com/hengistchan/captr
+brew trust hengistchan/captr
+brew install --cask captr</pre>
+          <p class="brew-quickbar-hint" data-i18n="hero.brewCopyHint">复制后粘贴到 macOS 终端即可完成安装（含 Homebrew 7+ 信任命令）</p>
+        </div>
+
+        <!-- Hero Visual Showcase -->
+        <div class="hero-showcase">
+          <button class="media-frame" type="button" data-lightbox-src="./assets/hero.jpg" data-lightbox-caption-i18n="hero.heroCaption">
+            <img src="./assets/hero.jpg" alt="Captr — Snap, Record, Annotate &amp; Pin at 120fps" width="1376" height="768" fetchpriority="high" />
+            <span class="media-zoom-pill" data-i18n="features.zoomHint">点击查看大图</span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Benchmarks Strip -->
+    <section id="benchmarks" class="section-subtle">
+      <div class="container">
+        <div class="section-header">
+          <div class="eyebrow" data-i18n="benchmarks.eyebrow">Release 构建实测</div>
+          <h2 class="section-title" data-i18n="benchmarks.title">原生性能，克制到每一毫秒与每一兆内存</h2>
+          <p class="section-subtitle" data-i18n="benchmarks.subtitle">
+            基于 Rust、GPUI 与 Apple 原生框架（ScreenCaptureKit、Core Image、NSPanel + CALayer），告别 Electron 内存膨胀与卡顿。
+          </p>
+        </div>
+
+        <div class="bench-grid">
+          <div class="bench-card">
+            <div class="bench-value" data-i18n="benchmarks.m1Value">14.0 MB</div>
+            <div class="bench-label" data-i18n="benchmarks.m1Label">闲置脏内存</div>
+            <p class="bench-detail" data-i18n="benchmarks.m1Detail">vmmap TOTAL DIRTY，常驻菜单栏无 Dock 图标</p>
+          </div>
+          <div class="bench-card">
+            <div class="bench-value" data-i18n="benchmarks.m2Value">74 ms</div>
+            <div class="bench-label" data-i18n="benchmarks.m2Label">双屏 Retina 热截屏</div>
+            <p class="bench-detail" data-i18n="benchmarks.m2Detail">ScreenCaptureKit 按原生 backingScaleFactor 并行抓取</p>
+          </div>
+          <div class="bench-card">
+            <div class="bench-value" data-i18n="benchmarks.m3Value">0.10 ms</div>
+            <div class="bench-label" data-i18n="benchmarks.m3Label">原生贴图缩放延迟</div>
+            <p class="bench-detail" data-i18n="benchmarks.m3Detail">NSPanel + CALayer 架构，单张贴图仅占 4–6 MB 内存</p>
+          </div>
+          <div class="bench-card">
+            <div class="bench-value" data-i18n="benchmarks.m4Value">120 fps</div>
+            <div class="bench-label" data-i18n="benchmarks.m4Label">智能吸附与放大镜</div>
+            <p class="bench-detail" data-i18n="benchmarks.m4Detail">Core Image 模糊 2.32 ms · 滚动拼接 1.57 ms/帧</p>
+          </div>
+        </div>
+
+        <p class="bench-footnote" data-i18n="benchmarks.footnote">
+          以上数据均在 macOS 15+ Release 构建下实测验证。无后台 Electron 进程，无需常驻厚重编辑器窗口。
+        </p>
+      </div>
+    </section>
+
+    <!-- Core Features Showcase -->
+    <section id="features">
+      <div class="container">
+        <div class="section-header">
+          <div class="eyebrow" data-i18n="features.eyebrow">核心能力</div>
+          <h2 class="section-title" data-i18n="features.title">每一个高频场景，都在同一块屏幕上完成</h2>
+          <p class="section-subtitle" data-i18n="features.subtitle">
+            无需切换独立编辑器，也无需为录屏、长截图、离线 OCR 或悬浮贴图支付订阅费。
+          </p>
+        </div>
+
+        <div class="feature-stack">
+          <!-- 1. Screen Recording -->
+          <article class="feature-row">
+            <div class="feature-copy">
+              <div class="feature-badge">
+                <span class="rec-dot" aria-hidden="true"></span>
+                <span data-i18n="features.recBadge">硬件加速录屏</span>
+              </div>
+              <h3 class="feature-title" data-i18n="features.recTitle">MP4 &amp; 高清 GIF 录屏，录完即裁</h3>
+              <p class="feature-desc" data-i18n="features.recDesc"></p>
+              <ul class="feature-bullets">
+                <li data-i18n="features.recPoint1"></li>
+                <li data-i18n="features.recPoint2"></li>
+                <li data-i18n="features.recPoint3"></li>
+              </ul>
+            </div>
+            <div class="feature-visual">
+              <div class="rec-spec-panel">
+                <div class="rec-hud-mock" aria-hidden="true">
+                  <span class="rec-hud-left">
+                    <span class="rec-dot"></span>
+                    <span>00:18</span>
+                  </span>
+                  <div class="rec-hud-tags">
+                    <span class="rec-chip">HEVC 60fps</span>
+                    <span class="rec-chip">GIF Oklab/Wu</span>
+                    <span class="rec-chip">⌘⇧R</span>
+                  </div>
+                </div>
+                <div class="rec-stats-grid">
+                  <div class="rec-stat-box">
+                    <div class="rec-stat-val" data-i18n="features.recStat1Val">60 fps 原生</div>
+                    <div class="rec-stat-label" data-i18n="features.recStat1Label">预览帧率</div>
+                  </div>
+                  <div class="rec-stat-box">
+                    <div class="rec-stat-val" data-i18n="features.recStat2Val">MP4 无损直切</div>
+                    <div class="rec-stat-label" data-i18n="features.recStat2Label">裁剪方式</div>
+                  </div>
+                  <div class="rec-stat-box">
+                    <div class="rec-stat-val" data-i18n="features.recStat3Val">自动排除自身</div>
+                    <div class="rec-stat-label" data-i18n="features.recStat3Label">回声消除</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <!-- 2. Smart Snap & Loupe -->
+          <article class="feature-row reverse">
+            <div class="feature-copy">
+              <div class="feature-badge" data-i18n="features.snapBadge">多屏瞬时冻结</div>
+              <h3 class="feature-title" data-i18n="features.snapTitle">120fps 智能吸附 &amp; 圆形像素放大镜</h3>
+              <p class="feature-desc" data-i18n="features.snapDesc"></p>
+            </div>
+            <div class="feature-visual">
+              <button class="media-frame media-frame-subtle" type="button" data-lightbox-src="./assets/smart-snap-loupe.png" data-lightbox-caption-i18n="features.snapTitle">
+                <img src="./assets/smart-snap-loupe.png" alt="Captr Smart Snap and Circular Pixel Loupe" width="2560" height="1600" loading="lazy" />
+                <span class="media-zoom-pill" data-i18n="features.zoomHint">点击查看大图</span>
+              </button>
+            </div>
+          </article>
+
+          <!-- 3. Inline Annotations -->
+          <article class="feature-row">
+            <div class="feature-copy">
+              <div class="feature-badge" data-i18n="features.annoBadge">内联标注栏</div>
+              <h3 class="feature-title" data-i18n="features.annoTitle">轻量毛玻璃胶囊条，绝不遮挡画面</h3>
+              <p class="feature-desc" data-i18n="features.annoDesc"></p>
+            </div>
+            <div class="feature-visual">
+              <button class="media-frame media-frame-subtle" type="button" data-lightbox-src="./assets/annotations-toolbar.png" data-lightbox-caption-i18n="features.annoTitle">
+                <img src="./assets/annotations-toolbar.png" alt="Captr Inline Frosted-Glass Toolbar and Annotations" width="2560" height="1600" loading="lazy" />
+                <span class="media-zoom-pill" data-i18n="features.zoomHint">点击查看大图</span>
+              </button>
+            </div>
+          </article>
+
+          <!-- 4. In-Selection Offline OCR -->
+          <article class="feature-row reverse">
+            <div class="feature-copy">
+              <div class="feature-badge" data-i18n="features.ocrBadge">离线原位 OCR</div>
+              <h3 class="feature-title" data-i18n="features.ocrTitle">按 O 本地识字，直接划词复制</h3>
+              <p class="feature-desc" data-i18n="features.ocrDesc"></p>
+            </div>
+            <div class="feature-visual">
+              <button class="media-frame media-frame-subtle" type="button" data-lightbox-src="./assets/in-selection-ocr.png" data-lightbox-caption-i18n="features.ocrTitle">
+                <img src="./assets/in-selection-ocr.png" alt="Captr In-Selection Offline OCR" width="2560" height="1600" loading="lazy" />
+                <span class="media-zoom-pill" data-i18n="features.zoomHint">点击查看大图</span>
+              </button>
+            </div>
+          </article>
+
+          <!-- 5. Scrolling & Smart Pin Bento Pair -->
+          <div class="bento-two">
+            <article class="bento-card">
+              <div class="feature-badge" data-i18n="features.scrollBadge">双向滚动长截图</div>
+              <h3 class="feature-title" data-i18n="features.scrollTitle">流式无缝拼接长网页与代码</h3>
+              <p class="feature-desc" data-i18n="features.scrollDesc"></p>
+            </article>
+            <article class="bento-card">
+              <div class="feature-badge" data-i18n="features.pinBadge">纯原生浮窗贴图</div>
+              <h3 class="feature-title" data-i18n="features.pinTitle">按 P 钉在桌面，0.10 ms 丝滑缩放</h3>
+              <p class="feature-desc" data-i18n="features.pinDesc"></p>
+            </article>
+          </div>
+
+          <!-- 6. Native Preferences -->
+          <article class="feature-row">
+            <div class="feature-copy">
+              <div class="feature-badge" data-i18n="features.prefsBadge">macOS 原生偏好设置</div>
+              <h3 class="feature-title" data-i18n="features.prefsTitle">双语自适应、登录自启与渐进式权限</h3>
+              <p class="feature-desc" data-i18n="features.prefsDesc"></p>
+            </div>
+            <div class="feature-visual">
+              <div class="prefs-visual-grid">
+                <button class="media-frame media-frame-subtle" type="button" data-lightbox-src="./assets/preferences-general.png" data-lightbox-caption-i18n="features.prefsTitle">
+                  <img src="./assets/preferences-general.png" alt="Captr General Preferences" width="1120" height="936" loading="lazy" />
+                  <span class="media-zoom-pill" data-i18n="features.zoomHint">点击查看大图</span>
+                </button>
+                <button class="media-frame media-frame-subtle" type="button" data-lightbox-src="./assets/preferences-permissions.png" data-lightbox-caption-i18n="features.prefsTitle">
+                  <img src="./assets/preferences-permissions.png" alt="Captr Permissions Preferences" width="1120" height="936" loading="lazy" />
+                  <span class="media-zoom-pill" data-i18n="features.zoomHint">点击查看大图</span>
+                </button>
+              </div>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Installation & Onboarding -->
+    <section id="install" class="section-subtle">
+      <div class="container">
+        <div class="section-header">
+          <div class="eyebrow" data-i18n="install.eyebrow">安装与上手</div>
+          <h2 class="section-title" data-i18n="install.title">几秒钟完成安装，开箱即用</h2>
+          <p class="section-subtitle" data-i18n="install.subtitle">
+            支持 macOS 15 Sequoia 及以上版本，提供 Apple Silicon 与 Intel 双架构原生构建。
+          </p>
+        </div>
+
+        <div class="tabs-center">
+          <div class="tabs-bar" role="tablist" aria-label="Installation methods">
+            <button class="tab-btn" type="button" role="tab" aria-selected="true" data-install-tab="brew" data-i18n="install.tabBrew">Homebrew（推荐）</button>
+            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-install-tab="dmg" data-i18n="install.tabDmg">直接下载 DMG</button>
+            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-install-tab="source" data-i18n="install.tabSource">源码编译</button>
+          </div>
+        </div>
+
+        <!-- Homebrew Panel -->
+        <div class="install-panel" role="tabpanel" data-install-panel="brew">
+          <div class="code-block-group">
+            <div>
+              <div class="code-card-head">
+                <span class="code-card-title" data-i18n="install.brewInstallTitle">首次安装</span>
+                <button class="copy-btn" type="button" data-copy-target="install-brew-cmd">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                  </svg>
+                  <span class="copy-label" data-i18n="hero.copyBtn">复制</span>
+                </button>
+              </div>
+              <p class="code-card-note" data-i18n="install.brewInstallNote"></p>
+              <pre class="code-pre" id="install-brew-cmd">brew tap hengistchan/captr https://github.com/hengistchan/captr
+brew trust hengistchan/captr
+brew install --cask captr</pre>
+            </div>
+
+            <div>
+              <div class="code-card-head">
+                <span class="code-card-title" data-i18n="install.brewUpgradeTitle">后续一键升级</span>
+                <button class="copy-btn" type="button" data-copy-target="install-brew-upgrade">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                  </svg>
+                  <span class="copy-label" data-i18n="hero.copyBtn">复制</span>
+                </button>
+              </div>
+              <pre class="code-pre" id="install-brew-upgrade">brew upgrade --cask captr</pre>
+            </div>
+          </div>
+        </div>
+
+        <!-- Direct DMG Panel -->
+        <div class="install-panel" role="tabpanel" data-install-panel="dmg" hidden>
+          <div class="dmg-status-bar">
+            <span id="dmg-release-meta" data-i18n="install.dmgLoading">正在同步 GitHub 最新 Release 信息…</span>
+            <a href="https://github.com/hengistchan/captr/releases" target="_blank" rel="noopener noreferrer" data-i18n="hero.allReleasesLink">全部版本</a>
+          </div>
+
+          <div class="dmg-fallback-alert" id="dmg-fallback-alert" hidden data-i18n="install.dmgFallbackNotice"></div>
+
+          <div class="dmg-grid">
+            <div class="dmg-card" id="dmg-card-arm64">
+              <div class="dmg-card-head">
+                <div>
+                  <h3 class="dmg-card-title" data-i18n="install.dmgArm64Title">Apple Silicon (M1 / M2 / M3 / M4)</h3>
+                  <p class="dmg-card-sub" data-i18n="install.dmgArm64Sub"></p>
+                </div>
+                <span class="dmg-rec-pill" id="dmg-rec-arm64" hidden data-i18n="hero.recommendedTag">推荐本机</span>
+              </div>
+              <div class="dmg-card-foot">
+                <span class="dmg-size" id="dmg-size-arm64">arm64 .dmg</span>
+                <a class="btn btn-primary" id="dmg-link-arm64" href="https://github.com/hengistchan/captr/releases/latest" data-i18n="install.dmgDownloadBtn">下载 DMG</a>
+              </div>
+            </div>
+
+            <div class="dmg-card" id="dmg-card-x64">
+              <div class="dmg-card-head">
+                <div>
+                  <h3 class="dmg-card-title" data-i18n="install.dmgX64Title">Intel Mac (x86_64)</h3>
+                  <p class="dmg-card-sub" data-i18n="install.dmgX64Sub"></p>
+                </div>
+                <span class="dmg-rec-pill" id="dmg-rec-x64" hidden data-i18n="hero.recommendedTag">推荐本机</span>
+              </div>
+              <div class="dmg-card-foot">
+                <span class="dmg-size" id="dmg-size-x64">x64 .dmg</span>
+                <a class="btn btn-secondary" id="dmg-link-x64" href="https://github.com/hengistchan/captr/releases/latest" data-i18n="install.dmgDownloadBtn">下载 DMG</a>
+              </div>
+            </div>
+          </div>
+
+          <div class="dmg-verify-row">
+            <span data-i18n="install.dmgVerifyLabel">校验文件完整性：</span>
+            <a id="dmg-checksums-link" href="https://github.com/hengistchan/captr/releases/latest" target="_blank" rel="noopener noreferrer">SHA256SUMS.txt</a>
+          </div>
+        </div>
+
+        <!-- Source Panel -->
+        <div class="install-panel" role="tabpanel" data-install-panel="source" hidden>
+          <p class="code-card-note" data-i18n="install.sourceReqTitle"></p>
+          <div class="code-block-group">
+            <div>
+              <div class="code-card-head">
+                <span class="code-card-title" data-i18n="install.sourceRunTitle">克隆并运行菜单栏应用</span>
+                <button class="copy-btn" type="button" data-copy-target="install-source-run">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                  </svg>
+                  <span class="copy-label" data-i18n="hero.copyBtn">复制</span>
+                </button>
+              </div>
+              <pre class="code-pre" id="install-source-run">git clone https://github.com/hengistchan/captr.git
+cd captr
+cargo run -p captr-app</pre>
+            </div>
+
+            <div>
+              <div class="code-card-head">
+                <span class="code-card-title" data-i18n="install.sourceBundleTitle">打包独立 Captr.app</span>
+                <button class="copy-btn" type="button" data-copy-target="install-source-bundle">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                  </svg>
+                  <span class="copy-label" data-i18n="hero.copyBtn">复制</span>
+                </button>
+              </div>
+              <pre class="code-pre" id="install-source-bundle">./scripts/bundle-macos.sh</pre>
+            </div>
+          </div>
+        </div>
+
+        <!-- Permissions & In-App Update Loop Callouts -->
+        <div class="install-callouts">
+          <div class="callout-card">
+            <h3 class="callout-title" data-i18n="install.permTitle">渐进式隐私权限，按需开启</h3>
+            <p class="callout-body" data-i18n="install.permBody"></p>
+          </div>
+          <div class="callout-card">
+            <h3 class="callout-title" data-i18n="install.updateTitle">应用内检查更新 ↔ 浏览器闭环</h3>
+            <p class="callout-body" data-i18n="install.updateBody"></p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Shortcuts Cheat Sheet -->
+    <section id="shortcuts">
+      <div class="container">
+        <div class="section-header">
+          <div class="eyebrow" data-i18n="shortcuts.eyebrow">键盘优先</div>
+          <h2 class="section-title" data-i18n="shortcuts.title">快捷键速查表</h2>
+          <p class="section-subtitle" data-i18n="shortcuts.subtitle">
+            常用操作均支持单手直达，全局快捷键可在偏好设置中随时热切换。
+          </p>
+        </div>
+
+        <div class="shortcuts-wrap">
+          <div class="tabs-center">
+            <div class="tabs-bar" role="tablist" aria-label="Shortcut categories">
+              <button class="tab-btn" type="button" role="tab" aria-selected="true" data-shortcut-filter="all" data-i18n="shortcuts.filterAll">全部</button>
+              <button class="tab-btn" type="button" role="tab" aria-selected="false" data-shortcut-filter="global" data-i18n="shortcuts.filterGlobal">全局</button>
+              <button class="tab-btn" type="button" role="tab" aria-selected="false" data-shortcut-filter="capture" data-i18n="shortcuts.filterCapture">截屏选区</button>
+              <button class="tab-btn" type="button" role="tab" aria-selected="false" data-shortcut-filter="recording" data-i18n="shortcuts.filterRecording">录屏预览</button>
+              <button class="tab-btn" type="button" role="tab" aria-selected="false" data-shortcut-filter="pin" data-i18n="shortcuts.filterPin">悬浮贴图</button>
+            </div>
+          </div>
+
+          <div class="shortcuts-table-card">
+            <table class="shortcuts-table">
+              <thead>
+                <tr>
+                  <th data-i18n="shortcuts.colContext">场景</th>
+                  <th data-i18n="shortcuts.colAction">功能</th>
+                  <th data-i18n="shortcuts.colKeys">快捷键 / 手势</th>
+                </tr>
+              </thead>
+              <tbody id="shortcuts-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Architecture & Open Source -->
+    <section id="architecture" class="section-subtle">
+      <div class="container">
+        <div class="section-header">
+          <div class="eyebrow" data-i18n="architecture.eyebrow">架构与开源共建</div>
+          <h2 class="section-title" data-i18n="architecture.title">严格单向分层，为跨平台而生</h2>
+          <p class="section-subtitle" data-i18n="architecture.subtitle"></p>
+        </div>
+
+        <div class="arch-layers">
+          <div class="arch-card">
+            <div class="arch-crate" data-i18n="architecture.layer1Name">captr-app</div>
+            <div class="arch-role" data-i18n="architecture.layer1Role">GPUI 视图与编排层</div>
+            <p class="arch-desc" data-i18n="architecture.layer1Desc"></p>
+          </div>
+          <div class="arch-card">
+            <div class="arch-crate" data-i18n="architecture.layer2Name">captr-platform</div>
+            <div class="arch-role" data-i18n="architecture.layer2Role">跨平台 OS Trait 与系统适配层</div>
+            <p class="arch-desc" data-i18n="architecture.layer2Desc"></p>
+          </div>
+          <div class="arch-card">
+            <div class="arch-crate" data-i18n="architecture.layer3Name">captr-core</div>
+            <div class="arch-role" data-i18n="architecture.layer3Role">纯 Rust 领域层（零 OS/UI 依赖）</div>
+            <p class="arch-desc" data-i18n="architecture.layer3Desc"></p>
+          </div>
+        </div>
+
+        <div class="arch-actions">
+          <a class="btn btn-primary" href="https://github.com/hengistchan/captr/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer" data-i18n="architecture.ctaContribute">阅读贡献指南</a>
+          <a class="btn btn-secondary" href="https://github.com/hengistchan/captr/blob/main/crates/platform/src/traits.rs" target="_blank" rel="noopener noreferrer" data-i18n="architecture.ctaTraits">查看 Platform Traits</a>
+          <a class="btn btn-secondary" href="https://github.com/hengistchan/captr" target="_blank" rel="noopener noreferrer" data-i18n="architecture.ctaRepo">前往 GitHub 仓库</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Footer -->
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-left">
+        <a class="brand" href="#top">
+          <img class="brand-icon" src="./assets/icon-64.png" alt="Captr icon" width="24" height="24" />
+          <span>Captr</span>
+        </a>
+        <p class="footer-tagline" data-i18n="footer.tagline"></p>
+        <p class="footer-license" data-i18n="footer.license"></p>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/hengistchan/captr" target="_blank" rel="noopener noreferrer" data-i18n="footer.linksRepo">GitHub 仓库</a>
+        <a href="https://github.com/hengistchan/captr/releases" target="_blank" rel="noopener noreferrer" data-i18n="footer.linksReleases">发行版本</a>
+        <a href="https://github.com/hengistchan/captr/issues" target="_blank" rel="noopener noreferrer" data-i18n="footer.linksIssues">问题反馈</a>
+        <a href="https://github.com/hengistchan/captr/blob/main/README.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.linksReadmeEn">English README</a>
+        <a href="https://github.com/hengistchan/captr/blob/main/README.zh-CN.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.linksReadmeZh">中文 README</a>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Lightbox Modal -->
+  <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" hidden>
+    <button class="lightbox-close" id="lightbox-close" type="button" data-i18n-aria="lightbox.closeAria" aria-label="Close">&times;</button>
+    <div class="lightbox-content">
+      <img class="lightbox-img" id="lightbox-img" src="" alt="" />
+      <div class="lightbox-caption" id="lightbox-caption"></div>
+    </div>
+  </div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
