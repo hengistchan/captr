@@ -39,8 +39,8 @@ use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_cl
 use objc2_app_kit::{
     NSApplication, NSAutoresizingMaskOptions, NSBezierPath, NSColor, NSCursor, NSEvent,
     NSEventModifierFlags, NSFloatingWindowLevel, NSFont, NSFontAttributeName, NSFontWeightMedium,
-    NSForegroundColorAttributeName, NSLineCapStyle, NSLineJoinStyle, NSPanel, NSScreen, NSStringDrawing,
-    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindowAnimationBehavior,
+    NSForegroundColorAttributeName, NSLineCapStyle, NSLineJoinStyle, NSPanel, NSScreen,
+    NSStringDrawing, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindowAnimationBehavior,
     NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_foundation::CFRetained;
@@ -871,20 +871,22 @@ impl NativePinView {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Captr-Pin.png".to_owned());
 
-        std::thread::spawn(move || match crate::save_rgba_as_png(&rgba, phys_size, &path) {
-            Ok(()) => {
-                dispatch2::DispatchQueue::main().exec_async(move || {
-                    ACTIVE_PINS.with(|map| {
-                        if let Some(view) = map.borrow().get(&pin_id) {
-                            view.show_toast(display_name);
-                        }
+        std::thread::spawn(
+            move || match crate::save_rgba_as_png(&rgba, phys_size, &path) {
+                Ok(()) => {
+                    dispatch2::DispatchQueue::main().exec_async(move || {
+                        ACTIVE_PINS.with(|map| {
+                            if let Some(view) = map.borrow().get(&pin_id) {
+                                view.show_toast(display_name);
+                            }
+                        });
                     });
-                });
-            }
-            Err(err) => {
-                tracing::error!(error = %err, "failed to save native Smart Pin PNG");
-            }
-        });
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, "failed to save native Smart Pin PNG");
+                }
+            },
+        );
     }
 
     fn close_internal(&self) {
@@ -1231,11 +1233,13 @@ fn paint_status_toast(text: &str, view_height: f64, palette: PinChromePalette) {
     let pill_x = 8.0;
     let pill_y = (view_height - 8.0 - pill_h).max(8.0);
     let pill_rect = NSRect::new(NSPoint::new(pill_x, pill_y), NSSize::new(pill_w, pill_h));
-    fill_and_stroke_rounded_rect(pill_rect, PIN_BAR_INNER_RADIUS, palette.bg, palette.hairline);
-    ns_text.drawAtPoint_withAttributes(
-        NSPoint::new(pill_x + pad_x, pill_y + pad_y),
-        Some(&attrs),
+    fill_and_stroke_rounded_rect(
+        pill_rect,
+        PIN_BAR_INNER_RADIUS,
+        palette.bg,
+        palette.hairline,
     );
+    ns_text.drawAtPoint_withAttributes(NSPoint::new(pill_x + pad_x, pill_y + pad_y), Some(&attrs));
 }
 
 struct MainThreadPin {
