@@ -169,6 +169,11 @@ pub struct Strings {
     pub diagnostics_desc: &'static str,
     pub btn_export_logs: &'static str,
     pub logs_exported: &'static str,
+    pub hotkey_press_prompt: &'static str,
+    pub hotkey_click_to_record: &'static str,
+    pub hotkey_need_modifier: &'static str,
+    pub hotkey_unsupported_key: &'static str,
+    pub hotkey_reset: &'static str,
 }
 
 const EN: Strings = Strings {
@@ -316,6 +321,11 @@ const EN: Strings = Strings {
     diagnostics_desc: "Send anonymous crash & error reports (never screenshots, OCR text, or paths)",
     btn_export_logs: "Export Logs",
     logs_exported: "Diagnostic log exported",
+    hotkey_press_prompt: "Press shortcut… (Esc to cancel)",
+    hotkey_click_to_record: "Click to record",
+    hotkey_need_modifier: "Include ⌘, ⌥, or ⌃ (or use F1–F12)",
+    hotkey_unsupported_key: "Unsupported key for global shortcut",
+    hotkey_reset: "Reset",
 };
 
 const ZH_CN: Strings = Strings {
@@ -463,6 +473,11 @@ const ZH_CN: Strings = Strings {
     diagnostics_desc: "发送匿名崩溃与错误日志（绝不上报截图、OCR 文字或个人路径）",
     btn_export_logs: "导出诊断日志",
     logs_exported: "诊断日志已导出",
+    hotkey_press_prompt: "请按下快捷键…（Esc 取消）",
+    hotkey_click_to_record: "点击录制",
+    hotkey_need_modifier: "请包含 ⌘、⌥ 或 ⌃ 修饰键（或使用 F1–F12）",
+    hotkey_unsupported_key: "该按键不支持设为全局快捷键",
+    hotkey_reset: "重置",
 };
 
 /// Returns the static localized [`Strings`] table for `lang`.
@@ -560,12 +575,32 @@ pub fn fmt_pin_opacity(lang: ResolvedLanguage, pct: u32) -> String {
     }
 }
 
-/// Formats localized Preferences status note when shortcut changes.
+/// Formats localized Preferences status note when capture shortcut changes.
 #[must_use]
 pub fn fmt_hotkey_updated(lang: ResolvedLanguage, label: &str) -> String {
     match lang {
         ResolvedLanguage::En => format!("Capture shortcut updated to {label}"),
         ResolvedLanguage::ZhCn => format!("截图快捷键已更新为 {label}"),
+    }
+}
+
+/// Formats localized Preferences status note when record shortcut changes.
+#[must_use]
+pub fn fmt_record_hotkey_updated(lang: ResolvedLanguage, label: &str) -> String {
+    match lang {
+        ResolvedLanguage::En => format!("Record shortcut updated to {label}"),
+        ResolvedLanguage::ZhCn => format!("录屏快捷键已更新为 {label}"),
+    }
+}
+
+/// Formats localized Preferences status note when capture and record shortcuts collide.
+#[must_use]
+pub fn fmt_hotkey_conflict(lang: ResolvedLanguage, label: &str) -> String {
+    match lang {
+        ResolvedLanguage::En => {
+            format!("{label} is already assigned to the other shortcut")
+        }
+        ResolvedLanguage::ZhCn => format!("{label} 已被另一项快捷键占用"),
     }
 }
 

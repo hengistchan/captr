@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use captr_core::settings::{CaptureHotkeyPreset, RecordHotkeyPreset, ResolvedLanguage};
+use captr_core::settings::{Hotkey, ResolvedLanguage};
 
 use crate::error::PlatformError;
 use crate::traits::{
@@ -98,8 +98,8 @@ pub fn default_services() -> Result<PlatformServices, PlatformError> {
 /// Initializes the menu-bar-only app policy, system tray, and event-driven
 /// global hotkey listener, pushing [`ShellEvent`]s immediately to `on_event`.
 pub fn init_platform_shell(
-    initial_hotkey: CaptureHotkeyPreset,
-    initial_record_hotkey: RecordHotkeyPreset,
+    initial_hotkey: Hotkey,
+    initial_record_hotkey: Hotkey,
     initial_language: ResolvedLanguage,
     on_event: impl Fn(ShellEvent) + Send + Sync + 'static,
 ) -> Result<PlatformShellHandle, PlatformError> {

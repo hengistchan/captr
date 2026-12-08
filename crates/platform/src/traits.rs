@@ -7,7 +7,7 @@ use captr_core::annotation::AnnotationShape;
 use captr_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalRect, PhysicalSize};
 use captr_core::image::{PixelFormat, RgbaImageData, crop_to_rgba, swap_red_blue_in_place};
 use captr_core::recording::RecordingOptions;
-use captr_core::settings::{CaptureHotkeyPreset, RecordHotkeyPreset, ResolvedLanguage};
+use captr_core::settings::{Hotkey, ResolvedLanguage};
 use captr_core::window::WindowSnapshot;
 use raw_window_handle::RawWindowHandle;
 
@@ -376,13 +376,20 @@ pub trait WindowOverlayExt: Send + Sync {
 
     /// Re-registers the system-wide capture shortcut live (and updates the
     /// menu-bar label) without restarting Captr.
-    fn set_capture_hotkey(&self, _preset: CaptureHotkeyPreset) -> Result<(), PlatformError> {
+    fn set_capture_hotkey(&self, _hotkey: Hotkey) -> Result<(), PlatformError> {
         Ok(())
     }
 
     /// Re-registers the system-wide screen-recording shortcut live (and updates
     /// the menu-bar label) without restarting Captr.
-    fn set_record_hotkey(&self, _preset: RecordHotkeyPreset) -> Result<(), PlatformError> {
+    fn set_record_hotkey(&self, _hotkey: Hotkey) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    /// Temporarily suspends or resumes global capture/record hotkeys (used
+    /// while the user is recording a custom shortcut in Preferences so pressing
+    /// the existing hotkey does not fire an action).
+    fn set_hotkeys_suspended(&self, _suspended: bool) -> Result<(), PlatformError> {
         Ok(())
     }
 

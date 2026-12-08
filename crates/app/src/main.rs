@@ -137,7 +137,8 @@ fn bootstrap_app(cx: &mut App) {
         };
 
         tracing::info!(
-            hotkey = initial_hotkey.display_label(),
+            hotkey = %initial_hotkey.display_label(),
+            record_hotkey = %initial_record_hotkey.display_label(),
             "Captr menu-bar shell ready (event-driven)"
         );
 

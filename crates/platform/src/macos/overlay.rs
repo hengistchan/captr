@@ -1,7 +1,7 @@
 //! Native `NSWindow` overlay and Smart Pin configuration via `raw-window-handle`.
 
 use captr_core::coords::{LogicalRect, appkit_rect_to_top_left, top_left_rect_to_appkit};
-use captr_core::settings::{CaptureHotkeyPreset, RecordHotkeyPreset, ResolvedLanguage};
+use captr_core::settings::{Hotkey, ResolvedLanguage};
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{
@@ -429,12 +429,16 @@ impl WindowOverlayExt for MacWindowOverlayExt {
         Ok(())
     }
 
-    fn set_capture_hotkey(&self, preset: CaptureHotkeyPreset) -> Result<(), PlatformError> {
-        crate::macos::set_capture_hotkey(preset)
+    fn set_capture_hotkey(&self, hotkey: Hotkey) -> Result<(), PlatformError> {
+        crate::macos::set_capture_hotkey(hotkey)
     }
 
-    fn set_record_hotkey(&self, preset: RecordHotkeyPreset) -> Result<(), PlatformError> {
-        crate::macos::set_record_hotkey(preset)
+    fn set_record_hotkey(&self, hotkey: Hotkey) -> Result<(), PlatformError> {
+        crate::macos::set_record_hotkey(hotkey)
+    }
+
+    fn set_hotkeys_suspended(&self, suspended: bool) -> Result<(), PlatformError> {
+        crate::macos::set_hotkeys_suspended(suspended)
     }
 
     fn set_shell_language(&self, lang: ResolvedLanguage) -> Result<(), PlatformError> {

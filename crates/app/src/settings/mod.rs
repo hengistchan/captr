@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use captr_core::settings::{
-    AppSettings, CaptureHotkeyPreset, LanguagePreference, RecordHotkeyPreset, ResolvedLanguage,
+    AppSettings, Hotkey, HotkeyKey, HotkeyModifiers, LanguagePreference, ResolvedLanguage,
     SaveLocation, ThemePreference, ToolbarToolId,
 };
 use captr_platform::{
@@ -27,7 +27,8 @@ use gpui_kit::{
 };
 
 use crate::i18n::{
-    Strings, fmt_hotkey_failed, fmt_hotkey_updated, fmt_save_updated, resolve_language, strings,
+    Strings, fmt_hotkey_conflict, fmt_hotkey_failed, fmt_hotkey_updated, fmt_record_hotkey_updated,
+    fmt_save_updated, resolve_language, strings,
 };
 
 /// Active top-toolbar tab in [`PreferencesView`].
@@ -310,6 +311,12 @@ impl PreferencesWindowRegistry {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HotkeyTarget {
+    Capture,
+    Record,
+}
+
 #[derive(Debug, Clone, Default)]
 enum UpdateCheckState {
     #[default]
@@ -327,6 +334,7 @@ pub struct PreferencesView {
     registry: PreferencesWindowRegistry,
     active_tab: PreferencesTab,
     save_menu_open: bool,
+    recording_target: Option<HotkeyTarget>,
     focus_handle: FocusHandle,
     status_note: Option<String>,
     update_state: UpdateCheckState,
@@ -339,6 +347,9 @@ pub struct PreferencesView {
 
 impl Drop for PreferencesView {
     fn drop(&mut self) {
+        if self.recording_target.is_some() {
+            let _ = self.services.overlay.set_hotkeys_suspended(false);
+        }
         self.registry.clear();
     }
 }
@@ -358,10 +369,8 @@ impl PreferencesView {
         let cached_settings_rev = settings.revision();
         let initial_note = if captr_platform::startup_hotkey_failed() {
             let lang = resolve_language(cached_settings.language);
-            Some(fmt_hotkey_failed(
-                lang,
-                cached_settings.capture_hotkey.display_label(),
-            ))
+            let label = cached_settings.capture_hotkey.display_label();
+            Some(fmt_hotkey_failed(lang, &label))
         } else {
             None
         };
@@ -376,6 +385,7 @@ impl PreferencesView {
             registry,
             active_tab: PreferencesTab::General,
             save_menu_open: false,
+            recording_target: None,
             focus_handle,
             status_note: initial_note,
             update_state: UpdateCheckState::Idle,
@@ -459,6 +469,9 @@ impl PreferencesView {
     /// Switches the active toolbar tab.
     pub fn select_tab(&mut self, tab: PreferencesTab, cx: &mut Context<Self>) {
         if self.active_tab != tab {
+            if self.recording_target.take().is_some() {
+                let _ = self.services.overlay.set_hotkeys_suspended(false);
+            }
             self.active_tab = tab;
             self.save_menu_open = false;
             self.status_note = None;
@@ -469,35 +482,77 @@ impl PreferencesView {
         }
     }
 
-    fn select_hotkey(&mut self, preset: CaptureHotkeyPreset, cx: &mut Context<Self>) {
-        let lang = resolve_language(self.settings.get().language);
+    fn start_recording_hotkey(
+        &mut self,
+        target: HotkeyTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.recording_target == Some(target) {
+            self.cancel_recording_hotkey(cx);
+            return;
+        }
         self.save_menu_open = false;
-        match self.services.overlay.set_capture_hotkey(preset) {
+        self.recording_target = Some(target);
+        self.status_note = None;
+        let _ = self.services.overlay.set_hotkeys_suspended(true);
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn cancel_recording_hotkey(&mut self, cx: &mut Context<Self>) {
+        if self.recording_target.take().is_some() {
+            let _ = self.services.overlay.set_hotkeys_suspended(false);
+            cx.notify();
+        }
+    }
+
+    fn apply_hotkey(&mut self, target: HotkeyTarget, hotkey: Hotkey, cx: &mut Context<Self>) {
+        let current = self.settings.get();
+        let lang = resolve_language(current.language);
+        let label = hotkey.display_label();
+        let other = match target {
+            HotkeyTarget::Capture => current.record_hotkey,
+            HotkeyTarget::Record => current.capture_hotkey,
+        };
+        if hotkey == other {
+            self.status_note = Some(fmt_hotkey_conflict(lang, &label));
+            cx.notify();
+            return;
+        }
+
+        let result = match target {
+            HotkeyTarget::Capture => self.services.overlay.set_capture_hotkey(hotkey),
+            HotkeyTarget::Record => self.services.overlay.set_record_hotkey(hotkey),
+        };
+        self.recording_target = None;
+        let _ = self.services.overlay.set_hotkeys_suspended(false);
+
+        match result {
             Ok(()) => {
-                self.settings.update(|s| s.capture_hotkey = preset);
-                self.status_note = Some(fmt_hotkey_updated(lang, preset.display_label()));
+                self.settings.update(|s| match target {
+                    HotkeyTarget::Capture => s.capture_hotkey = hotkey,
+                    HotkeyTarget::Record => s.record_hotkey = hotkey,
+                });
+                self.status_note = Some(match target {
+                    HotkeyTarget::Capture => fmt_hotkey_updated(lang, &label),
+                    HotkeyTarget::Record => fmt_record_hotkey_updated(lang, &label),
+                });
             }
             Err(err) => {
-                tracing::warn!(error = %err, "failed to register selected capture hotkey");
-                self.status_note = Some(fmt_hotkey_failed(lang, preset.display_label()));
+                tracing::warn!(error = %err, hotkey = %label, "failed to register custom hotkey");
+                self.status_note = Some(fmt_hotkey_failed(lang, &label));
             }
         }
         cx.notify();
     }
 
-    fn select_record_hotkey(&mut self, preset: RecordHotkeyPreset, cx: &mut Context<Self>) {
-        let lang = resolve_language(self.settings.get().language);
-        match self.services.overlay.set_record_hotkey(preset) {
-            Ok(()) => {
-                self.settings.update(|s| s.record_hotkey = preset);
-                self.status_note = Some(fmt_hotkey_updated(lang, preset.display_label()));
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to register record hotkey");
-                self.status_note = Some(fmt_hotkey_failed(lang, preset.display_label()));
-            }
-        }
-        cx.notify();
+    fn reset_hotkey(&mut self, target: HotkeyTarget, cx: &mut Context<Self>) {
+        let default = match target {
+            HotkeyTarget::Capture => Hotkey::DEFAULT_CAPTURE,
+            HotkeyTarget::Record => Hotkey::DEFAULT_RECORD,
+        };
+        self.apply_hotkey(target, default, cx);
     }
 
     fn select_save_location(&mut self, loc: SaveLocation, cx: &mut Context<Self>) {
@@ -607,6 +662,54 @@ impl PreferencesView {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(target) = self.recording_target {
+            let key = event.keystroke.key.as_str();
+            let mods = HotkeyModifiers {
+                cmd: event.keystroke.modifiers.platform,
+                ctrl: event.keystroke.modifiers.control,
+                alt: event.keystroke.modifiers.alt,
+                shift: event.keystroke.modifiers.shift,
+            };
+            if key == "escape" && mods.is_empty() {
+                self.cancel_recording_hotkey(cx);
+                cx.stop_propagation();
+                return;
+            }
+            if matches!(
+                key,
+                "shift"
+                    | "control"
+                    | "alt"
+                    | "platform"
+                    | "meta"
+                    | "command"
+                    | "option"
+                    | "capslock"
+                    | "fn"
+            ) {
+                cx.stop_propagation();
+                return;
+            }
+            let lang = resolve_language(self.settings.get().language);
+            let t = strings(lang);
+            let Some(parsed_key) = HotkeyKey::from_token(key) else {
+                self.status_note = Some(t.hotkey_unsupported_key.to_string());
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            };
+            let hotkey = Hotkey::new(mods, parsed_key);
+            if !hotkey.is_valid() {
+                self.status_note = Some(t.hotkey_need_modifier.to_string());
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            cx.stop_propagation();
+            self.apply_hotkey(target, hotkey, cx);
+            return;
+        }
+
         let key = event.keystroke.key.as_str();
         let cmd = event.keystroke.modifiers.platform;
         let shift = event.keystroke.modifiers.shift;
@@ -646,37 +749,159 @@ impl PreferencesView {
         }
     }
 
+    fn render_hotkey_recorder(
+        &self,
+        target: HotkeyTarget,
+        hotkey: Hotkey,
+        default_hotkey: Hotkey,
+        t: &'static Strings,
+        p: NativePalette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let is_recording = self.recording_target == Some(target);
+        let is_custom = hotkey != default_hotkey;
+        let recorder_id = match target {
+            HotkeyTarget::Capture => "capture-hotkey-recorder",
+            HotkeyTarget::Record => "record-hotkey-recorder",
+        };
+        let reset_id = match target {
+            HotkeyTarget::Capture => "capture-hotkey-reset",
+            HotkeyTarget::Record => "record-hotkey-reset",
+        };
+
+        let mut row = div()
+            .w_full()
+            .p(px(3.0))
+            .rounded(px(8.0))
+            .bg(if is_recording {
+                p.blue_tint_bg
+            } else {
+                p.track_bg
+            })
+            .border_1()
+            .border_color(if is_recording {
+                p.blue_tint_border
+            } else {
+                p.subtle_border
+            })
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .id(recorder_id)
+                    .flex_1()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .hover(|s| {
+                        s.bg(if is_recording {
+                            p.blue_tint_hover
+                        } else {
+                            p.hover_bg
+                        })
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.start_recording_hotkey(target, window, cx);
+                    }))
+                    .child(if is_recording {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                svg()
+                                    .path("icons/keyboard.svg")
+                                    .size(px(13.0))
+                                    .text_color(p.blue_tint_fg),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.blue_tint_fg)
+                                    .child(t.hotkey_press_prompt),
+                            )
+                    } else {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(p.segment_active_bg)
+                                    .border_1()
+                                    .border_color(p.btn_border)
+                                    .text_xs()
+                                    .text_color(p.active_fg)
+                                    .child(hotkey.display_label()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(p.caption)
+                                    .child(t.hotkey_click_to_record),
+                            )
+                    }),
+            );
+
+        if is_custom && !is_recording {
+            row = row.child(
+                div()
+                    .id(reset_id)
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(5.0))
+                    .bg(p.btn_bg)
+                    .border_1()
+                    .border_color(p.btn_border)
+                    .hover(|s| s.bg(p.btn_hover))
+                    .active(|s| s.bg(p.tab_active_bg))
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(p.fg)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.reset_hotkey(target, cx);
+                    }))
+                    .child(t.hotkey_reset),
+            );
+        }
+
+        row
+    }
+
     fn render_general_tab(
         &self,
         current: &AppSettings,
         lang: ResolvedLanguage,
         t: &'static Strings,
         p: NativePalette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let mut hotkey_seg = mac_segmented_track(p);
-        for (idx, preset) in CaptureHotkeyPreset::all().iter().copied().enumerate() {
-            let active = current.capture_hotkey == preset;
-            hotkey_seg = hotkey_seg.child(mac_segment(
-                ("hotkey", idx),
-                preset.display_label(),
-                active,
-                p,
-                cx.listener(move |this, _, _, cx| this.select_hotkey(preset, cx)),
-            ));
-        }
-
-        let mut record_hotkey_seg = mac_segmented_track(p);
-        for (idx, preset) in RecordHotkeyPreset::all().iter().copied().enumerate() {
-            let active = current.record_hotkey == preset;
-            record_hotkey_seg = record_hotkey_seg.child(mac_segment(
-                ("record-hotkey", idx),
-                preset.display_label(),
-                active,
-                p,
-                cx.listener(move |this, _, _, cx| this.select_record_hotkey(preset, cx)),
-            ));
-        }
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let capture_recorder = self.render_hotkey_recorder(
+            HotkeyTarget::Capture,
+            current.capture_hotkey,
+            Hotkey::DEFAULT_CAPTURE,
+            t,
+            p,
+            cx,
+        );
+        let record_recorder = self.render_hotkey_recorder(
+            HotkeyTarget::Record,
+            current.record_hotkey,
+            Hotkey::DEFAULT_RECORD,
+            t,
+            p,
+            cx,
+        );
 
         let save_display = format_save_display(current, lang, t);
         let mut save_row = div()
@@ -831,11 +1056,12 @@ impl PreferencesView {
                 t.capture_shortcut,
                 t.colon,
                 div()
+                    .w_full()
                     .flex()
                     .flex_col()
                     .items_start()
                     .gap(px(5.0))
-                    .child(hotkey_seg)
+                    .child(capture_recorder)
                     .child(caption_text(t.capture_shortcut_desc, p)),
                 p,
             ))
@@ -843,11 +1069,12 @@ impl PreferencesView {
                 t.record_shortcut,
                 t.colon,
                 div()
+                    .w_full()
                     .flex()
                     .flex_col()
                     .items_start()
                     .gap(px(5.0))
-                    .child(record_hotkey_seg)
+                    .child(record_recorder)
                     .child(caption_text(t.record_shortcut_desc, p)),
                 p,
             ))
@@ -942,8 +1169,8 @@ impl PreferencesView {
         &self,
         t: &'static Strings,
         p: NativePalette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let mut row = div().flex().items_center().gap(px(8.0)).flex_wrap();
         let checking = matches!(self.update_state, UpdateCheckState::Checking);
         row = row.child(
@@ -1047,8 +1274,8 @@ impl PreferencesView {
         current: &AppSettings,
         t: &'static Strings,
         p: NativePalette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let screen_ok = self.screen_recording_granted;
         let ax_ok = self.accessibility_granted;
 
@@ -1182,8 +1409,8 @@ impl PreferencesView {
         current: &AppSettings,
         t: &'static Strings,
         p: NativePalette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let visible = &current.toolbar.visible_tools;
         let hidden: Vec<ToolbarToolId> = ToolbarToolId::all()
             .into_iter()

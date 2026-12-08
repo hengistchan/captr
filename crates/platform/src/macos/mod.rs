@@ -52,7 +52,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use captr_core::coords::PhysicalSize;
-use captr_core::settings::{CaptureHotkeyPreset, RecordHotkeyPreset, ResolvedLanguage};
+use captr_core::settings::{Hotkey, HotkeyKey, ResolvedLanguage};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager as NativeHotKeyManager, HotKeyState};
 use objc2::rc::Retained;
@@ -89,9 +89,12 @@ pub fn startup_hotkey_failed() -> bool {
 struct LiveCaptureHotkey {
     manager: NativeHotKeyManager,
     current: HotKey,
-    current_preset: CaptureHotkeyPreset,
+    current_hotkey: Hotkey,
+    current_registered: bool,
     current_record: HotKey,
-    current_record_preset: RecordHotkeyPreset,
+    current_record_hotkey: Hotkey,
+    current_record_registered: bool,
+    suspended: bool,
     current_lang: ResolvedLanguage,
     capture_menu_item: MenuItem,
     record_menu_item: MenuItem,
@@ -102,20 +105,20 @@ struct LiveCaptureHotkey {
 
 fn tray_labels(
     lang: ResolvedLanguage,
-    preset: CaptureHotkeyPreset,
-    record_preset: RecordHotkeyPreset,
+    capture_hotkey: Hotkey,
+    record_hotkey: Hotkey,
 ) -> (String, String, &'static str, &'static str, &'static str) {
     match lang {
         ResolvedLanguage::En => (
-            format!("Capture Area ({})", preset.display_label()),
-            format!("Record Screen ({})", record_preset.display_label()),
+            format!("Capture Area ({})", capture_hotkey.display_label()),
+            format!("Record Screen ({})", record_hotkey.display_label()),
             "Preferences…",
             "Check for Updates…",
             "Quit Captr",
         ),
         ResolvedLanguage::ZhCn => (
-            format!("截取区域 ({})", preset.display_label()),
-            format!("录制屏幕 ({})", record_preset.display_label()),
+            format!("截取区域 ({})", capture_hotkey.display_label()),
+            format!("录制屏幕 ({})", record_hotkey.display_label()),
             "偏好设置…",
             "检查更新…",
             "退出 Captr",
@@ -130,48 +133,135 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
-fn preset_to_hotkey(preset: CaptureHotkeyPreset) -> HotKey {
-    match preset {
-        CaptureHotkeyPreset::CmdShiftX => {
-            HotKey::new(Some(Modifiers::META | Modifiers::SHIFT), Code::KeyX)
-        }
-        CaptureHotkeyPreset::CmdShift4 => {
-            HotKey::new(Some(Modifiers::META | Modifiers::SHIFT), Code::Digit4)
-        }
-        CaptureHotkeyPreset::CmdShiftA => {
-            HotKey::new(Some(Modifiers::META | Modifiers::SHIFT), Code::KeyA)
-        }
-        CaptureHotkeyPreset::AltShiftX => {
-            HotKey::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyX)
-        }
-        CaptureHotkeyPreset::CtrlShiftX => {
-            HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyX)
-        }
+fn hotkey_to_native(hotkey: Hotkey) -> HotKey {
+    let mut mods = Modifiers::empty();
+    if hotkey.modifiers.cmd {
+        mods |= Modifiers::META;
     }
+    if hotkey.modifiers.ctrl {
+        mods |= Modifiers::CONTROL;
+    }
+    if hotkey.modifiers.alt {
+        mods |= Modifiers::ALT;
+    }
+    if hotkey.modifiers.shift {
+        mods |= Modifiers::SHIFT;
+    }
+    let mods_opt = (!mods.is_empty()).then_some(mods);
+    let code = match hotkey.key {
+        HotkeyKey::A => Code::KeyA,
+        HotkeyKey::B => Code::KeyB,
+        HotkeyKey::C => Code::KeyC,
+        HotkeyKey::D => Code::KeyD,
+        HotkeyKey::E => Code::KeyE,
+        HotkeyKey::F => Code::KeyF,
+        HotkeyKey::G => Code::KeyG,
+        HotkeyKey::H => Code::KeyH,
+        HotkeyKey::I => Code::KeyI,
+        HotkeyKey::J => Code::KeyJ,
+        HotkeyKey::K => Code::KeyK,
+        HotkeyKey::L => Code::KeyL,
+        HotkeyKey::M => Code::KeyM,
+        HotkeyKey::N => Code::KeyN,
+        HotkeyKey::O => Code::KeyO,
+        HotkeyKey::P => Code::KeyP,
+        HotkeyKey::Q => Code::KeyQ,
+        HotkeyKey::R => Code::KeyR,
+        HotkeyKey::S => Code::KeyS,
+        HotkeyKey::T => Code::KeyT,
+        HotkeyKey::U => Code::KeyU,
+        HotkeyKey::V => Code::KeyV,
+        HotkeyKey::W => Code::KeyW,
+        HotkeyKey::X => Code::KeyX,
+        HotkeyKey::Y => Code::KeyY,
+        HotkeyKey::Z => Code::KeyZ,
+        HotkeyKey::Digit0 => Code::Digit0,
+        HotkeyKey::Digit1 => Code::Digit1,
+        HotkeyKey::Digit2 => Code::Digit2,
+        HotkeyKey::Digit3 => Code::Digit3,
+        HotkeyKey::Digit4 => Code::Digit4,
+        HotkeyKey::Digit5 => Code::Digit5,
+        HotkeyKey::Digit6 => Code::Digit6,
+        HotkeyKey::Digit7 => Code::Digit7,
+        HotkeyKey::Digit8 => Code::Digit8,
+        HotkeyKey::Digit9 => Code::Digit9,
+        HotkeyKey::F1 => Code::F1,
+        HotkeyKey::F2 => Code::F2,
+        HotkeyKey::F3 => Code::F3,
+        HotkeyKey::F4 => Code::F4,
+        HotkeyKey::F5 => Code::F5,
+        HotkeyKey::F6 => Code::F6,
+        HotkeyKey::F7 => Code::F7,
+        HotkeyKey::F8 => Code::F8,
+        HotkeyKey::F9 => Code::F9,
+        HotkeyKey::F10 => Code::F10,
+        HotkeyKey::F11 => Code::F11,
+        HotkeyKey::F12 => Code::F12,
+        HotkeyKey::Space => Code::Space,
+        HotkeyKey::Tab => Code::Tab,
+        HotkeyKey::Enter => Code::Enter,
+        HotkeyKey::Backspace => Code::Backspace,
+        HotkeyKey::Delete => Code::Delete,
+        HotkeyKey::Minus => Code::Minus,
+        HotkeyKey::Equal => Code::Equal,
+        HotkeyKey::BracketLeft => Code::BracketLeft,
+        HotkeyKey::BracketRight => Code::BracketRight,
+        HotkeyKey::Backslash => Code::Backslash,
+        HotkeyKey::Semicolon => Code::Semicolon,
+        HotkeyKey::Quote => Code::Quote,
+        HotkeyKey::Comma => Code::Comma,
+        HotkeyKey::Period => Code::Period,
+        HotkeyKey::Slash => Code::Slash,
+        HotkeyKey::Backquote => Code::Backquote,
+        HotkeyKey::Up => Code::ArrowUp,
+        HotkeyKey::Down => Code::ArrowDown,
+        HotkeyKey::Left => Code::ArrowLeft,
+        HotkeyKey::Right => Code::ArrowRight,
+    };
+    HotKey::new(mods_opt, code)
 }
 
-fn record_preset_to_hotkey(preset: RecordHotkeyPreset) -> HotKey {
-    match preset {
-        RecordHotkeyPreset::CmdShiftR => {
-            HotKey::new(Some(Modifiers::META | Modifiers::SHIFT), Code::KeyR)
+/// Temporarily suspends or resumes the global capture and screen-recording
+/// hotkeys on the macOS main thread (used while recording a new shortcut).
+pub(crate) fn set_hotkeys_suspended(suspended: bool) -> Result<(), PlatformError> {
+    let _mtm = MainThreadMarker::new().ok_or(PlatformError::NotMainThread)?;
+
+    LIVE_CAPTURE_HOTKEY.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(live) = guard.as_mut() else {
+            return Ok(());
+        };
+        if suspended {
+            if !live.suspended {
+                if live.current_registered {
+                    let _ = live.manager.unregister(live.current);
+                    live.current_registered = false;
+                }
+                if live.current_record_registered {
+                    let _ = live.manager.unregister(live.current_record);
+                    live.current_record_registered = false;
+                }
+                live.suspended = true;
+            }
+        } else {
+            if !live.current_registered && live.manager.register(live.current).is_ok() {
+                live.current_registered = true;
+            }
+            if !live.current_record_registered && live.manager.register(live.current_record).is_ok()
+            {
+                live.current_record_registered = true;
+            }
+            live.suspended = false;
         }
-        RecordHotkeyPreset::CmdShift5 => {
-            HotKey::new(Some(Modifiers::META | Modifiers::SHIFT), Code::Digit5)
-        }
-        RecordHotkeyPreset::AltShiftR => {
-            HotKey::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyR)
-        }
-        RecordHotkeyPreset::CtrlShiftR => {
-            HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyR)
-        }
-    }
+        Ok(())
+    })
 }
 
 /// Re-registers the global capture shortcut live on the macOS main thread and
 /// updates the menu-bar `"Capture Area (...)"` label.
-pub(crate) fn set_capture_hotkey(preset: CaptureHotkeyPreset) -> Result<(), PlatformError> {
+pub(crate) fn set_capture_hotkey(hotkey: Hotkey) -> Result<(), PlatformError> {
     let _mtm = MainThreadMarker::new().ok_or(PlatformError::NotMainThread)?;
-    let next = preset_to_hotkey(preset);
+    let next = hotkey_to_native(hotkey);
 
     LIVE_CAPTURE_HOTKEY.with(|cell| {
         let mut guard = cell.borrow_mut();
@@ -179,22 +269,32 @@ pub(crate) fn set_capture_hotkey(preset: CaptureHotkeyPreset) -> Result<(), Plat
             return Ok(());
         };
         if live.current.id() == next.id() {
+            if !live.current_registered && live.manager.register(live.current).is_ok() {
+                live.current_registered = true;
+            }
             return Ok(());
         }
-        let _ = live.manager.unregister(live.current);
+        let was_registered = live.current_registered;
+        if was_registered {
+            let _ = live.manager.unregister(live.current);
+            live.current_registered = false;
+        }
         if let Err(err) = live.manager.register(next) {
             // Roll back to previous shortcut if macOS rejects the new combo.
-            let _ = live.manager.register(live.current);
+            if was_registered && live.manager.register(live.current).is_ok() {
+                live.current_registered = true;
+            }
             return Err(PlatformError::Hotkey(err.to_string()));
         }
         live.current = next;
-        live.current_preset = preset;
+        live.current_hotkey = hotkey;
+        live.current_registered = true;
         ACTIVE_CAPTURE_HOTKEY_ID.store(next.id(), Ordering::Release);
         let (capture_text, _, _, _, _) =
-            tray_labels(live.current_lang, preset, live.current_record_preset);
+            tray_labels(live.current_lang, hotkey, live.current_record_hotkey);
         live.capture_menu_item.set_text(capture_text);
         tracing::info!(
-            hotkey = preset.display_label(),
+            hotkey = %hotkey.display_label(),
             hotkey_id = next.id(),
             "updated global capture hotkey live"
         );
@@ -204,9 +304,9 @@ pub(crate) fn set_capture_hotkey(preset: CaptureHotkeyPreset) -> Result<(), Plat
 
 /// Re-registers the global screen-recording shortcut live on the macOS main
 /// thread and updates the menu-bar `"Record Screen (...)"` label.
-pub(crate) fn set_record_hotkey(preset: RecordHotkeyPreset) -> Result<(), PlatformError> {
+pub(crate) fn set_record_hotkey(hotkey: Hotkey) -> Result<(), PlatformError> {
     let _mtm = MainThreadMarker::new().ok_or(PlatformError::NotMainThread)?;
-    let next = record_preset_to_hotkey(preset);
+    let next = hotkey_to_native(hotkey);
 
     LIVE_CAPTURE_HOTKEY.with(|cell| {
         let mut guard = cell.borrow_mut();
@@ -214,20 +314,31 @@ pub(crate) fn set_record_hotkey(preset: RecordHotkeyPreset) -> Result<(), Platfo
             return Ok(());
         };
         if live.current_record.id() == next.id() {
+            if !live.current_record_registered && live.manager.register(live.current_record).is_ok()
+            {
+                live.current_record_registered = true;
+            }
             return Ok(());
         }
-        let _ = live.manager.unregister(live.current_record);
+        let was_registered = live.current_record_registered;
+        if was_registered {
+            let _ = live.manager.unregister(live.current_record);
+            live.current_record_registered = false;
+        }
         if let Err(err) = live.manager.register(next) {
-            let _ = live.manager.register(live.current_record);
+            if was_registered && live.manager.register(live.current_record).is_ok() {
+                live.current_record_registered = true;
+            }
             return Err(PlatformError::Hotkey(err.to_string()));
         }
         live.current_record = next;
-        live.current_record_preset = preset;
+        live.current_record_hotkey = hotkey;
+        live.current_record_registered = true;
         ACTIVE_RECORD_HOTKEY_ID.store(next.id(), Ordering::Release);
-        let (_, record_text, _, _, _) = tray_labels(live.current_lang, live.current_preset, preset);
+        let (_, record_text, _, _, _) = tray_labels(live.current_lang, live.current_hotkey, hotkey);
         live.record_menu_item.set_text(record_text);
         tracing::info!(
-            hotkey = preset.display_label(),
+            hotkey = %hotkey.display_label(),
             hotkey_id = next.id(),
             "updated global record hotkey live"
         );
@@ -246,7 +357,7 @@ pub(crate) fn set_shell_language(lang: ResolvedLanguage) -> Result<(), PlatformE
         };
         live.current_lang = lang;
         let (capture_text, record_text, prefs_text, update_text, quit_text) =
-            tray_labels(lang, live.current_preset, live.current_record_preset);
+            tray_labels(lang, live.current_hotkey, live.current_record_hotkey);
         live.capture_menu_item.set_text(capture_text);
         live.record_menu_item.set_text(record_text);
         live.preferences_item.set_text(prefs_text);
@@ -296,8 +407,8 @@ pub(crate) fn set_capture_escape_hotkey_enabled(enabled: bool) -> Result<(), Pla
 /// Initializes macOS menu-bar-only mode, tray icon, and event-driven hotkey +
 /// menu callbacks (0% idle CPU, sub-millisecond trigger latency).
 pub fn init_macos_shell(
-    initial_hotkey: CaptureHotkeyPreset,
-    initial_record_hotkey: RecordHotkeyPreset,
+    initial_hotkey: Hotkey,
+    initial_record_hotkey: Hotkey,
     initial_language: ResolvedLanguage,
     on_event: Arc<dyn Fn(ShellEvent) + Send + Sync>,
 ) -> Result<MacShellGuard, PlatformError> {
@@ -307,39 +418,43 @@ pub fn init_macos_shell(
 
     let live_manager =
         NativeHotKeyManager::new().map_err(|err| PlatformError::Hotkey(err.to_string()))?;
-    let initial = preset_to_hotkey(initial_hotkey);
-    if let Err(err) = live_manager.register(initial) {
+    let initial = hotkey_to_native(initial_hotkey);
+    let current_registered = if let Err(err) = live_manager.register(initial) {
         STARTUP_HOTKEY_FAILED.store(true, Ordering::Release);
         tracing::warn!(
             error = %err,
-            hotkey = initial_hotkey.display_label(),
+            hotkey = %initial_hotkey.display_label(),
             "failed to register initial global capture hotkey"
         );
+        false
     } else {
         STARTUP_HOTKEY_FAILED.store(false, Ordering::Release);
         ACTIVE_CAPTURE_HOTKEY_ID.store(initial.id(), Ordering::Release);
         tracing::info!(
-            hotkey = initial_hotkey.display_label(),
+            hotkey = %initial_hotkey.display_label(),
             hotkey_id = initial.id(),
             "registered global capture hotkey"
         );
-    }
+        true
+    };
 
-    let initial_record = record_preset_to_hotkey(initial_record_hotkey);
-    if let Err(err) = live_manager.register(initial_record) {
+    let initial_record = hotkey_to_native(initial_record_hotkey);
+    let current_record_registered = if let Err(err) = live_manager.register(initial_record) {
         tracing::warn!(
             error = %err,
-            hotkey = initial_record_hotkey.display_label(),
+            hotkey = %initial_record_hotkey.display_label(),
             "failed to register initial global record hotkey"
         );
+        false
     } else {
         ACTIVE_RECORD_HOTKEY_ID.store(initial_record.id(), Ordering::Release);
         tracing::info!(
-            hotkey = initial_record_hotkey.display_label(),
+            hotkey = %initial_record_hotkey.display_label(),
             hotkey_id = initial_record.id(),
             "registered global record hotkey"
         );
-    }
+        true
+    };
 
     let capture_menu_item = tray.capture_item.clone();
     let record_menu_item = tray.record_item.clone();
@@ -350,9 +465,12 @@ pub fn init_macos_shell(
         *cell.borrow_mut() = Some(LiveCaptureHotkey {
             manager: live_manager,
             current: initial,
-            current_preset: initial_hotkey,
+            current_hotkey: initial_hotkey,
+            current_registered,
             current_record: initial_record,
-            current_record_preset: initial_record_hotkey,
+            current_record_hotkey: initial_record_hotkey,
+            current_record_registered,
+            suspended: false,
             current_lang: initial_language,
             capture_menu_item,
             record_menu_item,
@@ -574,8 +692,8 @@ impl MacTrayManager {
     ///
     /// Must be called on the macOS main thread after `NSApplication` is initialized.
     pub fn new(
-        initial_hotkey: CaptureHotkeyPreset,
-        initial_record_hotkey: RecordHotkeyPreset,
+        initial_hotkey: Hotkey,
+        initial_record_hotkey: Hotkey,
         initial_language: ResolvedLanguage,
     ) -> Result<Self, PlatformError> {
         let mtm = MainThreadMarker::new().ok_or(PlatformError::NotMainThread)?;
