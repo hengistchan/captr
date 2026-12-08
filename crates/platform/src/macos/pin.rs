@@ -770,7 +770,16 @@ impl NativePinView {
         let phys_size = ivars.phys_size;
         let ocr = Arc::clone(&ivars.ocr);
         std::thread::spawn(move || {
-            let result = ocr.recognize_rgba(&rgba, phys_size);
+            let result = ocr.recognize_rgba(&rgba, phys_size).map(|blocks| {
+                blocks
+                    .into_iter()
+                    .map(|b| NormalizedTextBlock {
+                        text: b.text,
+                        normalized_bounds: b.normalized_bounds,
+                        confidence: b.confidence,
+                    })
+                    .collect()
+            });
             dispatch2::DispatchQueue::main().exec_async(move || {
                 ACTIVE_PINS.with(|map| {
                     if let Some(view) = map.borrow().get(&pin_id) {
