@@ -1,100 +1,171 @@
-//! Pure native macOS floating Smart Pin window (`NSPanel` + `CALayer`).
+//! Pure native macOS Smart Pin window (`NSPanel` + `CALayer` + flipped `NSView`).
 //!
-//! Renders the pinned screenshot directly via CoreAnimation (`CALayer.contents`
-//! backed by a `CGImage`), completely bypassing GPUI's per-window Metal
-//! swapchain, MSAA buffers, and SpriteAtlas (~4–6 MiB per pin instead of
-//! ~20 MiB per GPUI window).
-//!
-//! Supports:
-//! - Borderless floating `NSPanel` with native shadow, rounded corners, and
-//!   aspect-ratio-locked resize across all Spaces & full-screen apps.
-//! - Native background drag (`mouseDownCanMoveWindow`), cursor-anchored scroll
-//!   zoom, trackpad two-finger pinch (`magnifyWithEvent:`), and `Shift+Scroll`
-//!   opacity adjustment (backed by `captr_core::pin::PinState`).
-//! - Keyboard shortcuts (`Esc` close, `⌘C` copy, `⌘S` save PNG, `O` offline
-//!   Vision OCR copy, `⌘0` reset, `⌘+`/`⌘-` zoom) and localized native
-//!   right-click `NSMenu`.
+//! Renders the pinned capture directly via a retained `CGImage` attached to a
+//! layer-backed container `NSView`, avoiding a full GPUI Metal swapchain, glyph
+//! atlas, and render tree per floating pin (~4–6 MiB per pin instead of
+//! ~20 MiB per GPUI window), while delivering 1:1 feature and interaction parity
+//! with `SmartPinView`:
+//! - Edge-to-edge rounded `CGImage` with native shadow and 1px adaptive hairline.
+//! - Hover-revealed top-right `⋯` trigger dot that expands on left-click (or
+//!   right-click anywhere) into the inline micro-toolbar capsule (OCR, Copy,
+//!   conditional Reset 100%, Close).
+//! - Direct in-pin offline Apple Vision OCR overlay (`OcrLayerState`) painted
+//!   over the pinned image with hover highlights, click toggle, drag-marquee
+//!   multi-select, `⌘A` select-all, `⌘C` text copy, and live resize/zoom
+//!   reprojection.
+//! - Double-click left mouse to close; 3px threshold drag for smooth native
+//!   window movement (`performWindowDragWithEvent:`).
+//! - Cursor-anchored scroll & trackpad pinch zoom (`25%..=400%`), `⌘+Scroll` /
+//!   `⌥+Scroll` / `[` / `]` opacity control, full keyboard shortcuts, and
+//!   bottom-left localized status toasts.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use captr_core::coords::{
     LogicalPoint, LogicalRect, LogicalSize, PhysicalSize, appkit_rect_to_top_left,
     top_left_rect_to_appkit,
 };
+use captr_core::ocr::{NormalizedTextBlock, OcrLayerState};
 use captr_core::pin::PinState;
 use captr_core::settings::ResolvedLanguage;
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::{AnyObject, Bool};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::runtime::AnyObject;
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSApplication, NSColor, NSEvent, NSEventModifierFlags, NSFloatingWindowLevel, NSMenu,
-    NSMenuItem, NSPanel, NSScreen, NSView, NSWindowAnimationBehavior, NSWindowCollectionBehavior,
-    NSWindowStyleMask,
+    NSApplication, NSAutoresizingMaskOptions, NSBezierPath, NSColor, NSCursor, NSEvent,
+    NSEventModifierFlags, NSFloatingWindowLevel, NSFont, NSFontAttributeName, NSFontWeightMedium,
+    NSForegroundColorAttributeName, NSLineCapStyle, NSLineJoinStyle, NSPanel, NSScreen,
+    NSStringDrawing, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindowAnimationBehavior,
+    NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImage, CGImageAlphaInfo,
     CGImageByteOrderInfo, kCGColorSpaceSRGB,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSAttributedStringKey, NSDictionary, NSPoint, NSRect, NSSize, NSString};
 
 use crate::error::PlatformError;
-use crate::export::save_rgba_as_png;
 use crate::traits::{ClipboardProvider, NativePinConfig, NativePinWindow, OcrEngine};
 
 /// `NSBackingStoreBuffered` constant from AppKit (`NSWindow.h`).
 const NS_BACKING_STORE_BUFFERED: usize = 2;
 
-// Context-menu action tags.
-const TAG_COPY_IMAGE: isize = 1;
-const TAG_SAVE_PNG: isize = 2;
-const TAG_COPY_OCR: isize = 3;
-const TAG_RESET_100: isize = 4;
-const TAG_OPACITY_100: isize = 10;
-const TAG_OPACITY_75: isize = 11;
-const TAG_OPACITY_50: isize = 12;
-const TAG_OPACITY_30: isize = 13;
-const TAG_CLOSE: isize = 99;
+const PIN_WINDOW_RADIUS: f64 = 10.0;
+const PIN_BAR_PAD: f64 = 4.0;
+const PIN_BAR_INNER_RADIUS: f64 = 6.0;
+const PIN_BAR_OUTER_RADIUS: f64 = PIN_BAR_INNER_RADIUS + PIN_BAR_PAD;
+const PIN_BAR_BTN_SIZE: f64 = 28.0;
+const PIN_BAR_BTN_GAP: f64 = 2.0;
+const PIN_TRIGGER_SIZE: f64 = 26.0;
+const PIN_CHROME_INSET: f64 = 6.0;
+const WINDOW_DRAG_THRESHOLD_PX: f64 = 3.0;
+const TOAST_AUTO_DISMISS_MS: u64 = 1_600;
+const ZOOM_SYNC_GRACE: Duration = Duration::from_millis(250);
 
-struct NativePinPanelIvars;
+thread_local! {
+    /// Main-thread registry of live native pin overlay views keyed by `pin_id`,
+    /// allowing background OCR, save-PNG, and toast-dismiss callbacks to safely
+    /// look up their target view on the main thread without raw pointers.
+    static ACTIVE_PINS: RefCell<HashMap<u64, Retained<NativePinView>>> =
+        RefCell::new(HashMap::new());
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChromeHit {
+    Trigger,
+    BarBackground,
+    BtnOcr,
+    BtnCopy,
+    BtnReset,
+    BtnClose,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PinChromePalette {
+    bg: u32,
+    bg_subtle: u32,
+    hairline: u32,
+    hairline_active: u32,
+    ink_primary: u32,
+    ink_strong: u32,
+    hover_bg: u32,
+    press_bg: u32,
+    active_bg: u32,
+    pin_border: u32,
+}
+
+impl PinChromePalette {
+    fn current() -> Self {
+        if super::system_prefers_dark_mode() {
+            Self {
+                bg: 0x1818_1BEB,
+                bg_subtle: 0x1818_1BB8,
+                hairline: 0xFFFF_FF24,
+                hairline_active: 0xFFFF_FF29,
+                ink_primary: 0xF4F4_F5FF,
+                ink_strong: 0xFFFF_FFFF,
+                hover_bg: 0xFFFF_FF17,
+                press_bg: 0xFFFF_FF2E,
+                active_bg: 0xFFFF_FF29,
+                pin_border: 0xFFFF_FF29,
+            }
+        } else {
+            Self {
+                bg: 0xFFFF_FFED,
+                bg_subtle: 0xFFFF_FFCC,
+                hairline: 0x0000_001F,
+                hairline_active: 0x0000_002B,
+                ink_primary: 0x1818_1BFF,
+                ink_strong: 0x0909_0BFF,
+                hover_bg: 0x0000_000F,
+                press_bg: 0x0000_001F,
+                active_bg: 0x0000_0017,
+                pin_border: 0x0000_0026,
+            }
+        }
+    }
+}
 
 define_class!(
-    // SAFETY: `NativePinPanel` subclasses `NSPanel` cleanly on the main thread
-    // to allow borderless floating pins to accept key events (`Esc`, `⌘C`, etc.).
+    // SAFETY: `NSPanel` subclass whose sole overrides return `YES` for
+    // `canBecomeKeyWindow` and `canBecomeMainWindow` so borderless floating
+    // pins receive keyboard shortcuts (`Esc`, `⌘C`, `⌘S`, `⌘A`, `O`, `[`, `]`).
     #[unsafe(super(NSPanel))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = NativePinPanelIvars]
+    #[name = "CaptrNativePinPanel"]
     struct NativePinPanel;
 
     impl NativePinPanel {
-        // SAFETY: Overrides `-[NSWindow canBecomeKeyWindow]` returning `BOOL`.
+        // SAFETY: Overrides `-[NSWindow canBecomeKeyWindow]`.
         #[unsafe(method(canBecomeKeyWindow))]
-        fn can_become_key_window(&self) -> Bool {
-            Bool::YES
+        fn can_become_key_window(&self) -> objc2::runtime::Bool {
+            objc2::runtime::Bool::YES
         }
 
-        // SAFETY: Overrides `-[NSWindow canBecomeMainWindow]` returning `BOOL`.
+        // SAFETY: Overrides `-[NSWindow canBecomeMainWindow]`.
         #[unsafe(method(canBecomeMainWindow))]
-        fn can_become_main_window(&self) -> Bool {
-            Bool::NO
+        fn can_become_main_window(&self) -> objc2::runtime::Bool {
+            objc2::runtime::Bool::YES
         }
     }
 );
 
 impl NativePinPanel {
     fn new(mtm: MainThreadMarker, frame: NSRect, style_mask: NSWindowStyleMask) -> Retained<Self> {
-        let this = mtm.alloc().set_ivars(NativePinPanelIvars);
-        // SAFETY: Calls `NSPanel`'s designated initializer `initWithContentRect:styleMask:backing:defer:`
-        // on the macOS main thread with `NSBackingStoreBuffered`.
+        let alloc = mtm.alloc::<Self>();
+        // SAFETY: Invokes designated initializer
+        // `-[NSPanel initWithContentRect:styleMask:backing:defer:]` on main thread.
         unsafe {
             msg_send![
-                super(this),
+                alloc,
                 initWithContentRect: frame,
-                styleMask: style_mask,
+                styleMask: style_mask.0,
                 backing: NS_BACKING_STORE_BUFFERED,
                 defer: false
             ]
@@ -112,186 +183,343 @@ struct NativePinViewIvars {
     clipboard: Arc<dyn ClipboardProvider>,
     ocr: Arc<dyn OcrEngine>,
     on_close: Arc<dyn Fn(u64) + Send + Sync>,
+    ocr_layer: RefCell<Option<OcrLayerState>>,
+    ocr_loading: Cell<bool>,
+    ocr_seq: Cell<u64>,
+    ocr_dragging: Cell<bool>,
+    drag_pending_origin: Cell<Option<LogicalPoint>>,
+    hovered: Cell<bool>,
+    menu_open: Cell<bool>,
+    hovered_chrome: Cell<Option<ChromeHit>>,
+    pressed_chrome: Cell<Option<ChromeHit>>,
+    status_toast: RefCell<Option<String>>,
+    toast_seq: Cell<u64>,
+    zoom_in_flight_until: Cell<Option<Instant>>,
     closed: Cell<bool>,
 }
 
 define_class!(
-    // SAFETY: `NativePinView` subclasses `NSView` on the main thread and owns
-    // only interior-mutable Rust state accessed exclusively on the main thread.
+    // SAFETY: Flipped `NSView` overlay subclass owning all Smart Pin UI state,
+    // OCR text boxes, micro-toolbar chrome, toasts, and mouse/keyboard events.
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
+    #[name = "CaptrNativePinView"]
     #[ivars = NativePinViewIvars]
     struct NativePinView;
 
     impl NativePinView {
-        // SAFETY: Overrides `-[NSResponder acceptsFirstResponder]`.
-        #[unsafe(method(acceptsFirstResponder))]
-        fn accepts_first_responder(&self) -> Bool {
-            Bool::YES
+        // SAFETY: Overrides `-[NSView isFlipped]` to use top-left logical coordinates
+        // matching `captr_core::coords` and `OcrLayerState`.
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> objc2::runtime::Bool {
+            objc2::runtime::Bool::YES
         }
 
-        // SAFETY: Overrides `-[NSView mouseDownCanMoveWindow]` for native drag.
-        #[unsafe(method(mouseDownCanMoveWindow))]
-        fn mouse_down_can_move_window(&self) -> Bool {
-            Bool::YES
+        // SAFETY: Overrides `-[NSResponder acceptsFirstResponder]`.
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> objc2::runtime::Bool {
+            objc2::runtime::Bool::YES
+        }
+
+        // SAFETY: Overrides `-[NSView acceptsFirstMouse:]` so clicking the hover
+        // trigger, toolbar buttons, or double-clicking works on the first click
+        // even when another application is currently focused.
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> objc2::runtime::Bool {
+            objc2::runtime::Bool::YES
+        }
+
+        // SAFETY: Overrides `-[NSView updateTrackingAreas]` to maintain live hover
+        // and pointer-move tracking across resizes.
+        #[unsafe(method(updateTrackingAreas))]
+        fn update_tracking_areas(&self) {
+            // SAFETY: Invokes `-[super updateTrackingAreas]` on main thread.
+            let _: () = unsafe { msg_send![super(self), updateTrackingAreas] };
+            for existing in self.trackingAreas() {
+                self.removeTrackingArea(&existing);
+            }
+            let options = NSTrackingAreaOptions::MouseEnteredAndExited
+                | NSTrackingAreaOptions::MouseMoved
+                | NSTrackingAreaOptions::ActiveAlways
+                | NSTrackingAreaOptions::InVisibleRect;
+            // SAFETY: `self` is the owner of the tracking area removed in `close_internal`
+            // and replaced on every `updateTrackingAreas`.
+            let area = unsafe {
+                NSTrackingArea::initWithRect_options_owner_userInfo(
+                    NSTrackingArea::alloc(),
+                    NSRect::ZERO,
+                    options,
+                    Some(self),
+                    None,
+                )
+            };
+            self.addTrackingArea(&area);
+        }
+
+        // SAFETY: Overrides `-[NSView layout]` to sync `PinState` and reproject
+        // OCR text boxes whenever the user resizes the pin via window edges.
+        #[unsafe(method(layout))]
+        fn layout(&self) {
+            // SAFETY: Invokes `-[super layout]` on main thread.
+            let _: () = unsafe { msg_send![super(self), layout] };
+            let bounds = self.bounds();
+            let w = bounds.size.width;
+            let h = bounds.size.height;
+            if w > 1.0 && h > 1.0 {
+                let zoom_in_flight = self
+                    .ivars()
+                    .zoom_in_flight_until
+                    .get()
+                    .is_some_and(|until| Instant::now() < until);
+                if !zoom_in_flight {
+                    self.ivars()
+                        .state
+                        .borrow_mut()
+                        .sync_scale_from_size(LogicalSize::new(w, h));
+                }
+                if let Some(layer) = self.ivars().ocr_layer.borrow_mut().as_mut() {
+                    layer.reproject(LogicalRect::new(0.0, 0.0, w, h));
+                }
+                self.setNeedsDisplay(true);
+            }
+        }
+
+        // SAFETY: Overrides `-[NSView drawRect:]` to paint the 1px hairline border,
+        // OCR text boxes & selection marquee, hover trigger / micro-toolbar capsule,
+        // and bottom-left status toast directly over the `CALayer` image.
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty_rect: NSRect) {
+            self.paint_overlay();
+        }
+
+        // SAFETY: Overrides `-[NSResponder mouseEntered:]`.
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, event: &NSEvent) {
+            self.ivars().hovered.set(true);
+            let pos = self.local_point_from_event(event);
+            self.update_hover_state(pos);
+            self.setNeedsDisplay(true);
+        }
+
+        // SAFETY: Overrides `-[NSResponder mouseExited:]`.
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            let ivars = self.ivars();
+            ivars.hovered.set(false);
+            ivars.menu_open.set(false);
+            ivars.hovered_chrome.set(None);
+            ivars.pressed_chrome.set(None);
+            NSCursor::arrowCursor().set();
+            self.setNeedsDisplay(true);
+        }
+
+        // SAFETY: Overrides `-[NSResponder mouseMoved:]`.
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: &NSEvent) {
+            let pos = self.local_point_from_event(event);
+            if self.update_hover_state(pos) {
+                self.setNeedsDisplay(true);
+            }
+        }
+
+        // SAFETY: Overrides `-[NSResponder mouseDown:]`.
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            let ivars = self.ivars();
+            self.clear_toast();
+            let pos = self.local_point_from_event(event);
+
+            if let Some(hit) = self.hit_test_chrome(pos) {
+                ivars.pressed_chrome.set(Some(hit));
+                self.setNeedsDisplay(true);
+                match hit {
+                    ChromeHit::Trigger => {
+                        ivars.menu_open.set(true);
+                        ivars.pressed_chrome.set(None);
+                        self.update_hover_state(pos);
+                        self.setNeedsDisplay(true);
+                    }
+                    ChromeHit::BarBackground => {}
+                    ChromeHit::BtnOcr => {
+                        ivars.menu_open.set(false);
+                        ivars.pressed_chrome.set(None);
+                        self.toggle_ocr();
+                    }
+                    ChromeHit::BtnCopy => {
+                        ivars.menu_open.set(false);
+                        ivars.pressed_chrome.set(None);
+                        self.copy_action();
+                    }
+                    ChromeHit::BtnReset => {
+                        ivars.menu_open.set(false);
+                        ivars.pressed_chrome.set(None);
+                        self.reset_transform();
+                    }
+                    ChromeHit::BtnClose => {
+                        ivars.pressed_chrome.set(None);
+                        self.close_internal();
+                    }
+                }
+                return;
+            }
+
+            if ivars.menu_open.get() {
+                ivars.menu_open.set(false);
+                self.setNeedsDisplay(true);
+            }
+
+            if ivars.state.borrow().is_ocr_active()
+                && let Some(layer) = ivars.ocr_layer.borrow_mut().as_mut()
+            {
+                layer.on_pointer_down(pos);
+                ivars.ocr_dragging.set(true);
+                self.setNeedsDisplay(true);
+                return;
+            }
+
+            if event.clickCount() >= 2 {
+                ivars.drag_pending_origin.set(None);
+                self.close_internal();
+                return;
+            }
+
+            ivars.drag_pending_origin.set(Some(pos));
+        }
+
+        // SAFETY: Overrides `-[NSResponder mouseDragged:]`.
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            let ivars = self.ivars();
+            let pos = self.local_point_from_event(event);
+
+            if ivars.ocr_dragging.get() && ivars.state.borrow().is_ocr_active() {
+                if let Some(layer) = ivars.ocr_layer.borrow_mut().as_mut()
+                    && layer.on_pointer_move(pos)
+                {
+                    self.setNeedsDisplay(true);
+                }
+                return;
+            }
+
+            if let Some(origin) = ivars.drag_pending_origin.get() {
+                let dist = ((pos.x - origin.x).powi(2) + (pos.y - origin.y).powi(2)).sqrt();
+                if dist >= WINDOW_DRAG_THRESHOLD_PX {
+                    ivars.drag_pending_origin.set(None);
+                    if let Some(window) = self.window() {
+                        window.performWindowDragWithEvent(event);
+                    }
+                }
+            }
+        }
+
+        // SAFETY: Overrides `-[NSResponder mouseUp:]`.
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) {
+            let ivars = self.ivars();
+            ivars.drag_pending_origin.set(None);
+            if ivars.pressed_chrome.take().is_some() {
+                self.setNeedsDisplay(true);
+            }
+
+            if ivars.ocr_dragging.take() && ivars.state.borrow().is_ocr_active() {
+                let pos = self.local_point_from_event(event);
+                if let Some(layer) = ivars.ocr_layer.borrow_mut().as_mut()
+                    && layer.on_pointer_up(pos)
+                {
+                    self.setNeedsDisplay(true);
+                }
+            }
+        }
+
+        // SAFETY: Overrides `-[NSResponder rightMouseDown:]` — 1:1 with
+        // `SmartPinView::on_right_mouse_down`, toggling the inline micro-toolbar.
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, event: &NSEvent) {
+            let ivars = self.ivars();
+            ivars.menu_open.set(!ivars.menu_open.get());
+            let pos = self.local_point_from_event(event);
+            self.update_hover_state(pos);
+            self.setNeedsDisplay(true);
+        }
+
+        // SAFETY: Overrides `-[NSResponder scrollWheel:]`.
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            let raw_dy = event.scrollingDeltaY();
+            if raw_dy.abs() < 1e-4 {
+                return;
+            }
+            let delta_y = if event.hasPreciseScrollingDeltas() {
+                raw_dy
+            } else {
+                raw_dy * 12.0
+            };
+
+            let mods = event.modifierFlags();
+            if mods.contains(NSEventModifierFlags::Command)
+                || mods.contains(NSEventModifierFlags::Option)
+            {
+                let opacity_delta = (delta_y * 0.002).clamp(-0.15, 0.15);
+                self.adjust_opacity(opacity_delta);
+                return;
+            }
+
+            let anchor = self.local_point_from_event(event);
+            self.apply_zoom(|pin| pin.zoom_by_scroll(delta_y), Some(anchor));
+        }
+
+        // SAFETY: Overrides `-[NSResponder magnifyWithEvent:]` for trackpad pinch.
+        #[unsafe(method(magnifyWithEvent:))]
+        fn magnify_with_event(&self, event: &NSEvent) {
+            let delta = event.magnification();
+            if delta.abs() < 1e-4 {
+                return;
+            }
+            let anchor = self.local_point_from_event(event);
+            self.apply_zoom(|pin| pin.zoom_by_pinch(delta), Some(anchor));
         }
 
         // SAFETY: Overrides `-[NSResponder keyDown:]`.
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
             let key_code = event.keyCode();
-            let flags = event.modifierFlags();
-            let cmd = flags.contains(NSEventModifierFlags::Command);
+            let mods = event.modifierFlags();
+            let cmd = mods.contains(NSEventModifierFlags::Command);
+            let chars = event
+                .charactersIgnoringModifiers()
+                .map(|s| s.to_string().to_lowercase())
+                .unwrap_or_default();
 
-            match key_code {
-                53 => {
-                    // Escape
+            // `Esc` (keyCode 53): close menu -> exit OCR -> close pin.
+            if key_code == 53 {
+                let ivars = self.ivars();
+                if ivars.menu_open.get() {
+                    ivars.menu_open.set(false);
+                    self.setNeedsDisplay(true);
+                } else if ivars.state.borrow().is_ocr_active() {
+                    self.toggle_ocr();
+                } else {
                     self.close_internal();
-                    return;
-                }
-                8 if cmd => {
-                    // Cmd+C
-                    self.copy_image_async();
-                    return;
-                }
-                1 if cmd => {
-                    // Cmd+S
-                    self.save_png_async();
-                    return;
-                }
-                29 if cmd => {
-                    // Cmd+0
-                    self.reset_transform();
-                    return;
-                }
-                24 if cmd => {
-                    // Cmd+= / Cmd++
-                    self.zoom_centered(1.15);
-                    return;
-                }
-                27 if cmd => {
-                    // Cmd+-
-                    self.zoom_centered(1.0 / 1.15);
-                    return;
-                }
-                31 if !cmd => {
-                    // O -> Offline Vision OCR copy
-                    self.copy_ocr_async();
-                    return;
-                }
-                _ => {}
-            }
-
-            if let Some(chars) = event.charactersIgnoringModifiers() {
-                let lower = chars.to_string().to_ascii_lowercase();
-                match lower.as_str() {
-                    "c" if cmd => self.copy_image_async(),
-                    "s" if cmd => self.save_png_async(),
-                    "0" if cmd => self.reset_transform(),
-                    "+" | "=" if cmd => self.zoom_centered(1.15),
-                    "-" if cmd => self.zoom_centered(1.0 / 1.15),
-                    "o" if !cmd => self.copy_ocr_async(),
-                    _ => {}
-                }
-            }
-        }
-
-        // SAFETY: Overrides `-[NSResponder scrollWheel:]`.
-        #[unsafe(method(scrollWheel:))]
-        fn scroll_wheel(&self, event: &NSEvent) {
-            // SAFETY: `scrollingDeltaY` is a standard `NSEvent` CGFloat getter.
-            let delta_y: f64 = unsafe { msg_send![event, scrollingDeltaY] };
-            if !delta_y.is_finite() || delta_y.abs() < 1e-4 {
-                return;
-            }
-            let flags = event.modifierFlags();
-            if flags.contains(NSEventModifierFlags::Shift) {
-                let next_alpha = self.ivars().state.borrow_mut().adjust_opacity(delta_y * 0.005);
-                if let Some(window) = self.window() {
-                    window.setAlphaValue(next_alpha);
                 }
                 return;
             }
 
-            let Some(window) = self.window() else {
-                return;
-            };
-            let current_bounds = current_window_top_left_bounds(&window);
-            let local_anchor = self.local_anchor_from_event(event, current_bounds);
-            {
-                let mut state = self.ivars().state.borrow_mut();
-                state.sync_scale_from_size(LogicalSize::new(
-                    current_bounds.width,
-                    current_bounds.height,
-                ));
-                state.zoom_by_scroll(delta_y);
-            }
-            let next_bounds = self
-                .ivars()
-                .state
-                .borrow()
-                .anchored_bounds_from(current_bounds, local_anchor);
-            apply_window_top_left_bounds(&window, next_bounds);
-        }
-
-        // SAFETY: Overrides `-[NSResponder magnifyWithEvent:]` for trackpad pinch zoom.
-        #[unsafe(method(magnifyWithEvent:))]
-        fn magnify_with_event(&self, event: &NSEvent) {
-            // SAFETY: `magnification` is a standard `NSEvent` CGFloat getter for magnify gestures.
-            let mag: f64 = unsafe { msg_send![event, magnification] };
-            if !mag.is_finite() || mag.abs() < 1e-4 {
-                return;
-            }
-            let Some(window) = self.window() else {
-                return;
-            };
-            let current_bounds = current_window_top_left_bounds(&window);
-            let local_anchor = self.local_anchor_from_event(event, current_bounds);
-            {
-                let mut state = self.ivars().state.borrow_mut();
-                state.sync_scale_from_size(LogicalSize::new(
-                    current_bounds.width,
-                    current_bounds.height,
-                ));
-                state.zoom_by_pinch(mag);
-            }
-            let next_bounds = self
-                .ivars()
-                .state
-                .borrow()
-                .anchored_bounds_from(current_bounds, local_anchor);
-            apply_window_top_left_bounds(&window, next_bounds);
-        }
-
-        // SAFETY: Overrides `-[NSResponder rightMouseDown:]` to show native context menu.
-        #[unsafe(method(rightMouseDown:))]
-        fn right_mouse_down(&self, _event: &NSEvent) {
-            let Some(mtm) = MainThreadMarker::new() else {
-                return;
-            };
-            let menu = self.build_context_menu(mtm);
-            let mouse = NSEvent::mouseLocation();
-            let _ = menu.popUpMenuPositioningItem_atLocation_inView(None, mouse, None);
-        }
-
-        // SAFETY: Matches AppKit `NSMenuItem` target-action ABI.
-        #[unsafe(method(onPinMenuAction:))]
-        fn on_pin_menu_action(&self, sender: Option<&AnyObject>) {
-            let Some(sender) = sender else {
-                return;
-            };
-            // SAFETY: `tag` is a standard `NSMenuItem` NSInteger getter.
-            let tag: isize = unsafe { msg_send![sender, tag] };
-            match tag {
-                TAG_COPY_IMAGE => self.copy_image_async(),
-                TAG_SAVE_PNG => self.save_png_async(),
-                TAG_COPY_OCR => self.copy_ocr_async(),
-                TAG_RESET_100 => self.reset_transform(),
-                TAG_OPACITY_100 => self.set_opacity(1.0),
-                TAG_OPACITY_75 => self.set_opacity(0.75),
-                TAG_OPACITY_50 => self.set_opacity(0.50),
-                TAG_OPACITY_30 => self.set_opacity(0.30),
-                TAG_CLOSE => self.close_internal(),
+            match chars.as_str() {
+                "w" if cmd => self.close_internal(),
+                "c" if cmd => self.copy_action(),
+                "s" if cmd => self.save_action(),
+                "a" if cmd && self.ivars().state.borrow().is_ocr_active() => {
+                    if let Some(layer) = self.ivars().ocr_layer.borrow_mut().as_mut() {
+                        layer.select_all();
+                        self.setNeedsDisplay(true);
+                    }
+                }
+                "o" if !cmd => self.toggle_ocr(),
+                "0" => self.reset_transform(),
+                "[" => self.adjust_opacity(-0.1),
+                "]" => self.adjust_opacity(0.1),
+                "-" => self.apply_zoom(|pin| pin.zoom_by_factor(0.85), None),
+                "=" | "+" => self.apply_zoom(|pin| pin.zoom_by_factor(1.15), None),
                 _ => {}
             }
         }
@@ -300,218 +528,736 @@ define_class!(
 
 impl NativePinView {
     fn new(mtm: MainThreadMarker, frame: NSRect, ivars: NativePinViewIvars) -> Retained<Self> {
-        let this = mtm.alloc().set_ivars(ivars);
-        // SAFETY: Standard `NSView::initWithFrame:` initializer on the main thread.
+        let this = mtm.alloc::<Self>().set_ivars(ivars);
+        // SAFETY: Calls designated initializer `-[NSView initWithFrame:]` on main thread.
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 
-    fn local_anchor_from_event(&self, event: &NSEvent, bounds: LogicalRect) -> LogicalPoint {
-        // SAFETY: `locationInWindow` is a standard `NSEvent` NSPoint getter.
-        let loc: NSPoint = unsafe { msg_send![event, locationInWindow] };
-        let y_top = (bounds.height - loc.y).clamp(0.0, bounds.height);
-        LogicalPoint::new(loc.x.clamp(0.0, bounds.width), y_top)
+    fn local_point_from_event(&self, event: &NSEvent) -> LogicalPoint {
+        let pt = self.convertPoint_fromView(event.locationInWindow(), None);
+        LogicalPoint::new(pt.x, pt.y)
     }
 
-    fn set_opacity(&self, opacity: f64) {
-        let clamped = self.ivars().state.borrow_mut().set_opacity(opacity);
-        if let Some(window) = self.window() {
-            window.setAlphaValue(clamped);
+    fn is_transformed(&self) -> bool {
+        let st = self.ivars().state.borrow();
+        st.scale_percent() != 100 || st.opacity_percent() != 100
+    }
+
+    fn trigger_rect(&self) -> LogicalRect {
+        let w = self.bounds().size.width;
+        LogicalRect::new(
+            (w - PIN_CHROME_INSET - PIN_TRIGGER_SIZE).max(0.0),
+            PIN_CHROME_INSET,
+            PIN_TRIGGER_SIZE,
+            PIN_TRIGGER_SIZE,
+        )
+    }
+
+    fn toolbar_layout(&self) -> (LogicalRect, Vec<(ChromeHit, LogicalRect)>) {
+        let w = self.bounds().size.width;
+        let show_reset = self.is_transformed();
+        let mut buttons = Vec::with_capacity(4);
+        buttons.push(ChromeHit::BtnOcr);
+        buttons.push(ChromeHit::BtnCopy);
+        if show_reset {
+            buttons.push(ChromeHit::BtnReset);
+        }
+        buttons.push(ChromeHit::BtnClose);
+
+        let count = buttons.len() as f64;
+        let bar_w =
+            PIN_BAR_PAD * 2.0 + count * PIN_BAR_BTN_SIZE + (count - 1.0).max(0.0) * PIN_BAR_BTN_GAP;
+        let bar_h = PIN_BAR_PAD * 2.0 + PIN_BAR_BTN_SIZE;
+        let bar_x = (w - PIN_CHROME_INSET - bar_w).max(PIN_CHROME_INSET);
+        let bar_y = PIN_CHROME_INSET;
+        let bar_rect = LogicalRect::new(bar_x, bar_y, bar_w, bar_h);
+
+        let mut rects = Vec::with_capacity(buttons.len());
+        for (idx, hit) in buttons.into_iter().enumerate() {
+            let bx = bar_x + PIN_BAR_PAD + (idx as f64) * (PIN_BAR_BTN_SIZE + PIN_BAR_BTN_GAP);
+            let by = bar_y + PIN_BAR_PAD;
+            rects.push((
+                hit,
+                LogicalRect::new(bx, by, PIN_BAR_BTN_SIZE, PIN_BAR_BTN_SIZE),
+            ));
+        }
+
+        (bar_rect, rects)
+    }
+
+    fn hit_test_chrome(&self, pos: LogicalPoint) -> Option<ChromeHit> {
+        let ivars = self.ivars();
+        if ivars.menu_open.get() {
+            let (bar_rect, buttons) = self.toolbar_layout();
+            for (hit, rect) in buttons {
+                if rect.contains_point(pos) {
+                    return Some(hit);
+                }
+            }
+            if bar_rect.contains_point(pos) {
+                return Some(ChromeHit::BarBackground);
+            }
+            None
+        } else if ivars.hovered.get() && self.trigger_rect().contains_point(pos) {
+            Some(ChromeHit::Trigger)
+        } else {
+            None
         }
     }
 
-    fn zoom_centered(&self, factor: f64) {
+    fn update_hover_state(&self, pos: LogicalPoint) -> bool {
+        let ivars = self.ivars();
+        let new_chrome = self.hit_test_chrome(pos);
+        let mut changed = ivars.hovered_chrome.get() != new_chrome;
+        ivars.hovered_chrome.set(new_chrome);
+
+        if new_chrome.is_some() {
+            let cursor = match new_chrome {
+                Some(ChromeHit::BarBackground) => NSCursor::arrowCursor(),
+                Some(_) => NSCursor::pointingHandCursor(),
+                None => NSCursor::arrowCursor(),
+            };
+            cursor.set();
+            return changed;
+        }
+
+        if ivars.state.borrow().is_ocr_active() {
+            NSCursor::IBeamCursor().set();
+            if let Some(layer) = ivars.ocr_layer.borrow_mut().as_mut()
+                && layer.on_pointer_move(pos)
+            {
+                changed = true;
+            }
+        } else {
+            NSCursor::arrowCursor().set();
+        }
+        changed
+    }
+
+    fn apply_zoom(
+        &self,
+        mutate: impl FnOnce(&mut PinState) -> LogicalSize,
+        anchor: Option<LogicalPoint>,
+    ) {
         let Some(window) = self.window() else {
             return;
         };
         let current_bounds = current_window_top_left_bounds(&window);
-        {
-            let mut state = self.ivars().state.borrow_mut();
-            state.sync_scale_from_size(LogicalSize::new(
-                current_bounds.width,
-                current_bounds.height,
+        let ivars = self.ivars();
+        ivars
+            .zoom_in_flight_until
+            .set(Some(Instant::now() + ZOOM_SYNC_GRACE));
+
+        let next_bounds = {
+            let mut state = ivars.state.borrow_mut();
+            let _ = mutate(&mut state);
+            match anchor {
+                Some(local_anchor) => state.anchored_bounds_from(current_bounds, local_anchor),
+                None => state.centered_bounds_from(current_bounds),
+            }
+        };
+
+        if let Some(layer) = ivars.ocr_layer.borrow_mut().as_mut() {
+            layer.reproject(LogicalRect::new(
+                0.0,
+                0.0,
+                next_bounds.width,
+                next_bounds.height,
             ));
-            state.zoom_by_factor(factor);
         }
-        let next_bounds = self
-            .ivars()
-            .state
-            .borrow()
-            .centered_bounds_from(current_bounds);
+
         apply_window_top_left_bounds(&window, next_bounds);
+        self.setNeedsDisplay(true);
+    }
+
+    fn adjust_opacity(&self, delta: f64) {
+        let ivars = self.ivars();
+        let (opacity, pct) = {
+            let mut state = ivars.state.borrow_mut();
+            state.adjust_opacity(delta);
+            (state.opacity(), state.opacity_percent())
+        };
+        if let Some(window) = self.window() {
+            window.setAlphaValue(opacity);
+        }
+        let msg = match ivars.lang {
+            ResolvedLanguage::En => format!("{pct}% alpha"),
+            ResolvedLanguage::ZhCn => format!("透明度 {pct}%"),
+        };
+        self.show_toast(msg);
     }
 
     fn reset_transform(&self) {
-        let Some(window) = self.window() else {
-            return;
-        };
-        let current_bounds = current_window_top_left_bounds(&window);
-        self.ivars().state.borrow_mut().reset_transform();
-        let next_bounds = self
-            .ivars()
-            .state
-            .borrow()
-            .centered_bounds_from(current_bounds);
-        window.setAlphaValue(1.0);
-        apply_window_top_left_bounds(&window, next_bounds);
+        self.apply_zoom(PinState::reset_transform, None);
+        if let Some(window) = self.window() {
+            window.setAlphaValue(self.ivars().state.borrow().opacity());
+        }
+        self.setNeedsDisplay(true);
     }
 
-    fn copy_image_async(&self) {
-        let Some(rgba) = self.ivars().rgba.borrow().clone() else {
-            return;
-        };
-        let phys_size = self.ivars().phys_size;
-        let clipboard = Arc::clone(&self.ivars().clipboard);
+    fn show_toast(&self, text: impl Into<String>) {
+        let ivars = self.ivars();
+        let next_seq = ivars.toast_seq.get().wrapping_add(1);
+        ivars.toast_seq.set(next_seq);
+        *ivars.status_toast.borrow_mut() = Some(text.into());
+        self.setNeedsDisplay(true);
+
+        let pin_id = ivars.pin_id;
         std::thread::spawn(move || {
-            autoreleasepool(|_| {
-                if let Err(err) = clipboard.write_image_rgba(&rgba, phys_size) {
-                    tracing::error!(error = %err, "failed to copy native Smart Pin image");
-                }
+            std::thread::sleep(Duration::from_millis(TOAST_AUTO_DISMISS_MS));
+            dispatch2::DispatchQueue::main().exec_async(move || {
+                ACTIVE_PINS.with(|map| {
+                    if let Some(view) = map.borrow().get(&pin_id)
+                        && view.ivars().toast_seq.get() == next_seq
+                    {
+                        *view.ivars().status_toast.borrow_mut() = None;
+                        view.setNeedsDisplay(true);
+                    }
+                });
             });
         });
     }
 
-    fn save_png_async(&self) {
-        let Some(rgba) = self.ivars().rgba.borrow().clone() else {
+    fn clear_toast(&self) {
+        let ivars = self.ivars();
+        if ivars.status_toast.borrow().is_some() {
+            ivars.toast_seq.set(ivars.toast_seq.get().wrapping_add(1));
+            *ivars.status_toast.borrow_mut() = None;
+            self.setNeedsDisplay(true);
+        }
+    }
+
+    fn toggle_ocr(&self) {
+        let ivars = self.ivars();
+        if ivars.state.borrow().is_ocr_active() {
+            ivars.state.borrow_mut().set_ocr_active(false);
+            ivars.ocr_dragging.set(false);
+            NSCursor::arrowCursor().set();
+            self.setNeedsDisplay(true);
+            return;
+        }
+
+        let bounds = self.bounds();
+        let container = LogicalRect::new(0.0, 0.0, bounds.size.width, bounds.size.height);
+
+        if let Some(layer) = ivars.ocr_layer.borrow_mut().as_mut() {
+            layer.reproject(container);
+            let count = layer.len();
+            ivars.state.borrow_mut().set_ocr_active(true);
+            self.show_toast(fmt_pin_ocr_ready(ivars.lang, count));
+            self.setNeedsDisplay(true);
+            return;
+        }
+
+        if ivars.ocr_loading.get() {
+            return;
+        }
+
+        let Some(rgba) = ivars.rgba.borrow().clone() else {
             return;
         };
-        let phys_size = self.ivars().phys_size;
-        let save_dir = self.ivars().save_directory.clone();
+        ivars.ocr_loading.set(true);
+        let next_seq = ivars.ocr_seq.get().wrapping_add(1);
+        ivars.ocr_seq.set(next_seq);
+
+        let loading_msg = match ivars.lang {
+            ResolvedLanguage::En => "OCR…",
+            ResolvedLanguage::ZhCn => "识别中…",
+        };
+        self.show_toast(loading_msg);
+
+        let pin_id = ivars.pin_id;
+        let phys_size = ivars.phys_size;
+        let ocr = Arc::clone(&ivars.ocr);
         std::thread::spawn(move || {
-            if let Err(err) = std::fs::create_dir_all(&save_dir) {
-                tracing::error!(error = %err, "failed to create save directory for native Smart Pin");
-                return;
-            }
-            let ts = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            let path = save_dir.join(format!("Captr-Pin-{ts}.png"));
-            match save_rgba_as_png(&rgba, phys_size, &path) {
-                Ok(()) => tracing::info!(path = %path.display(), "saved native Smart Pin PNG"),
-                Err(err) => tracing::error!(error = %err, "failed to save native Smart Pin PNG"),
-            }
+            let result = ocr.recognize_rgba(&rgba, phys_size).map(|blocks| {
+                blocks
+                    .into_iter()
+                    .map(|b| NormalizedTextBlock {
+                        text: b.text,
+                        normalized_bounds: b.normalized_bounds,
+                        confidence: b.confidence,
+                    })
+                    .collect()
+            });
+            dispatch2::DispatchQueue::main().exec_async(move || {
+                ACTIVE_PINS.with(|map| {
+                    if let Some(view) = map.borrow().get(&pin_id) {
+                        view.on_ocr_completed(next_seq, result);
+                    }
+                });
+            });
         });
     }
 
-    fn copy_ocr_async(&self) {
-        let Some(rgba) = self.ivars().rgba.borrow().clone() else {
+    fn on_ocr_completed(&self, seq: u64, result: Result<Vec<NormalizedTextBlock>, PlatformError>) {
+        let ivars = self.ivars();
+        if ivars.ocr_seq.get() != seq {
             return;
-        };
-        let phys_size = self.ivars().phys_size;
-        let ocr = Arc::clone(&self.ivars().ocr);
-        let clipboard = Arc::clone(&self.ivars().clipboard);
-        std::thread::spawn(move || {
-            autoreleasepool(|_| match ocr.recognize_rgba(&rgba, phys_size) {
-                Ok(blocks) => {
-                    let joined: String = blocks
-                        .iter()
-                        .map(|b| b.text.trim())
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    if !joined.is_empty()
-                        && let Err(err) = clipboard.write_text(&joined)
-                    {
-                        tracing::error!(error = %err, "failed to copy native Smart Pin OCR text");
+        }
+        ivars.ocr_loading.set(false);
+        match result {
+            Ok(blocks) if !blocks.is_empty() => {
+                let bounds = self.bounds();
+                let container = LogicalRect::new(0.0, 0.0, bounds.size.width, bounds.size.height);
+                let count = blocks.len();
+                let layer = OcrLayerState::from_blocks(&blocks, container);
+                *ivars.ocr_layer.borrow_mut() = Some(layer);
+                ivars.state.borrow_mut().set_ocr_active(true);
+                self.show_toast(fmt_pin_ocr_ready(ivars.lang, count));
+                self.setNeedsDisplay(true);
+            }
+            Ok(_) => {
+                let msg = match ivars.lang {
+                    ResolvedLanguage::En => "No text detected",
+                    ResolvedLanguage::ZhCn => "未识别到文字",
+                };
+                self.show_toast(msg);
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "Smart Pin native OCR failed");
+                let msg = match ivars.lang {
+                    ResolvedLanguage::En => "OCR failed",
+                    ResolvedLanguage::ZhCn => "OCR 识别失败",
+                };
+                self.show_toast(msg);
+            }
+        }
+    }
+
+    fn copy_action(&self) {
+        let ivars = self.ivars();
+        if ivars.state.borrow().is_ocr_active()
+            && let Some(layer) = ivars.ocr_layer.borrow().as_ref()
+            && !layer.is_empty()
+        {
+            let text = layer.copy_text();
+            if !text.is_empty() {
+                match ivars.clipboard.write_text(&text) {
+                    Ok(()) => {
+                        let count = if layer.has_selection() {
+                            layer.selected_count()
+                        } else {
+                            layer.len()
+                        };
+                        self.show_toast(fmt_copied_text(ivars.lang, count));
+                    }
+                    Err(err) => {
+                        tracing::error!(error = %err, "failed to copy OCR text from native pin");
                     }
                 }
-                Err(err) => {
-                    tracing::error!(error = %err, "native Smart Pin OCR failed");
-                }
-            });
+                return;
+            }
+        }
+
+        let Some(rgba) = ivars.rgba.borrow().clone() else {
+            return;
+        };
+        let phys_size = ivars.phys_size;
+        let clipboard = Arc::clone(&ivars.clipboard);
+        let copied_msg = match ivars.lang {
+            ResolvedLanguage::En => "Copied image",
+            ResolvedLanguage::ZhCn => "已复制图片",
+        };
+        self.show_toast(copied_msg);
+
+        std::thread::spawn(move || {
+            if let Err(err) = clipboard.write_image_rgba(&rgba, phys_size) {
+                tracing::error!(error = %err, "failed to copy native Smart Pin image");
+            }
         });
+    }
+
+    fn save_action(&self) {
+        let ivars = self.ivars();
+        let Some(rgba) = ivars.rgba.borrow().clone() else {
+            return;
+        };
+        let phys_size = ivars.phys_size;
+        let pin_id = ivars.pin_id;
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let path = ivars.save_directory.join(format!("Captr-Pin-{ts}.png"));
+        let display_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Captr-Pin.png".to_owned());
+
+        std::thread::spawn(
+            move || match crate::save_rgba_as_png(&rgba, phys_size, &path) {
+                Ok(()) => {
+                    dispatch2::DispatchQueue::main().exec_async(move || {
+                        ACTIVE_PINS.with(|map| {
+                            if let Some(view) = map.borrow().get(&pin_id) {
+                                view.show_toast(display_name);
+                            }
+                        });
+                    });
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, "failed to save native Smart Pin PNG");
+                }
+            },
+        );
     }
 
     fn close_internal(&self) {
-        if self.ivars().closed.replace(true) {
+        let ivars = self.ivars();
+        if ivars.closed.replace(true) {
             return;
         }
-        // Release the CGImage backing in CoreAnimation and CPU RGBA buffer
-        // immediately so unified memory drops back to baseline right away.
-        if let Some(layer) = self.layer() {
-            // SAFETY: Clearing `CALayer.contents` releases its retained `CGImage`.
-            unsafe {
-                let nil: *mut AnyObject = std::ptr::null_mut();
-                let _: () = msg_send![&*layer, setContents: nil];
-            }
+        for existing in self.trackingAreas() {
+            self.removeTrackingArea(&existing);
         }
-        let _ = self.ivars().rgba.borrow_mut().take();
+        NSCursor::arrowCursor().set();
+        *ivars.rgba.borrow_mut() = None;
+        *ivars.ocr_layer.borrow_mut() = None;
+        *ivars.status_toast.borrow_mut() = None;
+        let pin_id = ivars.pin_id;
+        ACTIVE_PINS.with(|map| {
+            map.borrow_mut().remove(&pin_id);
+        });
         if let Some(window) = self.window() {
-            window.setAnimationBehavior(NSWindowAnimationBehavior::None);
             window.orderOut(None);
         }
-        let pin_id = self.ivars().pin_id;
-        let on_close = Arc::clone(&self.ivars().on_close);
-        // Defer registry unregister/drop to the next RunLoop tick so `self` is
-        // never deallocated synchronously while `keyDown:` / `onPinMenuAction:`
-        // is still active on the Objective-C call stack.
+        let on_close = Arc::clone(&ivars.on_close);
         dispatch2::DispatchQueue::main().exec_async(move || {
             on_close(pin_id);
         });
     }
 
-    fn build_context_menu(&self, mtm: MainThreadMarker) -> Retained<NSMenu> {
-        let menu = NSMenu::new(mtm);
-        let zh = self.ivars().lang == ResolvedLanguage::ZhCn;
+    fn paint_overlay(&self) {
+        let bounds = self.bounds();
+        let palette = PinChromePalette::current();
+        let ivars = self.ivars();
 
-        let items: &[Option<(&str, &str, isize)>] = if zh {
-            &[
-                Some(("复制图片", "c", TAG_COPY_IMAGE)),
-                Some(("保存 PNG", "s", TAG_SAVE_PNG)),
-                Some(("复制文字 (OCR)", "o", TAG_COPY_OCR)),
-                None,
-                Some(("重置 100%", "0", TAG_RESET_100)),
-                Some(("不透明度 100%", "", TAG_OPACITY_100)),
-                Some(("不透明度 75%", "", TAG_OPACITY_75)),
-                Some(("不透明度 50%", "", TAG_OPACITY_50)),
-                Some(("不透明度 30%", "", TAG_OPACITY_30)),
-                None,
-                Some(("关闭贴图", "", TAG_CLOSE)),
-            ]
-        } else {
-            &[
-                Some(("Copy Image", "c", TAG_COPY_IMAGE)),
-                Some(("Save PNG", "s", TAG_SAVE_PNG)),
-                Some(("Copy Text (OCR)", "o", TAG_COPY_OCR)),
-                None,
-                Some(("Reset 100%", "0", TAG_RESET_100)),
-                Some(("Opacity 100%", "", TAG_OPACITY_100)),
-                Some(("Opacity 75%", "", TAG_OPACITY_75)),
-                Some(("Opacity 50%", "", TAG_OPACITY_50)),
-                Some(("Opacity 30%", "", TAG_OPACITY_30)),
-                None,
-                Some(("Close Pin", "", TAG_CLOSE)),
-            ]
-        };
+        // 1. 1px hairline border on top of the edge-to-edge rounded image.
+        let border_rect = NSRect::new(
+            NSPoint::new(0.5, 0.5),
+            NSSize::new(
+                (bounds.size.width - 1.0).max(0.0),
+                (bounds.size.height - 1.0).max(0.0),
+            ),
+        );
+        stroke_rounded_rect(border_rect, PIN_WINDOW_RADIUS, 1.0, palette.pin_border);
 
-        for entry in items {
-            match entry {
-                Some((title, key_eq, tag)) => {
-                    let ns_title = NSString::from_str(title);
-                    let ns_key = NSString::from_str(key_eq);
-                    // SAFETY: Creates a standard `NSMenuItem` targeting `self` on the main thread.
-                    let item: Retained<NSMenuItem> = unsafe {
-                        msg_send![
-                            mtm.alloc::<NSMenuItem>(),
-                            initWithTitle: &*ns_title,
-                            action: Some(sel!(onPinMenuAction:)),
-                            keyEquivalent: &*ns_key
-                        ]
+        // 2. OCR text boxes & drag-marquee selection overlay (1:1 with `paint_ocr_layer`).
+        let ocr_active = ivars.state.borrow().is_ocr_active();
+        if ocr_active && let Some(layer) = ivars.ocr_layer.borrow().as_ref() {
+            paint_native_ocr_layer(layer);
+        }
+
+        // 3. Top-right hover trigger dot (`⋯`) or expanded micro-toolbar capsule.
+        let hovered_chrome = ivars.hovered_chrome.get();
+        let pressed_chrome = ivars.pressed_chrome.get();
+        if ivars.menu_open.get() {
+            let (bar_rect, buttons) = self.toolbar_layout();
+            fill_and_stroke_rounded_rect(
+                logical_to_ns_rect(bar_rect),
+                PIN_BAR_OUTER_RADIUS,
+                palette.bg,
+                palette.hairline,
+            );
+            for (hit, rect) in buttons {
+                let is_active = hit == ChromeHit::BtnOcr && ocr_active;
+                let is_pressed = pressed_chrome == Some(hit);
+                let is_hovered = hovered_chrome == Some(hit);
+                let bg_hex = if is_pressed {
+                    Some(palette.press_bg)
+                } else if is_active {
+                    Some(palette.active_bg)
+                } else if is_hovered {
+                    Some(palette.hover_bg)
+                } else {
+                    None
+                };
+                if let Some(fill) = bg_hex {
+                    let border = if is_active {
+                        palette.hairline_active
+                    } else {
+                        0x0000_0000
                     };
-                    // SAFETY: `self` is a valid `NSObject` subclass alive while menu is open.
-                    unsafe {
-                        let target: &AnyObject = self;
-                        let _: () = msg_send![&*item, setTarget: target];
-                        let _: () = msg_send![&*item, setTag: *tag];
-                    }
-                    menu.addItem(&item);
+                    fill_and_stroke_rounded_rect(
+                        logical_to_ns_rect(rect),
+                        PIN_BAR_INNER_RADIUS,
+                        fill,
+                        border,
+                    );
                 }
-                None => {
-                    let sep = NSMenuItem::separatorItem(mtm);
-                    menu.addItem(&sep);
-                }
+                let ink = if is_active {
+                    palette.ink_strong
+                } else {
+                    palette.ink_primary
+                };
+                draw_toolbar_icon(hit, rect, ink);
+            }
+        } else if ivars.hovered.get() {
+            let trigger = self.trigger_rect();
+            let fill = if pressed_chrome == Some(ChromeHit::Trigger) {
+                palette.press_bg
+            } else if hovered_chrome == Some(ChromeHit::Trigger) {
+                palette.bg
+            } else {
+                palette.bg_subtle
+            };
+            fill_and_stroke_rounded_rect(
+                logical_to_ns_rect(trigger),
+                PIN_TRIGGER_SIZE * 0.5,
+                fill,
+                palette.hairline,
+            );
+            draw_toolbar_icon(ChromeHit::Trigger, trigger, palette.ink_primary);
+        }
+
+        // 4. Bottom-left status toast pill.
+        if let Some(toast) = ivars.status_toast.borrow().as_ref() {
+            paint_status_toast(toast, bounds.size.height, palette);
+        }
+    }
+}
+
+fn fmt_pin_ocr_ready(lang: ResolvedLanguage, count: usize) -> String {
+    match lang {
+        ResolvedLanguage::En => format!("{count} blocks · ⌘C"),
+        ResolvedLanguage::ZhCn => format!("{count} 处文字 · ⌘C"),
+    }
+}
+
+fn fmt_copied_text(lang: ResolvedLanguage, count: usize) -> String {
+    match lang {
+        ResolvedLanguage::En => format!("Copied text ({count} blocks)"),
+        ResolvedLanguage::ZhCn => format!("已复制文字（{count} 处）"),
+    }
+}
+
+fn logical_to_ns_rect(rect: LogicalRect) -> NSRect {
+    NSRect::new(
+        NSPoint::new(rect.x, rect.y),
+        NSSize::new(rect.width, rect.height),
+    )
+}
+
+fn ns_color_rgba(hex: u32) -> Retained<NSColor> {
+    let r = f64::from((hex >> 24) & 0xFF) / 255.0;
+    let g = f64::from((hex >> 16) & 0xFF) / 255.0;
+    let b = f64::from((hex >> 8) & 0xFF) / 255.0;
+    let a = f64::from(hex & 0xFF) / 255.0;
+    NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a)
+}
+
+fn stroke_rounded_rect(rect: NSRect, radius: f64, width: f64, stroke_hex: u32) {
+    if stroke_hex & 0xFF == 0 {
+        return;
+    }
+    let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, radius, radius);
+    path.setLineWidth(width);
+    ns_color_rgba(stroke_hex).setStroke();
+    path.stroke();
+}
+
+fn fill_and_stroke_rounded_rect(rect: NSRect, radius: f64, fill_hex: u32, stroke_hex: u32) {
+    let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, radius, radius);
+    if fill_hex & 0xFF != 0 {
+        ns_color_rgba(fill_hex).setFill();
+        path.fill();
+    }
+    if stroke_hex & 0xFF != 0 {
+        let inset = NSRect::new(
+            NSPoint::new(rect.origin.x + 0.5, rect.origin.y + 0.5),
+            NSSize::new(
+                (rect.size.width - 1.0).max(0.0),
+                (rect.size.height - 1.0).max(0.0),
+            ),
+        );
+        let stroke_path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+            inset,
+            (radius - 0.5).max(0.0),
+            (radius - 0.5).max(0.0),
+        );
+        stroke_path.setLineWidth(1.0);
+        ns_color_rgba(stroke_hex).setStroke();
+        stroke_path.stroke();
+    }
+}
+
+fn paint_native_ocr_layer(ocr: &OcrLayerState) {
+    let hovered_idx = ocr.hovered_index();
+    for (idx, item) in ocr.boxes().iter().enumerate() {
+        let selected = ocr.is_selected(idx);
+        let hovered = hovered_idx == Some(idx);
+        let (fill, border) = if selected {
+            (0x38BD_F866, 0x38BD_F8FF)
+        } else if hovered {
+            (0x38BD_F833, 0x7DD3_FCFF)
+        } else {
+            (0xFACC_152E, 0xFACC_1599)
+        };
+        let rect = NSRect::new(
+            NSPoint::new(item.bounds.x, item.bounds.y),
+            NSSize::new(item.bounds.width.max(2.0), item.bounds.height.max(2.0)),
+        );
+        fill_and_stroke_rounded_rect(rect, 3.0, fill, border);
+    }
+
+    if let Some(marquee) = ocr.marquee()
+        && !marquee.is_empty()
+    {
+        let rect = NSRect::new(
+            NSPoint::new(marquee.x, marquee.y),
+            NSSize::new(marquee.width, marquee.height),
+        );
+        fill_and_stroke_rounded_rect(rect, 2.0, 0x38BD_F826, 0x38BD_F8CC);
+    }
+}
+
+fn draw_toolbar_icon(hit: ChromeHit, rect: LogicalRect, ink_hex: u32) {
+    let cx = rect.x + rect.width * 0.5;
+    let cy = rect.y + rect.height * 0.5;
+    let color = ns_color_rgba(ink_hex);
+
+    match hit {
+        ChromeHit::Trigger => {
+            // Three horizontal ellipsis dots (`⋯`).
+            color.setFill();
+            for dx in [-4.5_f64, 0.0, 4.5] {
+                let dot = NSRect::new(
+                    NSPoint::new(cx + dx - 1.25, cy - 1.25),
+                    NSSize::new(2.5, 2.5),
+                );
+                NSBezierPath::bezierPathWithOvalInRect(dot).fill();
             }
         }
-        menu
+        ChromeHit::BtnOcr => {
+            // Scan-text corner brackets + 2 centered text lines (14×14).
+            let path = NSBezierPath::bezierPath();
+            path.setLineWidth(1.4);
+            path.setLineCapStyle(NSLineCapStyle::Round);
+            path.setLineJoinStyle(NSLineJoinStyle::Round);
+            let r = 6.0;
+            let arm = 2.6;
+            // Top-left bracket
+            path.moveToPoint(NSPoint::new(cx - r, cy - r + arm));
+            path.lineToPoint(NSPoint::new(cx - r, cy - r));
+            path.lineToPoint(NSPoint::new(cx - r + arm, cy - r));
+            // Top-right bracket
+            path.moveToPoint(NSPoint::new(cx + r - arm, cy - r));
+            path.lineToPoint(NSPoint::new(cx + r, cy - r));
+            path.lineToPoint(NSPoint::new(cx + r, cy - r + arm));
+            // Bottom-left bracket
+            path.moveToPoint(NSPoint::new(cx - r, cy + r - arm));
+            path.lineToPoint(NSPoint::new(cx - r, cy + r));
+            path.lineToPoint(NSPoint::new(cx - r + arm, cy + r));
+            // Bottom-right bracket
+            path.moveToPoint(NSPoint::new(cx + r - arm, cy + r));
+            path.lineToPoint(NSPoint::new(cx + r, cy + r));
+            path.lineToPoint(NSPoint::new(cx + r, cy + r - arm));
+            // Inner text lines
+            path.moveToPoint(NSPoint::new(cx - 3.0, cy - 1.6));
+            path.lineToPoint(NSPoint::new(cx + 3.0, cy - 1.6));
+            path.moveToPoint(NSPoint::new(cx - 3.0, cy + 1.6));
+            path.lineToPoint(NSPoint::new(cx + 1.8, cy + 1.6));
+            color.setStroke();
+            path.stroke();
+        }
+        ChromeHit::BtnCopy => {
+            // Two overlapping rounded squares (Lucide `copy`).
+            color.setStroke();
+            let front = NSRect::new(NSPoint::new(cx - 2.0, cy - 2.0), NSSize::new(7.5, 7.5));
+            let front_path =
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(front, 1.5, 1.5);
+            front_path.setLineWidth(1.4);
+            front_path.stroke();
+
+            let back = NSBezierPath::bezierPath();
+            back.setLineWidth(1.4);
+            back.setLineCapStyle(NSLineCapStyle::Round);
+            back.setLineJoinStyle(NSLineJoinStyle::Round);
+            back.moveToPoint(NSPoint::new(cx - 3.8, cy + 2.0));
+            back.lineToPoint(NSPoint::new(cx - 5.2, cy + 2.0));
+            back.lineToPoint(NSPoint::new(cx - 5.2, cy - 5.2));
+            back.lineToPoint(NSPoint::new(cx + 2.0, cy - 5.2));
+            back.lineToPoint(NSPoint::new(cx + 2.0, cy - 3.8));
+            back.stroke();
+        }
+        ChromeHit::BtnReset => {
+            // Counter-clockwise reset arrow (Lucide `rotate-ccw`).
+            let path = NSBezierPath::bezierPath();
+            path.setLineWidth(1.4);
+            path.setLineCapStyle(NSLineCapStyle::Round);
+            path.setLineJoinStyle(NSLineJoinStyle::Round);
+            let r = 5.2;
+            let segments = 20;
+            // Arc from -145° clockwise through 0° to +130° (leaving top-left gap).
+            for i in 0..=segments {
+                let deg = -135.0 + (i as f64 / segments as f64) * 265.0;
+                let rad = deg.to_radians();
+                let pt = NSPoint::new(cx + r * rad.cos(), cy + r * rad.sin());
+                if i == 0 {
+                    path.moveToPoint(pt);
+                } else {
+                    path.lineToPoint(pt);
+                }
+            }
+            // Arrowhead at top-left start (-135°).
+            let start_rad = (-135.0_f64).to_radians();
+            let sx = cx + r * start_rad.cos();
+            let sy = cy + r * start_rad.sin();
+            path.moveToPoint(NSPoint::new(sx - 0.5, sy - 3.0));
+            path.lineToPoint(NSPoint::new(sx - 0.5, sy + 0.6));
+            path.lineToPoint(NSPoint::new(sx + 3.1, sy + 0.6));
+            color.setStroke();
+            path.stroke();
+        }
+        ChromeHit::BtnClose => {
+            // Crisp `×` cross (Lucide `x`).
+            let path = NSBezierPath::bezierPath();
+            path.setLineWidth(1.5);
+            path.setLineCapStyle(NSLineCapStyle::Round);
+            let r = 4.5;
+            path.moveToPoint(NSPoint::new(cx - r, cy - r));
+            path.lineToPoint(NSPoint::new(cx + r, cy + r));
+            path.moveToPoint(NSPoint::new(cx + r, cy - r));
+            path.lineToPoint(NSPoint::new(cx - r, cy + r));
+            color.setStroke();
+            path.stroke();
+        }
+        ChromeHit::BarBackground => {}
+    }
+}
+
+fn paint_status_toast(text: &str, view_height: f64, palette: PinChromePalette) {
+    let ns_text = NSString::from_str(text);
+    let ns_color = ns_color_rgba(palette.ink_primary);
+    // SAFETY: `NSFontWeightMedium`, `NSFontAttributeName`, and
+    // `NSForegroundColorAttributeName` are immutable AppKit extern statics.
+    let attrs = unsafe {
+        let font = NSFont::systemFontOfSize_weight(11.0, NSFontWeightMedium);
+        let keys: [&NSAttributedStringKey; 2] =
+            [NSFontAttributeName, NSForegroundColorAttributeName];
+        let vals: [&AnyObject; 2] = [&*font, &*ns_color];
+        NSDictionary::from_slices(&keys, &vals)
+    };
+    // SAFETY: `attrs` contains valid `NSFont` and `NSColor` values for standard
+    // `NSAttributedStringKey` keys on the main thread during `drawRect:`.
+    let text_size = unsafe { ns_text.sizeWithAttributes(Some(&attrs)) };
+    let pad_x = 8.0;
+    let pad_y = 3.0;
+    let pill_w = text_size.width.ceil() + pad_x * 2.0;
+    let pill_h = text_size.height.ceil() + pad_y * 2.0;
+    let pill_x = 8.0;
+    let pill_y = (view_height - 8.0 - pill_h).max(8.0);
+    let pill_rect = NSRect::new(NSPoint::new(pill_x, pill_y), NSSize::new(pill_w, pill_h));
+    fill_and_stroke_rounded_rect(
+        pill_rect,
+        PIN_BAR_INNER_RADIUS,
+        palette.bg,
+        palette.hairline,
+    );
+    // SAFETY: Draws into the active `NSView` graphics context during `drawRect:`.
+    unsafe {
+        ns_text
+            .drawAtPoint_withAttributes(NSPoint::new(pill_x + pad_x, pill_y + pad_y), Some(&attrs));
     }
 }
 
@@ -585,7 +1331,7 @@ pub fn spawn_native_pin_window(
             | NSWindowCollectionBehavior::FullScreenAuxiliary,
     );
     panel.setMinSize(NSSize::new(48.0, 48.0));
-    panel.setMovableByWindowBackground(true);
+    panel.setMovableByWindowBackground(false);
     // SAFETY: `setReleasedWhenClosed:` is a standard `NSWindow` setter.
     unsafe {
         let _: () = msg_send![&*panel, setReleasedWhenClosed: false];
@@ -596,26 +1342,12 @@ pub fn spawn_native_pin_window(
 
     let base_size = LogicalSize::new(ns_frame.size.width, ns_frame.size.height);
     let view_frame = NSRect::new(NSPoint::new(0.0, 0.0), ns_frame.size);
-    let view = NativePinView::new(
-        mtm,
-        view_frame,
-        NativePinViewIvars {
-            pin_id: config.pin_id,
-            state: RefCell::new(PinState::new(base_size)),
-            rgba: RefCell::new(Some(config.rgba)),
-            phys_size: config.phys_size,
-            lang: config.lang,
-            save_directory: config.save_directory,
-            clipboard: config.clipboard,
-            ocr: config.ocr,
-            on_close: config.on_close,
-            closed: Cell::new(false),
-        },
-    );
 
-    view.setWantsLayer(true);
-    if let Some(layer) = view.layer() {
-        layer.setCornerRadius(8.0);
+    // Layer-backed container view holds the GPU-composited `CGImage` directly.
+    let container = NSView::initWithFrame(mtm.alloc::<NSView>(), view_frame);
+    container.setWantsLayer(true);
+    if let Some(layer) = container.layer() {
+        layer.setCornerRadius(PIN_WINDOW_RADIUS);
         layer.setMasksToBounds(true);
         let gravity = NSString::from_str("resizeAspect");
         let min_filter = NSString::from_str("trilinear");
@@ -629,14 +1361,55 @@ pub fn spawn_native_pin_window(
         }
     }
 
-    panel.setContentView(Some(&view));
+    let pin_id = config.pin_id;
+    let overlay_view = NativePinView::new(
+        mtm,
+        view_frame,
+        NativePinViewIvars {
+            pin_id,
+            state: RefCell::new(PinState::new(base_size)),
+            rgba: RefCell::new(Some(config.rgba)),
+            phys_size: config.phys_size,
+            lang: config.lang,
+            save_directory: config.save_directory,
+            clipboard: config.clipboard,
+            ocr: config.ocr,
+            on_close: config.on_close,
+            ocr_layer: RefCell::new(None),
+            ocr_loading: Cell::new(false),
+            ocr_seq: Cell::new(0),
+            ocr_dragging: Cell::new(false),
+            drag_pending_origin: Cell::new(None),
+            hovered: Cell::new(false),
+            menu_open: Cell::new(false),
+            hovered_chrome: Cell::new(None),
+            pressed_chrome: Cell::new(None),
+            status_toast: RefCell::new(None),
+            toast_seq: Cell::new(0),
+            zoom_in_flight_until: Cell::new(None),
+            closed: Cell::new(false),
+        },
+    );
+    overlay_view.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    container.addSubview(&overlay_view);
+
+    ACTIVE_PINS.with(|map| {
+        map.borrow_mut().insert(pin_id, overlay_view.clone());
+    });
+
+    panel.setContentView(Some(&container));
     panel.invalidateShadow();
-    panel.makeFirstResponder(Some(&view));
+    panel.makeFirstResponder(Some(&overlay_view));
     NSApplication::sharedApplication(mtm).activate();
     panel.makeKeyAndOrderFront(None);
 
     Ok(Box::new(MacNativePinWindow {
-        inner: std::sync::Mutex::new(Some(MainThreadPin { panel, view })),
+        inner: std::sync::Mutex::new(Some(MainThreadPin {
+            panel,
+            view: overlay_view,
+        })),
     }))
 }
 
