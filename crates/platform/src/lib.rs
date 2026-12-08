@@ -239,8 +239,9 @@ pub struct ReleaseUpdateInfo {
     pub html_url: String,
 }
 
-/// Queries GitHub's latest release endpoint for `repo` (e.g. `"hengistchan/captr"`)
-/// and returns `Ok(Some(info))` when a strictly newer version than
+/// Queries the latest release for `repo` (e.g. `"hengistchan/captr"`) via
+/// `ungh.cc` (rate-limit-free edge cache) with automatic fallback to GitHub's
+/// REST API, returning `Ok(Some(info))` when a strictly newer version than
 /// `current_version` is available, or `Ok(None)` when already up to date.
 ///
 /// Must be called off the UI thread.
@@ -250,42 +251,8 @@ pub fn check_for_update(
 ) -> Result<Option<ReleaseUpdateInfo>, PlatformError> {
     #[cfg(target_os = "macos")]
     {
-        let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-        let mut cmd = std::process::Command::new("/usr/bin/curl");
-        cmd.args([
-            "-fsSL",
-            "--max-time",
-            "15",
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
-            "User-Agent: Captr",
-        ]);
-        if let Some(proxy_url) = detect_macos_system_proxy() {
-            cmd.args(["--proxy", &proxy_url]);
-        }
-        let output = cmd
-            .arg(&url)
-            .output()
-            .map_err(|e| PlatformError::Backend(format!("update check failed to run curl: {e}")))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(PlatformError::Backend(format!(
-                "update check HTTP error: {}",
-                stderr.trim()
-            )));
-        }
-
-        let body = String::from_utf8_lossy(&output.stdout);
-        let Some(tag_name) = extract_top_level_json_string(&body, "tag_name") else {
-            return Err(PlatformError::Backend(
-                "update check response missing tag_name".into(),
-            ));
-        };
-        let html_url = extract_top_level_json_string(&body, "html_url")
-            .filter(|u| u.starts_with("https://"))
-            .unwrap_or_else(|| format!("https://github.com/{repo}/releases/tag/{tag_name}"));
+        let proxy = detect_macos_system_proxy();
+        let (tag_name, html_url) = fetch_latest_release_meta(repo, proxy.as_deref())?;
 
         if captr_core::update::is_newer_version(current_version, &tag_name) {
             Ok(Some(ReleaseUpdateInfo { tag_name, html_url }))
@@ -298,6 +265,68 @@ pub fn check_for_update(
         let _ = (repo, current_version);
         Err(PlatformError::Unimplemented("update check"))
     }
+}
+
+#[cfg(target_os = "macos")]
+fn curl_get_text(url: &str, accept: &str, proxy: Option<&str>) -> Result<String, PlatformError> {
+    let mut cmd = std::process::Command::new("/usr/bin/curl");
+    cmd.args([
+        "-fsSL",
+        "--max-time",
+        "15",
+        "-H",
+        &format!("Accept: {accept}"),
+        "-H",
+        "User-Agent: Captr",
+    ]);
+    if let Some(proxy_url) = proxy {
+        cmd.args(["--proxy", proxy_url]);
+    }
+    let output = cmd
+        .arg(url)
+        .output()
+        .map_err(|e| PlatformError::Backend(format!("update check failed to run curl: {e}")))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(PlatformError::Backend(format!(
+            "update check HTTP error: {}",
+            stderr.trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn fetch_latest_release_meta(
+    repo: &str,
+    proxy: Option<&str>,
+) -> Result<(String, String), PlatformError> {
+    let ungh_url = format!("https://ungh.cc/repos/{repo}/releases/latest");
+    match curl_get_text(&ungh_url, "application/json", proxy) {
+        Ok(body) => {
+            if let Some(tag_name) = extract_ungh_release_tag(&body) {
+                let html_url = format!("https://github.com/{repo}/releases/tag/{tag_name}");
+                return Ok((tag_name, html_url));
+            }
+            tracing::debug!("ungh.cc response missing release.tag; falling back to api.github.com");
+        }
+        Err(err) => {
+            tracing::debug!(error = %err, "ungh.cc update check failed; falling back to api.github.com");
+        }
+    }
+
+    let gh_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let body = curl_get_text(&gh_url, "application/vnd.github+json", proxy)?;
+    let Some(tag_name) = extract_top_level_json_string(&body, "tag_name") else {
+        return Err(PlatformError::Backend(
+            "update check response missing tag_name".into(),
+        ));
+    };
+    let html_url = extract_top_level_json_string(&body, "html_url")
+        .filter(|u| u.starts_with("https://"))
+        .unwrap_or_else(|| format!("https://github.com/{repo}/releases/tag/{tag_name}"));
+    Ok((tag_name, html_url))
 }
 
 #[cfg(target_os = "macos")]
@@ -360,7 +389,25 @@ fn parse_scutil_proxy(text: &str) -> Option<String> {
 /// Extracts a string value for a **top-level** key (`depth == 1`) from a JSON
 /// object, properly skipping string literals and nested objects/arrays so
 /// keys mentioned inside release-notes `"body"` text cannot spoof the result.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn extract_top_level_json_string(json: &str, target_key: &str) -> Option<String> {
+    extract_json_string_at_depth(json, target_key, 1)
+}
+
+/// Extracts `"tag"` from an `ungh.cc` release payload (`{"release": {"tag": "v..."}}`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn extract_ungh_release_tag(json: &str) -> Option<String> {
+    extract_json_string_at_depth(json, "tag", 2)
+}
+
+/// Extracts a string value for `target_key` at an exact JSON object nesting
+/// `target_depth`, properly skipping string literals and other depths.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn extract_json_string_at_depth(
+    json: &str,
+    target_key: &str,
+    target_depth: usize,
+) -> Option<String> {
     let bytes = json.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -415,7 +462,7 @@ fn extract_top_level_json_string(json: &str, target_key: &str) -> Option<String>
             }
             b'"' => {
                 let s = parse_string(&mut i)?;
-                if depth == 1 {
+                if depth == target_depth {
                     let mut j = i;
                     while j < len && bytes[j].is_ascii_whitespace() {
                         j += 1;
@@ -501,6 +548,12 @@ mod update_tests {
             extract_top_level_json_string(sample, "html_url").as_deref(),
             Some("https://github.com/hengistchan/captr/releases/tag/v0.0.5")
         );
+    }
+
+    #[test]
+    fn ungh_release_tag_parses_nested_release_object_and_ignores_markdown() {
+        let sample = r#"{"release":{"id":473292152,"tag":"v0.0.8","markdown":"Mentions "tag":"v9.9.9""}}"#;
+        assert_eq!(extract_ungh_release_tag(sample).as_deref(), Some("v0.0.8"));
     }
 
     #[test]
