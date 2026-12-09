@@ -124,6 +124,90 @@ impl ScrollStitcher {
         PhysicalSize::new(self.width, self.total_height)
     }
 
+    /// Nearest-neighbor preview of the stitched image so far, aspect-fit inside
+    /// a `max_edge` × `max_edge` square.
+    ///
+    /// Samples strip rows in place (including a sticky footer). Does not clone
+    /// the full-resolution buffer, so a live HUD can refresh without copying a
+    /// multi-megabyte scroll capture on every frame.
+    #[must_use]
+    pub fn preview(&self, max_edge: u32) -> RgbaImageData {
+        let max_edge = max_edge.max(1);
+        let src_w = self.width;
+        let src_h = self.total_height;
+        if src_w == 0 || src_h == 0 {
+            return RgbaImageData {
+                size: PhysicalSize::new(0, 0),
+                rgba: Vec::new(),
+            };
+        }
+
+        let scale = (f64::from(max_edge) / f64::from(src_w))
+            .min(f64::from(max_edge) / f64::from(src_h))
+            .min(1.0);
+        let dst_w = ((f64::from(src_w) * scale).round() as u32).clamp(1, max_edge);
+        let dst_h = ((f64::from(src_h) * scale).round() as u32).clamp(1, max_edge);
+
+        let spans = self.strip_spans();
+        let row_bytes = src_w as usize * 4;
+        let mut rgba = vec![0_u8; dst_w as usize * dst_h as usize * 4];
+        if spans.is_empty() || row_bytes == 0 {
+            return RgbaImageData {
+                size: PhysicalSize::new(dst_w, dst_h),
+                rgba,
+            };
+        }
+
+        for dy in 0..dst_h {
+            let src_y = sample_index(dy, dst_h, src_h);
+            let Some((start, bytes)) = span_at(&spans, src_y) else {
+                continue;
+            };
+            let local = (src_y - start) as usize;
+            let rows = bytes.len() / row_bytes;
+            if local >= rows {
+                continue;
+            }
+            let src_row = &bytes[local * row_bytes..(local + 1) * row_bytes];
+            let dst_row = dy as usize * dst_w as usize * 4;
+            for dx in 0..dst_w {
+                let src_x = sample_index(dx, dst_w, src_w) as usize;
+                let src_off = src_x * 4;
+                let dst_off = dst_row + dx as usize * 4;
+                rgba[dst_off..dst_off + 4].copy_from_slice(&src_row[src_off..src_off + 4]);
+            }
+        }
+
+        RgbaImageData {
+            size: PhysicalSize::new(dst_w, dst_h),
+            rgba,
+        }
+    }
+
+    /// `(start_row, tightly packed RGBA)` for each non-empty body strip, then
+    /// the sticky footer if present. Ordered top to bottom.
+    fn strip_spans(&self) -> Vec<(u32, &[u8])> {
+        let row_bytes = self.width as usize * 4;
+        let mut spans = Vec::with_capacity(self.strips.len() + 1);
+        if row_bytes == 0 {
+            return spans;
+        }
+        let mut row = 0_u32;
+        for strip in &self.strips {
+            let rows = (strip.len() / row_bytes) as u32;
+            if rows == 0 {
+                continue;
+            }
+            spans.push((row, strip.as_slice()));
+            row = row.saturating_add(rows);
+        }
+        let footer_rows = (self.trailing_footer.len() / row_bytes) as u32;
+        if footer_rows > 0 {
+            spans.push((row, self.trailing_footer.as_slice()));
+        }
+        spans
+    }
+
     /// Returns a cloned [`RgbaImageData`] of the stitched result so far.
     #[must_use]
     pub fn to_image(&self) -> RgbaImageData {
@@ -406,4 +490,20 @@ impl ScrollStitcher {
 fn copy_slice_into(dst: &mut Vec<u8>, src: &[u8]) {
     dst.clear();
     dst.extend_from_slice(src);
+}
+
+/// Maps destination pixel `dst` onto a source pixel in `[0, src)`.
+#[inline]
+fn sample_index(dst: u32, dst_len: u32, src_len: u32) -> u32 {
+    if dst_len <= 1 || src_len <= 1 {
+        return 0;
+    }
+    let src = u64::from(dst) * u64::from(src_len) + u64::from(dst_len) / 2;
+    (src / u64::from(dst_len)).min(u64::from(src_len - 1)) as u32
+}
+
+/// Last span whose start row is `<= src_y`.
+fn span_at<'a>(spans: &[(u32, &'a [u8])], src_y: u32) -> Option<(u32, &'a [u8])> {
+    let idx = spans.partition_point(|(start, _)| *start <= src_y);
+    if idx == 0 { None } else { Some(spans[idx - 1]) }
 }

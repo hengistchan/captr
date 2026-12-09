@@ -286,6 +286,81 @@ fn scroll_down_then_scroll_up_past_origin_stitches_cleanly() {
 }
 
 #[test]
+fn preview_fits_max_edge_and_tracks_both_scroll_directions() {
+    let tall = synthetic_tall_page(80, 260);
+    let mut stitcher = ScrollStitcher::new(&slice_frame(&tall, 80, 0, 120));
+    stitcher.append_frame(&slice_frame(&tall, 80, 50, 120));
+    stitcher.append_frame(&slice_frame(&tall, 80, 110, 120));
+
+    let src = stitcher.size();
+    assert_eq!(src, PhysicalSize::new(80, 230));
+    let max_edge = 40;
+    let preview = stitcher.preview(max_edge);
+    assert!(preview.size.width <= max_edge && preview.size.height <= max_edge);
+    assert!(preview.size.width >= 1 && preview.size.height >= 1);
+    assert_eq!(
+        preview.rgba.len(),
+        preview.size.width as usize * preview.size.height as usize * 4
+    );
+    let aspect_err = (i64::from(preview.size.width) * i64::from(src.height)
+        - i64::from(preview.size.height) * i64::from(src.width))
+    .unsigned_abs();
+    assert!(
+        aspect_err <= u64::from(src.width.max(src.height)),
+        "preview aspect drifted from {}x{} to {}x{}",
+        src.width,
+        src.height,
+        preview.size.width,
+        preview.size.height
+    );
+
+    // First preview pixel is the page top; the last row samples near the bottom.
+    assert_eq!(preview_pixel(&preview, 0, 0), page_pixel(&tall, 80, 0, 0));
+    let bottom_src_y = sample_index(preview.size.height - 1, preview.size.height, src.height);
+    assert!(
+        bottom_src_y + 8 >= src.height,
+        "last preview row sampled y={bottom_src_y}, page height={}",
+        src.height
+    );
+    assert_eq!(
+        preview_pixel(&preview, 0, preview.size.height - 1),
+        page_pixel(&tall, 80, bottom_src_y, 0)
+    );
+
+    // Scrolling upward past the original top must show that new content first.
+    let mut upward = ScrollStitcher::new(&slice_frame(&tall, 80, 60, 120));
+    upward.append_frame(&slice_frame(&tall, 80, 10, 120));
+    let up_preview = upward.preview(48);
+    let up_src_y = sample_index(0, up_preview.size.height, upward.size().height);
+    // Stitched content now starts at page row 10, not the original viewport at 60.
+    assert!(up_src_y < 20, "preview top sampled local y={up_src_y}");
+    assert_eq!(
+        preview_pixel(&up_preview, 0, 0),
+        page_pixel(&tall, 80, 10 + up_src_y, 0)
+    );
+
+    // A huge max edge returns native resolution and still matches the page.
+    let native = upward.preview(10_000);
+    assert_eq!(native.size, upward.size());
+    assert_eq!(preview_pixel(&native, 0, 0), page_pixel(&tall, 80, 10, 0));
+    let last_y = native.size.height - 1;
+    assert_eq!(
+        preview_pixel(&native, 0, last_y),
+        page_pixel(&tall, 80, 10 + last_y, 0)
+    );
+}
+
+fn preview_pixel(image: &RgbaImageData, x: u32, y: u32) -> [u8; 4] {
+    let i = (y as usize * image.size.width as usize + x as usize) * 4;
+    image.rgba[i..i + 4].try_into().unwrap()
+}
+
+fn page_pixel(page: &[u8], width: u32, y: u32, x: u32) -> [u8; 4] {
+    let i = (y as usize * width as usize + x as usize) * 4;
+    page[i..i + 4].try_into().unwrap()
+}
+
+#[test]
 fn slow_sub_threshold_scroll_accumulates_without_mismatch() {
     let doc = synthetic_document_page(400, 800);
     let mut stitcher = ScrollStitcher::new(&slice_frame(&doc, 400, 0, 300));
