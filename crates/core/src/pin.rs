@@ -3,16 +3,19 @@
 
 use crate::coords::{LogicalPoint, LogicalRect, LogicalSize};
 
-/// Minimum allowed Smart Pin zoom scale (`25%`).
-pub const MIN_PIN_SCALE: f64 = 0.25;
-/// Maximum allowed Smart Pin zoom scale (`400%`).
-pub const MAX_PIN_SCALE: f64 = 4.0;
+/// Minimum allowed Smart Pin zoom scale (`10%`).
+pub const MIN_PIN_SCALE: f64 = 0.10;
+/// Maximum allowed Smart Pin zoom scale (`1600%`).
+pub const MAX_PIN_SCALE: f64 = 16.0;
 /// Minimum allowed Smart Pin opacity (`20%`).
 pub const MIN_PIN_OPACITY: f64 = 0.2;
 /// Maximum allowed Smart Pin opacity (`100%`).
 pub const MAX_PIN_OPACITY: f64 = 1.0;
 /// Minimum logical side length for a zoomed Smart Pin window.
 pub const MIN_PIN_DIMENSION: f64 = 48.0;
+/// Maximum logical side length for a zoomed Smart Pin window (`6000px`,
+/// keeping 2x Retina Metal swapchains safely below the `16384px` GPU limit).
+pub const MAX_PIN_DIMENSION: f64 = 6_000.0;
 
 /// Transform and interaction state for a single floating Smart Pin window.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -41,10 +44,18 @@ impl PinState {
         self.base_size
     }
 
-    /// Returns the current zoom scale factor (`0.25..=4.0`).
+    /// Returns the current zoom scale factor (`0.10..=self.max_scale()`).
     #[must_use]
     pub const fn scale(&self) -> f64 {
         self.scale
+    }
+
+    /// Returns the effective maximum zoom scale for this pin, bounded by both
+    /// [`MAX_PIN_SCALE`] and [`MAX_PIN_DIMENSION`] (preserving aspect ratio).
+    #[must_use]
+    pub fn max_scale(&self) -> f64 {
+        let longest = self.base_size.width.max(self.base_size.height).max(1.0);
+        (MAX_PIN_DIMENSION / longest).clamp(1.0, MAX_PIN_SCALE)
     }
 
     /// Returns the current window opacity (`0.2..=1.0`).
@@ -71,10 +82,11 @@ impl PinState {
     }
 
     /// Multiplies the current zoom scale by `factor`, clamping to
-    /// `[MIN_PIN_SCALE, MAX_PIN_SCALE]`, and returns the resulting size.
+    /// `[MIN_PIN_SCALE, self.max_scale()]`, and returns the resulting size.
     pub fn zoom_by_factor(&mut self, factor: f64) -> LogicalSize {
         if factor.is_finite() && factor > 0.0 {
-            self.scale = (self.scale * factor).clamp(MIN_PIN_SCALE, MAX_PIN_SCALE);
+            let max_scale = self.max_scale();
+            self.scale = (self.scale * factor).clamp(MIN_PIN_SCALE, max_scale);
         }
         self.current_size()
     }
@@ -106,7 +118,8 @@ impl PinState {
         if actual_size.width > 1.0 && self.base_size.width > 1.0 {
             let ratio = actual_size.width / self.base_size.width;
             if ratio.is_finite() {
-                self.scale = ratio.clamp(MIN_PIN_SCALE, MAX_PIN_SCALE);
+                let max_scale = self.max_scale();
+                self.scale = ratio.clamp(MIN_PIN_SCALE, max_scale);
             }
         }
     }
@@ -226,6 +239,14 @@ mod tests {
         assert_eq!(pin.scale_percent(), 125);
         pin.zoom_by_pinch(-0.2);
         assert_eq!(pin.scale_percent(), 100);
+    }
+
+    #[test]
+    fn large_pin_zoom_respects_max_dimension_and_aspect_ratio() {
+        let mut large = PinState::new(LogicalSize::new(1500.0, 1000.0));
+        let zoomed = large.zoom_by_factor(100.0);
+        assert!((large.scale() - 4.0).abs() < 1e-9);
+        assert_eq!(zoomed, LogicalSize::new(6000.0, 4000.0));
     }
 
     #[test]
