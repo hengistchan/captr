@@ -41,8 +41,14 @@ const PREVIEW_H: f32 = 500.0;
 /// Cooldown after a trim-loop `AVPlayer::seekToTime` so 33ms polling never
 /// interrupts an in-flight zero-tolerance async seek on 4K/HEVC clips.
 const LOOP_SEEK_COOLDOWN: Duration = Duration::from_millis(150);
+/// Initial grace delay after opening Preview before starting speculative GIF
+/// prebake so immediate Esc/Discard never allocates `AVAssetReader` IOSurfaces.
+const PREBAKE_INITIAL_DELAY: Duration = Duration::from_secs(1);
 /// Debounce delay after releasing a Trim handle before restarting GIF prebake.
 const PREBAKE_DEBOUNCE: Duration = Duration::from_millis(300);
+/// Maximum trim duration eligible for speculative background GIF prebaking.
+/// Longer clips stay idle until the user explicitly triggers Save or Copy.
+const PREBAKE_MAX_DURATION_MS: u64 = 10_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TrimDragTarget {
@@ -237,10 +243,10 @@ impl RecordingPreviewView {
             .detach();
         }
 
-        // If the user opened Preview in GIF mode, start background 2-Pass
-        // pre-transcoding immediately so Save/Copy is instant.
+        // Delay speculative GIF prebake by 1s and restrict to short clips so
+        // quick discards and long recordings avoid unnecessary IOSurface spikes.
         if view.format == RecordingFormat::Gif {
-            view.start_prebake_gif(trim, cx);
+            view.schedule_speculative_prebake(PREBAKE_INITIAL_DELAY, cx);
         }
 
         view
@@ -287,23 +293,28 @@ impl RecordingPreviewView {
                 self.cancel_and_cleanup_prebaked_gif();
             }
             RecordingFormat::Gif => {
-                self.start_prebake_gif(self.trim, cx);
+                self.schedule_speculative_prebake(PREBAKE_DEBOUNCE, cx);
             }
         }
         cx.notify();
     }
 
-    fn schedule_debounced_prebake(&mut self, cx: &mut Context<Self>) {
-        if self.format != RecordingFormat::Gif {
+    fn is_eligible_for_speculative_prebake(&self) -> bool {
+        self.format == RecordingFormat::Gif
+            && self.trim.end_ms.saturating_sub(self.trim.start_ms) <= PREBAKE_MAX_DURATION_MS
+    }
+
+    fn schedule_speculative_prebake(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        self.cancel_and_cleanup_prebaked_gif();
+        if !self.is_eligible_for_speculative_prebake() {
             return;
         }
-        self.prebake_seq = self.prebake_seq.wrapping_add(1);
         let my_seq = self.prebake_seq;
         cx.spawn(async move |weak, cx| {
-            cx.background_executor().timer(PREBAKE_DEBOUNCE).await;
+            cx.background_executor().timer(delay).await;
             let _ = weak.update(cx, |preview, cx| {
                 if preview.prebake_seq == my_seq
-                    && preview.format == RecordingFormat::Gif
+                    && preview.is_eligible_for_speculative_prebake()
                     && preview.drag_target.is_none()
                     && preview.alive.load(Ordering::Relaxed)
                 {
@@ -592,7 +603,7 @@ impl RecordingPreviewView {
     fn on_root_mouse_up(&mut self, _event: &MouseUpEvent, cx: &mut Context<Self>) {
         let prev = self.drag_target.take();
         if matches!(prev, Some(TrimDragTarget::Start | TrimDragTarget::End)) {
-            self.schedule_debounced_prebake(cx);
+            self.schedule_speculative_prebake(PREBAKE_DEBOUNCE, cx);
         }
     }
 
@@ -603,7 +614,7 @@ impl RecordingPreviewView {
             player.seek_ms(0);
         }
         if self.format == RecordingFormat::Gif {
-            self.start_prebake_gif(self.trim, cx);
+            self.schedule_speculative_prebake(PREBAKE_DEBOUNCE, cx);
         }
         cx.notify();
     }
