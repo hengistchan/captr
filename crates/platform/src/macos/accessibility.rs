@@ -25,6 +25,7 @@ const AX_VALUE_CGSIZE_TYPE: AXValueType = 2;
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXUIElementCreateApplication(pid: i32) -> *const c_void;
+    fn AXUIElementSetMessagingTimeout(element: *const c_void, timeout_in_seconds: f32) -> AXError;
     fn AXUIElementCopyElementAtPosition(
         application: *const c_void,
         x: f32,
@@ -47,6 +48,10 @@ unsafe extern "C" {
 
 /// Minimum UI-element width/height (in logical points) accepted from AX hit-testing.
 const MIN_AX_ELEMENT_EXTENT: f64 = 8.0;
+
+/// Per-application Accessibility IPC timeout (in seconds) so unresponsive
+/// target processes cannot stall Smart Snap hover hit-testing.
+const AX_MESSAGING_TIMEOUT_SECS: f32 = 0.2;
 
 /// macOS [`UiElementDetector`] backed by `AXUIElementCopyElementAtPosition`.
 #[derive(Debug, Default, Clone, Copy)]
@@ -74,6 +79,11 @@ impl UiElementDetector for MacUiElementDetector {
         let app = unsafe { AXUIElementCreateApplication(pid) };
         if app.is_null() {
             return Ok(None);
+        }
+
+        // SAFETY: `app` is a valid non-null `AXUIElementRef` created above.
+        unsafe {
+            let _ = AXUIElementSetMessagingTimeout(app, AX_MESSAGING_TIMEOUT_SECS);
         }
 
         let mut element: *const c_void = ptr::null();
