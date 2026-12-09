@@ -730,16 +730,8 @@ impl NativePinView {
         }
     }
 
-    fn extract_rgba(&self) -> Option<Vec<u8>> {
-        let ivars = self.ivars();
-        let image = ivars.cg_image.borrow().clone()?;
-        match autoreleasepool(|_| extract_rgba_from_cg_image(&image, ivars.phys_size)) {
-            Ok(rgba) => Some(rgba),
-            Err(err) => {
-                tracing::error!(error = %err, "failed to extract RGBA from native Smart Pin CGImage");
-                None
-            }
-        }
+    fn clone_sendable_cg_image(&self) -> Option<SendableCgImage> {
+        self.ivars().cg_image.borrow().clone().map(SendableCgImage)
     }
 
     fn toggle_ocr(&self) {
@@ -768,7 +760,7 @@ impl NativePinView {
             return;
         }
 
-        let Some(rgba) = self.extract_rgba() else {
+        let Some(cg_image) = self.clone_sendable_cg_image() else {
             return;
         };
         ivars.ocr_loading.set(true);
@@ -785,16 +777,18 @@ impl NativePinView {
         let phys_size = ivars.phys_size;
         let ocr = Arc::clone(&ivars.ocr);
         std::thread::spawn(move || {
-            let result = ocr.recognize_rgba(&rgba, phys_size).map(|blocks| {
-                blocks
-                    .into_iter()
-                    .map(|b| NormalizedTextBlock {
-                        text: b.text,
-                        normalized_bounds: b.normalized_bounds,
-                        confidence: b.confidence,
-                    })
-                    .collect()
-            });
+            let result = autoreleasepool(|_| extract_rgba_from_cg_image(&cg_image.0, phys_size))
+                .and_then(|rgba| ocr.recognize_rgba(&rgba, phys_size))
+                .map(|blocks| {
+                    blocks
+                        .into_iter()
+                        .map(|b| NormalizedTextBlock {
+                            text: b.text,
+                            normalized_bounds: b.normalized_bounds,
+                            confidence: b.confidence,
+                        })
+                        .collect()
+                });
             dispatch2::DispatchQueue::main().exec_async(move || {
                 ACTIVE_PINS.with(|map| {
                     if let Some(view) = map.borrow().get(&pin_id) {
@@ -865,7 +859,7 @@ impl NativePinView {
             }
         }
 
-        let Some(rgba) = self.extract_rgba() else {
+        let Some(cg_image) = self.clone_sendable_cg_image() else {
             return;
         };
         let phys_size = ivars.phys_size;
@@ -877,6 +871,14 @@ impl NativePinView {
         self.show_toast(copied_msg);
 
         std::thread::spawn(move || {
+            let rgba = match autoreleasepool(|_| extract_rgba_from_cg_image(&cg_image.0, phys_size))
+            {
+                Ok(rgba) => rgba,
+                Err(err) => {
+                    tracing::error!(error = %err, "failed to extract RGBA for Smart Pin copy");
+                    return;
+                }
+            };
             if let Err(err) = clipboard.write_image_rgba(&rgba, phys_size) {
                 tracing::error!(error = %err, "failed to copy native Smart Pin image");
             }
@@ -885,7 +887,7 @@ impl NativePinView {
 
     fn save_action(&self) {
         let ivars = self.ivars();
-        let Some(rgba) = self.extract_rgba() else {
+        let Some(cg_image) = self.clone_sendable_cg_image() else {
             return;
         };
         let phys_size = ivars.phys_size;
@@ -899,8 +901,16 @@ impl NativePinView {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Captr-Pin.png".to_owned());
 
-        std::thread::spawn(
-            move || match crate::save_rgba_as_png(&rgba, phys_size, &path) {
+        std::thread::spawn(move || {
+            let rgba = match autoreleasepool(|_| extract_rgba_from_cg_image(&cg_image.0, phys_size))
+            {
+                Ok(rgba) => rgba,
+                Err(err) => {
+                    tracing::error!(error = %err, "failed to extract RGBA for Smart Pin save");
+                    return;
+                }
+            };
+            match crate::save_rgba_as_png(&rgba, phys_size, &path) {
                 Ok(()) => {
                     dispatch2::DispatchQueue::main().exec_async(move || {
                         ACTIVE_PINS.with(|map| {
@@ -913,8 +923,8 @@ impl NativePinView {
                 Err(err) => {
                     tracing::error!(error = %err, "failed to save native Smart Pin PNG");
                 }
-            },
-        );
+            }
+        });
     }
 
     fn close_internal(&self) {
@@ -1503,6 +1513,14 @@ fn rgba_to_cg_image(rgba: &[u8], size: PhysicalSize) -> Result<CFRetained<CGImag
     Ok(image)
 }
 
+/// Wrapper allowing an immutable `CFRetained<CGImage>` to move to a background
+/// worker thread for on-demand RGBA extraction (OCR, Copy, Save).
+struct SendableCgImage(CFRetained<CGImage>);
+
+// SAFETY: CoreGraphics `CGImage` is immutable and thread-safe for concurrent
+// read-only rendering (`CGContext::draw_image` / `CGDataProviderCopyData`).
+unsafe impl Send for SendableCgImage {}
+
 fn extract_rgba_from_cg_image(
     image: &CGImage,
     size: PhysicalSize,
@@ -1510,4 +1528,22 @@ fn extract_rgba_from_cg_image(
     let (mut pixels, _) = crate::macos::capture::cg_image_to_bgra(image, size)?;
     captr_core::image::swap_red_blue_in_place(&mut pixels);
     Ok(pixels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rgba_cg_image_round_trip_preserves_channels_and_alpha() {
+        let size = PhysicalSize::new(2, 2);
+        // Premultiplied RGBA8 pixels: opaque red, semi-transparent teal,
+        // fully transparent, and semi-transparent slate blue.
+        let expected: Vec<u8> = vec![
+            255, 0, 0, 255, 0, 128, 64, 128, 0, 0, 0, 0, 40, 80, 120, 200,
+        ];
+        let cg_image = rgba_to_cg_image(&expected, size).expect("create CGImage");
+        let round_tripped = extract_rgba_from_cg_image(&cg_image, size).expect("extract RGBA");
+        assert_eq!(round_tripped, expected);
+    }
 }

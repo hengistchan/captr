@@ -42,8 +42,8 @@ const PREVIEW_H: f32 = 500.0;
 /// interrupts an in-flight zero-tolerance async seek on 4K/HEVC clips.
 const LOOP_SEEK_COOLDOWN: Duration = Duration::from_millis(150);
 /// Initial grace delay after opening Preview before starting speculative GIF
-/// prebake so immediate Esc/Discard never allocates `AVAssetReader` IOSurfaces.
-const PREBAKE_INITIAL_DELAY: Duration = Duration::from_secs(1);
+/// prebake so quick Esc/Discard never allocates `AVAssetReader` IOSurfaces.
+const PREBAKE_INITIAL_DELAY: Duration = Duration::from_secs(2);
 /// Debounce delay after releasing a Trim handle before restarting GIF prebake.
 const PREBAKE_DEBOUNCE: Duration = Duration::from_millis(300);
 /// Maximum trim duration eligible for speculative background GIF prebaking.
@@ -94,6 +94,7 @@ pub struct RecordingPreviewView {
     total_ms: u64,
     trim: TrimRange,
     drag_target: Option<TrimDragTarget>,
+    drag_initial_trim: Option<TrimRange>,
     exporting: bool,
     mp4_size_bytes: u64,
     services: PlatformServices,
@@ -178,6 +179,7 @@ impl RecordingPreviewView {
             total_ms,
             trim,
             drag_target: None,
+            drag_initial_trim: None,
             exporting: false,
             mp4_size_bytes,
             services,
@@ -243,7 +245,7 @@ impl RecordingPreviewView {
             .detach();
         }
 
-        // Delay speculative GIF prebake by 1s and restrict to short clips so
+        // Delay speculative GIF prebake by 2s and restrict to short clips so
         // quick discards and long recordings avoid unnecessary IOSurface spikes.
         if view.format == RecordingFormat::Gif {
             view.schedule_speculative_prebake(PREBAKE_INITIAL_DELAY, cx);
@@ -538,14 +540,22 @@ impl RecordingPreviewView {
         let ms = ((f64::from(rel) * self.total_ms as f64).round() as u64).min(self.total_ms);
         match target {
             TrimDragTarget::Start => {
+                let prev_trim = self.trim;
                 self.trim.set_start_ms(ms, self.total_ms);
+                if self.trim != prev_trim && self.format == RecordingFormat::Gif {
+                    self.cancel_and_cleanup_prebaked_gif();
+                }
                 self.native_pos_ms = self.trim.start_ms;
                 if let Some(player) = self.native_player.as_ref() {
                     player.seek_ms(self.trim.start_ms);
                 }
             }
             TrimDragTarget::End => {
+                let prev_trim = self.trim;
                 self.trim.set_end_ms(ms, self.total_ms);
+                if self.trim != prev_trim && self.format == RecordingFormat::Gif {
+                    self.cancel_and_cleanup_prebaked_gif();
+                }
                 self.native_pos_ms = self.trim.end_ms;
                 if let Some(player) = self.native_player.as_ref() {
                     player.seek_ms(self.trim.end_ms);
@@ -563,6 +573,9 @@ impl RecordingPreviewView {
     }
 
     fn on_track_mouse_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if self.exporting {
+            return;
+        }
         let Some((rel, width)) = self.ratio_for_x(event.position.x) else {
             return;
         };
@@ -580,18 +593,21 @@ impl RecordingPreviewView {
         };
         self.drag_target = Some(target);
         if matches!(target, TrimDragTarget::Start | TrimDragTarget::End) {
+            self.drag_initial_trim = Some(self.trim);
             self.playing = false;
             if let Some(player) = self.native_player.as_ref() {
                 player.pause();
-            }
-            if self.format == RecordingFormat::Gif {
-                self.cancel_and_cleanup_prebaked_gif();
             }
         }
         self.apply_track_ratio(target, rel, cx);
     }
 
     fn on_root_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.exporting {
+            self.drag_target = None;
+            self.drag_initial_trim = None;
+            return;
+        }
         let Some(target) = self.drag_target else {
             return;
         };
@@ -602,18 +618,29 @@ impl RecordingPreviewView {
 
     fn on_root_mouse_up(&mut self, _event: &MouseUpEvent, cx: &mut Context<Self>) {
         let prev = self.drag_target.take();
-        if matches!(prev, Some(TrimDragTarget::Start | TrimDragTarget::End)) {
+        let initial_trim = self.drag_initial_trim.take();
+        if self.exporting {
+            return;
+        }
+        if matches!(prev, Some(TrimDragTarget::Start | TrimDragTarget::End))
+            && initial_trim != Some(self.trim)
+        {
             self.schedule_speculative_prebake(PREBAKE_DEBOUNCE, cx);
         }
     }
 
     fn reset_trim(&mut self, cx: &mut Context<Self>) {
-        self.trim = TrimRange::full(self.total_ms);
+        if self.exporting {
+            return;
+        }
+        let full = TrimRange::full(self.total_ms);
+        let changed = self.trim != full;
+        self.trim = full;
         self.native_pos_ms = 0;
         if let Some(player) = self.native_player.as_ref() {
             player.seek_ms(0);
         }
-        if self.format == RecordingFormat::Gif {
+        if changed && self.format == RecordingFormat::Gif {
             self.schedule_speculative_prebake(PREBAKE_DEBOUNCE, cx);
         }
         cx.notify();
