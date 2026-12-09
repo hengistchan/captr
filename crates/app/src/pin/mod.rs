@@ -2,7 +2,7 @@
 //!
 //! Features:
 //! - Drag anywhere on the pinned image to reposition smoothly.
-//! - Scroll wheel to zoom (`25%..=400%`), `Cmd+Scroll` or `[` / `]` to adjust opacity.
+//! - Scroll wheel / two-finger pinch to zoom (`10%..=1600%`, bounded by `MAX_PIN_DIMENSION`), `Cmd+Scroll` or `[` / `]` to adjust opacity.
 //! - Direct offline Apple Vision OCR text selection right on top of the pinned image.
 
 pub mod registry;

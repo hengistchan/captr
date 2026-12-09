@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use captr_core::coords::{LogicalPoint, LogicalRect, PhysicalRect, PhysicalSize};
 use captr_core::image::RgbaImageData;
@@ -13,13 +13,14 @@ use captr_platform::{OverlayWindowMode, PlatformServices, save_rgba_as_png};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, AsyncApp, Context, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, RenderImage,
     StatefulInteractiveElement, Styled, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowKind, WindowOptions, div, point, px, rgba, size, svg,
+    WindowKind, WindowOptions, div, img, point, px, rgba, size, svg,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::i18n::strings;
+use crate::overlay::canvas::{MAX_GPU_ATLAS_DIM, build_render_image};
 use crate::overlay::default_save_path;
 use crate::pin::registry::PinWindowRegistry;
 use crate::pin::spawn_smart_pin;
@@ -27,8 +28,26 @@ use crate::settings::SharedSettings;
 use crate::tokens::{SurfaceTheme, metrics};
 
 const SCROLL_POLL_INTERVAL_MS: u64 = 90;
+const PREVIEW_MIN_INTERVAL: Duration = Duration::from_millis(120);
 const HUD_WIDTH: f64 = 380.0;
-const HUD_HEIGHT: f64 = 42.0;
+const HUD_MARGIN: f64 = 8.0;
+const HUD_GAP: f64 = 10.0;
+const HUD_CHROME_PAD: f64 = 8.0;
+/// Exact concentric outer radius (`inner_radius + padding = 6 + 8 = 14px`).
+const HUD_OUTER_RADIUS: f32 = metrics::CAPSULE_INNER_RADIUS + HUD_CHROME_PAD as f32;
+const CARD_GAP: f64 = 6.0;
+const PREVIEW_WELL_H: f64 = 200.0;
+const CONTROLS_H: f64 = 42.0;
+const HUD_HEIGHT: f64 = HUD_CHROME_PAD * 2.0 + PREVIEW_WELL_H + CARD_GAP + CONTROLS_H;
+
+/// Progress pushed from the stitcher thread to the HUD.
+struct ScrollProgress {
+    size: PhysicalSize,
+    frames: usize,
+    mismatch: bool,
+    /// Fresh downsampled preview. `None` when throttled or nothing new was stitched.
+    preview: Option<RgbaImageData>,
+}
 
 /// Floating borderless Scroll Capture control HUD.
 pub struct ScrollHudView {
@@ -52,6 +71,11 @@ pub struct ScrollHudView {
     frame_count: usize,
     /// `true` while the most recent frame could not be aligned.
     last_mismatch: bool,
+    /// Downsampled stitched image shown in the preview well.
+    preview: Option<Arc<RenderImage>>,
+    preview_size: PhysicalSize,
+    /// Previous preview textures waiting for `window.drop_image`.
+    retired_previews: Vec<Arc<RenderImage>>,
 }
 
 static ACTIVE_SCROLL_HUD: OnceLock<Mutex<Option<AnyWindowHandle>>> = OnceLock::new();
@@ -126,20 +150,31 @@ impl ScrollHudView {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         let weak_close = cx.weak_entity();
-        window.on_window_should_close(cx, move |_, cx| {
-            let _ = weak_close.update(cx, |hud, cx| {
-                hud.active.store(false, Ordering::SeqCst);
-                clear_active_scroll_hud();
-                if let Some(guide) = hud.guide_window.take() {
-                    let _ = guide.update(cx, |_, win, _| win.remove_window());
-                }
-            });
+        window.on_window_should_close(cx, move |window, cx| {
+            let images = weak_close
+                .update(cx, |hud, cx| {
+                    hud.active.store(false, Ordering::SeqCst);
+                    clear_active_scroll_hud();
+                    if let Some(guide) = hud.guide_window.take() {
+                        let _ = guide.update(cx, |_, win, _| win.remove_window());
+                    }
+                    hud.take_preview_textures()
+                })
+                .unwrap_or_default();
+            for image in images {
+                let _ = window.drop_image(image);
+            }
             true
         });
 
         let initial_size = first_frame.size;
+        let max_edge = preview_max_edge(scale_factor);
+        let stitcher = ScrollStitcher::new(&first_frame);
+        let initial_preview = stitcher.preview(max_edge);
+        let preview_size = initial_preview.size;
+        let preview = preview_render_image(&initial_preview);
         let view = Self {
-            stitcher: Arc::new(Mutex::new(Some(ScrollStitcher::new(&first_frame)))),
+            stitcher: Arc::new(Mutex::new(Some(stitcher))),
             display_id,
             phys_rect,
             scale_factor,
@@ -155,6 +190,9 @@ impl ScrollHudView {
             stitched_size: initial_size,
             frame_count: 1,
             last_mismatch: false,
+            preview,
+            preview_size,
+            retired_previews: Vec::new(),
         };
         view.start_sampling_loop(cx);
         view
@@ -166,7 +204,8 @@ impl ScrollHudView {
         let active = Arc::clone(&self.active);
         let display_id = self.display_id;
         let phys_rect = self.phys_rect;
-        let (status_tx, status_rx) = async_channel::bounded::<(PhysicalSize, usize, bool)>(8);
+        let max_edge = preview_max_edge(self.scale_factor);
+        let (status_tx, status_rx) = async_channel::bounded::<ScrollProgress>(2);
 
         // Background worker: prefers push-based `SCStream` (zero idle polling,
         // ~30fps event-driven, excludes Captr's own HUD/guide windows), falling
@@ -196,6 +235,8 @@ impl ScrollHudView {
                     }
                 };
 
+                let mut last_preview_at: Option<Instant> = None;
+                let mut preview_dirty = false;
                 while active.load(Ordering::Relaxed) {
                     let frame = if let Some(ref s) = stream {
                         s.recv_timeout(Duration::from_millis(80))
@@ -207,13 +248,12 @@ impl ScrollHudView {
                         capturer.capture_display_region(display_id, phys_rect).ok()
                     };
 
-                    let Some(frame) = frame else {
-                        continue;
-                    };
                     if !active.load(Ordering::Relaxed) {
                         break;
                     }
 
+                    let preview_ready =
+                        last_preview_at.is_none_or(|t| t.elapsed() >= PREVIEW_MIN_INTERVAL);
                     let update = {
                         let Ok(mut guard) = stitcher.lock() else {
                             break;
@@ -221,14 +261,49 @@ impl ScrollHudView {
                         let Some(st) = guard.as_mut() else {
                             break;
                         };
-                        let outcome = st.append_frame(&frame);
-                        let mismatch = outcome == ScrollAppendOutcome::Mismatch;
-                        let stitched = matches!(outcome, ScrollAppendOutcome::Stitched { .. });
-                        (st.size(), st.frame_count(), mismatch, stitched)
+                        match frame {
+                            Some(frame) => {
+                                let outcome = st.append_frame(&frame);
+                                let mismatch = outcome == ScrollAppendOutcome::Mismatch;
+                                let stitched =
+                                    matches!(outcome, ScrollAppendOutcome::Stitched { .. });
+                                if stitched {
+                                    preview_dirty = true;
+                                }
+                                let flush_preview = preview_dirty && preview_ready;
+                                if !stitched && !mismatch && !flush_preview {
+                                    None
+                                } else {
+                                    let preview = flush_preview.then(|| st.preview(max_edge));
+                                    Some(ScrollProgress {
+                                        size: st.size(),
+                                        frames: st.frame_count(),
+                                        mismatch,
+                                        preview,
+                                    })
+                                }
+                            }
+                            None => {
+                                // Flush any trailing throttled stitch once scrolling pauses.
+                                if preview_dirty && preview_ready {
+                                    Some(ScrollProgress {
+                                        size: st.size(),
+                                        frames: st.frame_count(),
+                                        mismatch: false,
+                                        preview: Some(st.preview(max_edge)),
+                                    })
+                                } else {
+                                    None
+                                }
+                            }
+                        }
                     };
-                    let (sz, frames, mismatch, stitched) = update;
-                    if stitched || mismatch {
-                        let _ = status_tx.try_send((sz, frames, mismatch));
+                    if let Some(update) = update {
+                        let sent_preview = update.preview.is_some();
+                        if status_tx.try_send(update).is_ok() && sent_preview {
+                            last_preview_at = Some(Instant::now());
+                            preview_dirty = false;
+                        }
                     }
                 }
 
@@ -239,18 +314,22 @@ impl ScrollHudView {
             .detach();
 
         cx.spawn(async move |weak, cx| {
-            while let Ok((sz, frames, mismatch)) = status_rx.recv().await {
+            while let Ok(progress) = status_rx.recv().await {
                 let keep_going = weak
                     .update(cx, |hud, cx| {
                         if !hud.active.load(Ordering::Relaxed) {
                             return false;
                         }
-                        let changed = hud.stitched_size != sz
-                            || hud.frame_count != frames
-                            || hud.last_mismatch != mismatch;
-                        hud.stitched_size = sz;
-                        hud.frame_count = frames;
-                        hud.last_mismatch = mismatch;
+                        let mut changed = hud.stitched_size != progress.size
+                            || hud.frame_count != progress.frames
+                            || hud.last_mismatch != progress.mismatch;
+                        hud.stitched_size = progress.size;
+                        hud.frame_count = progress.frames;
+                        hud.last_mismatch = progress.mismatch;
+                        if let Some(preview) = progress.preview.as_ref() {
+                            hud.install_preview(preview);
+                            changed = true;
+                        }
                         if changed {
                             cx.notify();
                         }
@@ -265,8 +344,39 @@ impl ScrollHudView {
         .detach();
     }
 
+    fn install_preview(&mut self, preview: &RgbaImageData) {
+        let Some(image) = preview_render_image(preview) else {
+            return;
+        };
+        if let Some(old) = self.preview.replace(image) {
+            self.retired_previews.push(old);
+        }
+        self.preview_size = preview.size;
+    }
+
+    fn take_preview_textures(&mut self) -> Vec<Arc<RenderImage>> {
+        let mut images = std::mem::take(&mut self.retired_previews);
+        if let Some(image) = self.preview.take() {
+            images.push(image);
+        }
+        images
+    }
+
+    fn drop_preview_textures(&mut self, window: &mut Window) {
+        for image in self.take_preview_textures() {
+            let _ = window.drop_image(image);
+        }
+    }
+
+    fn flush_retired_previews(&mut self, window: &mut Window) {
+        for image in self.retired_previews.drain(..) {
+            let _ = window.drop_image(image);
+        }
+    }
+
     fn close_guide_and_hud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active.store(false, Ordering::SeqCst);
+        self.drop_preview_textures(window);
         if let Some(guide) = self.guide_window.take() {
             let _ = guide.update(cx, |_, win, _| win.remove_window());
         }
@@ -393,7 +503,8 @@ impl Focusable for ScrollHudView {
 }
 
 impl Render for ScrollHudView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.flush_retired_previews(window);
         let t = strings(self.lang);
         let theme = self.surface_theme;
         let sz = self.stitched_size;
@@ -402,6 +513,12 @@ impl Render for ScrollHudView {
             status.push_str(" · ");
             status.push_str(t.scroll_too_fast);
         }
+        let preview = self.preview.clone();
+        let fitted = fitted_logical_size(
+            self.preview_size,
+            HUD_WIDTH - HUD_CHROME_PAD * 2.0,
+            PREVIEW_WELL_H,
+        );
 
         div()
             .id("captr-scroll-hud")
@@ -410,79 +527,105 @@ impl Render for ScrollHudView {
             .w_full()
             .h_full()
             .flex()
-            .items_center()
-            .justify_between()
-            .px(px(10.0))
-            .gap(px(8.0))
-            .rounded(px(metrics::CAPSULE_OUTER_RADIUS))
+            .flex_col()
+            .p(px(HUD_CHROME_PAD as f32))
+            .gap(px(CARD_GAP as f32))
+            .rounded(px(HUD_OUTER_RADIUS))
             .overflow_hidden()
             .bg(rgba(theme.bg))
             .border_1()
             .border_color(rgba(theme.hairline))
-            .child(
-                div()
+            .child({
+                let mut well = div()
+                    .w_full()
+                    .h(px(PREVIEW_WELL_H as f32))
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .justify_center()
+                    .rounded(px(metrics::CAPSULE_INNER_RADIUS))
+                    .overflow_hidden()
+                    .bg(rgba(theme.bg_subtle));
+                if let (Some(image), Some((img_w, img_h))) = (preview, fitted) {
+                    well = well.child(img(image).w(px(img_w)).h(px(img_h)));
+                }
+                well
+            })
+            .child(
+                div()
+                    .h(px(CONTROLS_H as f32))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
                     .child(
                         div()
-                            .w(px(7.0))
-                            .h(px(7.0))
-                            .rounded_full()
-                            .bg(rgba(0xEF4444FF)),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .rounded_full()
+                                    .bg(rgba(0xEF4444FF)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgba(theme.ink_primary))
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .child(status),
+                            ),
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(rgba(theme.ink_primary))
-                            .whitespace_nowrap()
-                            .child(status),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(hud_icon_btn(
-                        "scroll-pin",
-                        "icons/pin.svg",
-                        t.tip_pin,
-                        theme,
-                        cx.listener(|this, _, window, cx| this.pin_and_close(window, cx)),
-                    ))
-                    .child(hud_icon_btn(
-                        "scroll-save",
-                        "icons/download.svg",
-                        t.tip_save,
-                        theme,
-                        cx.listener(|this, _, window, cx| this.save_and_close(window, cx)),
-                    ))
-                    .child(hud_icon_btn(
-                        "scroll-cancel",
-                        "icons/x.svg",
-                        t.sc_exit,
-                        theme,
-                        cx.listener(|this, _, window, cx| this.cancel_and_close(window, cx)),
-                    ))
-                    .child(
-                        div()
-                            .id("scroll-copy")
-                            .h(px(metrics::CAPSULE_BTN_SIZE))
-                            .px(px(10.0))
-                            .rounded(px(metrics::CAPSULE_INNER_RADIUS))
-                            .bg(rgba(theme.cta_bg))
-                            .hover(move |s| s.bg(rgba(theme.cta_hover_bg)))
-                            .active(move |s| s.bg(rgba(theme.cta_press_bg)))
                             .flex()
                             .items_center()
                             .gap(px(4.0))
-                            .text_xs()
-                            .text_color(rgba(theme.cta_ink))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.copy_and_close(window, cx);
-                            }))
-                            .child(t.tb_copy),
+                            .child(hud_icon_btn(
+                                "scroll-pin",
+                                "icons/pin.svg",
+                                t.tip_pin,
+                                theme,
+                                cx.listener(|this, _, window, cx| this.pin_and_close(window, cx)),
+                            ))
+                            .child(hud_icon_btn(
+                                "scroll-save",
+                                "icons/download.svg",
+                                t.tip_save,
+                                theme,
+                                cx.listener(|this, _, window, cx| this.save_and_close(window, cx)),
+                            ))
+                            .child(hud_icon_btn(
+                                "scroll-cancel",
+                                "icons/x.svg",
+                                t.sc_exit,
+                                theme,
+                                cx.listener(|this, _, window, cx| {
+                                    this.cancel_and_close(window, cx);
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .id("scroll-copy")
+                                    .h(px(metrics::CAPSULE_BTN_SIZE))
+                                    .px(px(10.0))
+                                    .rounded(px(metrics::CAPSULE_INNER_RADIUS))
+                                    .bg(rgba(theme.cta_bg))
+                                    .hover(move |s| s.bg(rgba(theme.cta_hover_bg)))
+                                    .active(move |s| s.bg(rgba(theme.cta_press_bg)))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .text_xs()
+                                    .text_color(rgba(theme.cta_ink))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.copy_and_close(window, cx);
+                                    }))
+                                    .child(t.tb_copy),
+                            ),
                     ),
             )
     }
@@ -515,23 +658,86 @@ fn hud_icon_btn(
         )
 }
 
-/// Computes a HUD position strictly outside `sel_rect` on `display_bounds`.
+/// Computes a HUD position outside `sel_rect` on `display_bounds`.
+///
+/// `sel_rect` is in display-local coordinates. Preference order is below the
+/// selection, above it, then to the right, then to the left. The card is
+/// clamped inside the display if none of those spots are free.
 #[must_use]
 pub fn compute_scroll_hud_bounds(
     display_bounds: LogicalRect,
     sel_rect: LogicalRect,
 ) -> LogicalRect {
-    let x = (display_bounds.x + sel_rect.x + (sel_rect.width - HUD_WIDTH) * 0.5).clamp(
-        display_bounds.x + 8.0,
-        display_bounds.max_x() - HUD_WIDTH - 8.0,
+    let sel = LogicalRect::new(
+        display_bounds.x + sel_rect.x,
+        display_bounds.y + sel_rect.y,
+        sel_rect.width,
+        sel_rect.height,
     );
-    let below_y = display_bounds.y + sel_rect.max_y() + 10.0;
-    let y = if below_y + HUD_HEIGHT + 8.0 <= display_bounds.max_y() {
-        below_y
-    } else {
-        (display_bounds.y + sel_rect.y - HUD_HEIGHT - 10.0).max(display_bounds.y + 8.0)
-    };
-    LogicalRect::new(x, y, HUD_WIDTH, HUD_HEIGHT)
+    let min_x = display_bounds.x + HUD_MARGIN;
+    let min_y = display_bounds.y + HUD_MARGIN;
+    let max_x = (display_bounds.max_x() - HUD_WIDTH - HUD_MARGIN).max(min_x);
+    let max_y = (display_bounds.max_y() - HUD_HEIGHT - HUD_MARGIN).max(min_y);
+    let x_center = (sel.x + (sel.width - HUD_WIDTH) * 0.5).clamp(min_x, max_x);
+    let y_center = (sel.y + (sel.height - HUD_HEIGHT) * 0.5).clamp(min_y, max_y);
+    let candidates = [
+        LogicalPoint::new(x_center, sel.max_y() + HUD_GAP),
+        LogicalPoint::new(x_center, sel.y - HUD_HEIGHT - HUD_GAP),
+        LogicalPoint::new(sel.max_x() + HUD_GAP, y_center),
+        LogicalPoint::new(sel.x - HUD_WIDTH - HUD_GAP, y_center),
+    ];
+    let origin = candidates
+        .into_iter()
+        .find(|origin| hud_fits(*origin, min_x, min_y, max_x, max_y, sel))
+        .unwrap_or_else(|| {
+            LogicalPoint::new(x_center, (sel.max_y() + HUD_GAP).clamp(min_y, max_y))
+        });
+    LogicalRect::new(origin.x, origin.y, HUD_WIDTH, HUD_HEIGHT)
+}
+
+fn hud_fits(
+    origin: LogicalPoint,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    sel: LogicalRect,
+) -> bool {
+    if origin.x < min_x || origin.y < min_y || origin.x > max_x || origin.y > max_y {
+        return false;
+    }
+    let hud = LogicalRect::new(origin.x, origin.y, HUD_WIDTH, HUD_HEIGHT);
+    !rects_overlap(hud, sel)
+}
+
+fn rects_overlap(a: LogicalRect, b: LogicalRect) -> bool {
+    a.x < b.max_x() && b.x < a.max_x() && a.y < b.max_y() && b.y < a.max_y()
+}
+
+/// Longest physical edge for a retina-sharp preview that still fits the well
+/// and GPUI's texture atlas.
+fn preview_max_edge(scale_factor: f64) -> u32 {
+    let logical = (HUD_WIDTH - HUD_CHROME_PAD * 2.0).max(PREVIEW_WELL_H);
+    let edge = (logical * scale_factor.max(1.0)).round() as u32;
+    edge.clamp(64, MAX_GPU_ATLAS_DIM)
+}
+
+fn preview_render_image(preview: &RgbaImageData) -> Option<Arc<RenderImage>> {
+    if preview.size.width == 0 || preview.size.height == 0 || preview.rgba.is_empty() {
+        return None;
+    }
+    Some(build_render_image(&preview.rgba, preview.size))
+}
+
+/// Aspect-fit `phys` inside a logical well. Returns logical points.
+fn fitted_logical_size(phys: PhysicalSize, well_w: f64, well_h: f64) -> Option<(f32, f32)> {
+    if phys.width == 0 || phys.height == 0 || well_w <= 0.0 || well_h <= 0.0 {
+        return None;
+    }
+    let scale = (well_w / f64::from(phys.width)).min(well_h / f64::from(phys.height));
+    let w = (f64::from(phys.width) * scale).clamp(1.0, well_w);
+    let h = (f64::from(phys.height) * scale).clamp(1.0, well_h);
+    Some((w as f32, h as f32))
 }
 
 /// Spawns the floating borderless Scroll Capture HUD window.
@@ -644,5 +850,60 @@ pub fn spawn_scroll_hud(
                 make_key: true,
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn display() -> LogicalRect {
+        LogicalRect::new(0.0, 0.0, 1440.0, 900.0)
+    }
+
+    #[test]
+    fn hud_prefers_below_the_selection_when_it_fits() {
+        let display = LogicalRect::new(100.0, 40.0, 1440.0, 900.0);
+        let sel = LogicalRect::new(100.0, 80.0, 500.0, 200.0);
+        let hud = compute_scroll_hud_bounds(display, sel);
+        let sel_global =
+            LogicalRect::new(display.x + sel.x, display.y + sel.y, sel.width, sel.height);
+        assert_eq!(hud.width, HUD_WIDTH);
+        assert_eq!(hud.height, HUD_HEIGHT);
+        assert!(hud.y >= sel_global.max_y());
+        assert!(hud.x >= display.x);
+        assert!(hud.max_y() <= display.max_y());
+        assert!(!rects_overlap(hud, sel_global));
+    }
+
+    #[test]
+    fn hud_moves_above_when_the_bottom_edge_is_blocked() {
+        let sel = LogicalRect::new(100.0, 700.0, 400.0, 180.0);
+        let hud = compute_scroll_hud_bounds(display(), sel);
+        let sel_global = LogicalRect::new(sel.x, sel.y, sel.width, sel.height);
+        assert!(hud.max_y() <= sel_global.y);
+        assert!(!rects_overlap(hud, sel_global));
+    }
+
+    #[test]
+    fn hud_moves_beside_a_full_height_selection() {
+        let sel = LogicalRect::new(400.0, 10.0, 400.0, 860.0);
+        let hud = compute_scroll_hud_bounds(display(), sel);
+        let sel_global = LogicalRect::new(sel.x, sel.y, sel.width, sel.height);
+        assert!(hud.x >= sel_global.max_x());
+        assert!(!rects_overlap(hud, sel_global));
+        assert!(hud.x >= HUD_MARGIN);
+        assert!(hud.max_x() <= display().max_x() - HUD_MARGIN + 0.5);
+    }
+
+    #[test]
+    fn fitted_preview_keeps_aspect_inside_the_well() {
+        let well_w = HUD_WIDTH - HUD_CHROME_PAD * 2.0;
+        let (w, h) =
+            fitted_logical_size(PhysicalSize::new(100, 800), well_w, PREVIEW_WELL_H).expect("size");
+        assert!(f64::from(h) <= PREVIEW_WELL_H + 0.1);
+        assert!(f64::from(w) <= well_w + 0.1);
+        let aspect = f64::from(w) / f64::from(h);
+        assert!((aspect - 100.0 / 800.0).abs() < 0.02);
     }
 }
