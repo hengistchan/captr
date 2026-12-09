@@ -33,6 +33,8 @@ const HUD_WIDTH: f64 = 380.0;
 const HUD_MARGIN: f64 = 8.0;
 const HUD_GAP: f64 = 10.0;
 const HUD_CHROME_PAD: f64 = 8.0;
+/// Exact concentric outer radius (`inner_radius + padding = 6 + 8 = 14px`).
+const HUD_OUTER_RADIUS: f32 = metrics::CAPSULE_INNER_RADIUS + HUD_CHROME_PAD as f32;
 const CARD_GAP: f64 = 6.0;
 const PREVIEW_WELL_H: f64 = 200.0;
 const CONTROLS_H: f64 = 42.0;
@@ -233,7 +235,8 @@ impl ScrollHudView {
                     }
                 };
 
-                let mut last_preview_at = Instant::now() - PREVIEW_MIN_INTERVAL;
+                let mut last_preview_at: Option<Instant> = None;
+                let mut preview_dirty = false;
                 while active.load(Ordering::Relaxed) {
                     let frame = if let Some(ref s) = stream {
                         s.recv_timeout(Duration::from_millis(80))
@@ -245,13 +248,12 @@ impl ScrollHudView {
                         capturer.capture_display_region(display_id, phys_rect).ok()
                     };
 
-                    let Some(frame) = frame else {
-                        continue;
-                    };
                     if !active.load(Ordering::Relaxed) {
                         break;
                     }
 
+                    let preview_ready =
+                        last_preview_at.is_none_or(|t| t.elapsed() >= PREVIEW_MIN_INTERVAL);
                     let update = {
                         let Ok(mut guard) = stitcher.lock() else {
                             break;
@@ -259,30 +261,48 @@ impl ScrollHudView {
                         let Some(st) = guard.as_mut() else {
                             break;
                         };
-                        let outcome = st.append_frame(&frame);
-                        let mismatch = outcome == ScrollAppendOutcome::Mismatch;
-                        let stitched = matches!(outcome, ScrollAppendOutcome::Stitched { .. });
-                        if !stitched && !mismatch {
-                            None
-                        } else {
-                            let preview =
-                                if stitched && last_preview_at.elapsed() >= PREVIEW_MIN_INTERVAL {
-                                    Some(st.preview(max_edge))
+                        match frame {
+                            Some(frame) => {
+                                let outcome = st.append_frame(&frame);
+                                let mismatch = outcome == ScrollAppendOutcome::Mismatch;
+                                let stitched =
+                                    matches!(outcome, ScrollAppendOutcome::Stitched { .. });
+                                if stitched {
+                                    preview_dirty = true;
+                                }
+                                let flush_preview = preview_dirty && preview_ready;
+                                if !stitched && !mismatch && !flush_preview {
+                                    None
+                                } else {
+                                    let preview = flush_preview.then(|| st.preview(max_edge));
+                                    Some(ScrollProgress {
+                                        size: st.size(),
+                                        frames: st.frame_count(),
+                                        mismatch,
+                                        preview,
+                                    })
+                                }
+                            }
+                            None => {
+                                // Flush any trailing throttled stitch once scrolling pauses.
+                                if preview_dirty && preview_ready {
+                                    Some(ScrollProgress {
+                                        size: st.size(),
+                                        frames: st.frame_count(),
+                                        mismatch: false,
+                                        preview: Some(st.preview(max_edge)),
+                                    })
                                 } else {
                                     None
-                                };
-                            Some(ScrollProgress {
-                                size: st.size(),
-                                frames: st.frame_count(),
-                                mismatch,
-                                preview,
-                            })
+                                }
+                            }
                         }
                     };
                     if let Some(update) = update {
                         let sent_preview = update.preview.is_some();
                         if status_tx.try_send(update).is_ok() && sent_preview {
-                            last_preview_at = Instant::now();
+                            last_preview_at = Some(Instant::now());
+                            preview_dirty = false;
                         }
                     }
                 }
@@ -510,7 +530,7 @@ impl Render for ScrollHudView {
             .flex_col()
             .p(px(HUD_CHROME_PAD as f32))
             .gap(px(CARD_GAP as f32))
-            .rounded(px(metrics::CAPSULE_OUTER_RADIUS))
+            .rounded(px(HUD_OUTER_RADIUS))
             .overflow_hidden()
             .bg(rgba(theme.bg))
             .border_1()
