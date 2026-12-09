@@ -26,7 +26,7 @@ struct RegisteredOverlay {
 /// Idle timeout after which hidden pooled overlay windows are destroyed via
 /// `window.remove_window()` so macOS reclaims their `CAMetalLayer` swapchain
 /// and GPUI `SpriteAtlas` (~64–128 MB) while Captr sits idle in the menu bar.
-pub const OVERLAY_POOL_IDLE_TTL: Duration = Duration::from_secs(60);
+pub const OVERLAY_POOL_IDLE_TTL: Duration = Duration::from_secs(20);
 
 /// Shared coordinator for all per-display overlay windows in an active capture
 /// session, backed by a reusable window pool with debounced idle eviction.
@@ -36,7 +36,7 @@ pub const OVERLAY_POOL_IDLE_TTL: Duration = Duration::from_secs(60);
 ///   captures so triggering capture avoids the 30–70ms cold window-creation cost.
 /// - Hides all active native windows in one tight atomic pass (`orderOut:`) and
 ///   releases all 4K/5K GPU textures & pixel buffers immediately on close.
-/// - Evicts hidden pooled windows after [`OVERLAY_POOL_IDLE_TTL`] (60s) of
+/// - Evicts hidden pooled windows after [`OVERLAY_POOL_IDLE_TTL`] (20s) of
 ///   inactivity so their `CAMetalLayer` swapchain & `SpriteAtlas` are returned
 ///   to macOS.
 /// - Tracks which single display currently owns the hovered cursor

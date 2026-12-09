@@ -33,7 +33,8 @@ use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeFlags, CMTimeRange};
 use objc2_core_video::{
     CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight,
     CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
-    CVPixelBufferUnlockBaseAddress, kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_32BGRA,
+    CVPixelBufferUnlockBaseAddress, kCVPixelBufferHeightKey, kCVPixelBufferPixelFormatTypeKey,
+    kCVPixelBufferWidthKey, kCVPixelFormatType_32BGRA,
 };
 use objc2_foundation::{
     NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSString, NSURL,
@@ -55,10 +56,12 @@ use crate::traits::{
 /// Per-channel delta threshold for skipping visually identical GIF pixels.
 const GIF_DELTA_THRESHOLD: u8 = 2;
 
-/// Short-clip frame cache limits so clips <= 120 frames & <= 96 MiB skip
-/// decoding the MP4 a second time in Pass 2 while longer clips stay bounded.
-const GIF_PASS_CACHE_MAX_FRAMES: usize = 120;
-const GIF_PASS_CACHE_MAX_BYTES: usize = 96 * 1024 * 1024;
+/// Frame cache limits for skipping the Pass-2 MP4 decode on small-region or
+/// very short clips. High-resolution captures (e.g. 1920x963 RGBA ~ 7.4 MiB/frame)
+/// intentionally exceed the 24 MiB budget and re-decode in Pass 2 so peak RAM
+/// stays tightly bounded.
+const GIF_PASS_CACHE_MAX_FRAMES: usize = 90;
+const GIF_PASS_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
 
 /// Maps an RGBA8 keyframe or delta patch onto `global_quant` in `O(1)` per
 /// pixel via its 256 KB 6-bit 3D Oklab LUT. If a scene change causes mean
@@ -297,6 +300,7 @@ fn start_mp4_recording(
         config.setExcludesCurrentProcessAudio(true);
         config.setCaptureMicrophone(capture_mic);
         config.setColorSpaceName(kCGColorSpaceSRGB);
+        config.setQueueDepth(3);
         config.setMinimumFrameInterval(CMTime {
             value: 1,
             timescale: fps,
@@ -494,13 +498,38 @@ fn read_mp4_frames_in_range(
                 duration: dur_cm,
             });
 
+            #[allow(deprecated)]
+            let nat = video_track.naturalSize();
+            #[allow(deprecated)]
+            let xform = video_track.preferredTransform();
+            let rot_w = (nat.width * xform.a + nat.height * xform.c).abs();
+            let rot_h = (nat.width * xform.b + nat.height * xform.d).abs();
+            let nat_w = rot_w.round() as u32;
+            let nat_h = rot_h.round() as u32;
+            let hw_target = (nat_w > 0 && nat_h > 0).then(|| {
+                even_physical_dimensions(compute_gif_output_size(
+                    PhysicalSize::new(nat_w, nat_h),
+                    scale_factor,
+                    max_width,
+                ))
+            });
+
             let px_key: &NSString =
                 &*(kCVPixelBufferPixelFormatTypeKey as *const _ as *const NSString);
             let px_val = NSNumber::new_u32(kCVPixelFormatType_32BGRA);
-            let px_val_obj: &AnyObject = &px_val;
-            let keys = [px_key];
-            let vals = [px_val_obj];
-            let output_settings = NSDictionary::from_slices(&keys, &vals);
+            let output_settings = if let Some(target) = hw_target {
+                let w_key: &NSString = &*(kCVPixelBufferWidthKey as *const _ as *const NSString);
+                let h_key: &NSString = &*(kCVPixelBufferHeightKey as *const _ as *const NSString);
+                let w_val = NSNumber::new_u32(target.width);
+                let h_val = NSNumber::new_u32(target.height);
+                let keys = [px_key, w_key, h_key];
+                let vals: [&AnyObject; 3] = [&px_val, &w_val, &h_val];
+                NSDictionary::from_slices(&keys, &vals)
+            } else {
+                let keys = [px_key];
+                let vals: [&AnyObject; 1] = [&px_val];
+                NSDictionary::from_slices(&keys, &vals)
+            };
 
             let track_output =
                 AVAssetReaderTrackOutput::assetReaderTrackOutputWithTrack_outputSettings(
@@ -562,11 +591,23 @@ fn read_mp4_frames_in_range(
                         if !base.is_null() && src_w > 0 && src_h > 0 && bpr >= (src_w as usize) * 4
                         {
                             let out_size = *resolved_out_size.get_or_insert_with(|| {
-                                compute_gif_output_size(
-                                    PhysicalSize::new(src_w, src_h),
-                                    scale_factor,
-                                    max_width,
-                                )
+                                let target = hw_target.unwrap_or_else(|| {
+                                    even_physical_dimensions(compute_gif_output_size(
+                                        PhysicalSize::new(src_w, src_h),
+                                        scale_factor,
+                                        max_width,
+                                    ))
+                                });
+                                let hw_scaled = src_w == target.width && src_h == target.height;
+                                tracing::info!(
+                                    src_w,
+                                    src_h,
+                                    target_w = target.width,
+                                    target_h = target.height,
+                                    hw_scaled,
+                                    "AVAssetReader GIF decode dimensions"
+                                );
+                                target
                             });
                             let total_len = bpr.saturating_mul(src_h as usize);
                             let src_slice =
