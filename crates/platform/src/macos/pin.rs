@@ -176,7 +176,10 @@ impl NativePinPanel {
 struct NativePinViewIvars {
     pin_id: u64,
     state: RefCell<PinState>,
-    rgba: RefCell<Option<Arc<Vec<u8>>>>,
+    /// Retained `CGImage` backing the pin's `CALayer`; RGBA bytes are
+    /// extracted on demand for OCR, Copy, or Save so the pin does not keep
+    /// a duplicate resident CPU pixel buffer.
+    cg_image: RefCell<Option<CFRetained<CGImage>>>,
     phys_size: PhysicalSize,
     lang: ResolvedLanguage,
     save_directory: PathBuf,
@@ -727,6 +730,18 @@ impl NativePinView {
         }
     }
 
+    fn extract_rgba(&self) -> Option<Vec<u8>> {
+        let ivars = self.ivars();
+        let image = ivars.cg_image.borrow().clone()?;
+        match autoreleasepool(|_| extract_rgba_from_cg_image(&image, ivars.phys_size)) {
+            Ok(rgba) => Some(rgba),
+            Err(err) => {
+                tracing::error!(error = %err, "failed to extract RGBA from native Smart Pin CGImage");
+                None
+            }
+        }
+    }
+
     fn toggle_ocr(&self) {
         let ivars = self.ivars();
         if ivars.state.borrow().is_ocr_active() {
@@ -753,7 +768,7 @@ impl NativePinView {
             return;
         }
 
-        let Some(rgba) = ivars.rgba.borrow().clone() else {
+        let Some(rgba) = self.extract_rgba() else {
             return;
         };
         ivars.ocr_loading.set(true);
@@ -850,7 +865,7 @@ impl NativePinView {
             }
         }
 
-        let Some(rgba) = ivars.rgba.borrow().clone() else {
+        let Some(rgba) = self.extract_rgba() else {
             return;
         };
         let phys_size = ivars.phys_size;
@@ -870,7 +885,7 @@ impl NativePinView {
 
     fn save_action(&self) {
         let ivars = self.ivars();
-        let Some(rgba) = ivars.rgba.borrow().clone() else {
+        let Some(rgba) = self.extract_rgba() else {
             return;
         };
         let phys_size = ivars.phys_size;
@@ -911,7 +926,7 @@ impl NativePinView {
             self.removeTrackingArea(&existing);
         }
         NSCursor::arrowCursor().set();
-        *ivars.rgba.borrow_mut() = None;
+        *ivars.cg_image.borrow_mut() = None;
         *ivars.ocr_layer.borrow_mut() = None;
         *ivars.status_toast.borrow_mut() = None;
         let pin_id = ivars.pin_id;
@@ -1368,7 +1383,7 @@ pub fn spawn_native_pin_window(
         NativePinViewIvars {
             pin_id,
             state: RefCell::new(PinState::new(base_size)),
-            rgba: RefCell::new(Some(config.rgba)),
+            cg_image: RefCell::new(Some(cg_image)),
             phys_size: config.phys_size,
             lang: config.lang,
             save_directory: config.save_directory,
@@ -1486,4 +1501,13 @@ fn rgba_to_cg_image(rgba: &[u8], size: PhysicalSize) -> Result<CFRetained<CGImag
     drop(ctx);
     drop(owned);
     Ok(image)
+}
+
+fn extract_rgba_from_cg_image(
+    image: &CGImage,
+    size: PhysicalSize,
+) -> Result<Vec<u8>, PlatformError> {
+    let (mut pixels, _) = crate::macos::capture::cg_image_to_bgra(image, size)?;
+    captr_core::image::swap_red_blue_in_place(&mut pixels);
+    Ok(pixels)
 }
