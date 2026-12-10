@@ -291,6 +291,15 @@ fn start_capture_session(
 
         let (prepared_frames, windows, capture_ms, prepare_img_ms) = match snapshot_result {
             Ok(data) => data,
+            Err(captr_platform::PlatformError::PermissionDenied(_)) => {
+                tracing::warn!(
+                    "ScreenCaptureKit TCC permission denied; opening Preferences for recovery"
+                );
+                cx.update(|cx| {
+                    prefs_window.open_or_focus(settings, services, cx);
+                });
+                return;
+            }
             Err(err) => {
                 tracing::error!(error = %err, "failed to snapshot displays before overlay");
                 return;
@@ -308,7 +317,6 @@ fn start_capture_session(
         // with GPUI's `App` RefCell borrow.
         let ui_started = Instant::now();
         let mut pending_native_configs = Vec::with_capacity(display_count);
-        let mut pruned_raw_handles = Vec::new();
         cx.update(|cx| {
             for (display, phys_size, render_image, display_backdrop) in prepared_frames {
                 let display_id = display.id;
@@ -406,15 +414,22 @@ fn start_capture_session(
                     }
                 }
             }
-
-            // Tear down any stale pooled windows left over from disconnected
-            // or resized monitors; defer native `dismiss_window` outside `cx.update`.
-            pruned_raw_handles = registry.prune_inactive(cx);
         });
         let open_or_reuse_ms = ui_started.elapsed().as_millis();
 
-        for raw in pruned_raw_handles {
-            let _ = services.overlay.dismiss_window(raw);
+        // Tear down any stale pooled windows left over from disconnected or
+        // resized monitors: dismiss native handles BEFORE `remove_window()`
+        // so the `NSView*` pointer stays valid and outside `cx.update`.
+        let stale_overlays = registry.take_inactive();
+        if !stale_overlays.is_empty() {
+            for entry in &stale_overlays {
+                if let Some(raw) = entry.raw_handle() {
+                    let _ = services.overlay.dismiss_window(raw);
+                }
+            }
+            cx.update(|cx| {
+                registry.remove_inactive(stale_overlays, cx);
+            });
         }
 
         // Order secondary displays first and the primary key display last so

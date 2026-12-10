@@ -14,13 +14,22 @@ use raw_window_handle::RawWindowHandle;
 use super::{CaptureOverlayView, OverlayMode};
 
 #[derive(Clone)]
-struct RegisteredOverlay {
+pub struct RegisteredOverlay {
     display_id: u32,
     bounds: LogicalRect,
     window: AnyWindowHandle,
     view: Option<WeakEntity<CaptureOverlayView>>,
     raw: Option<RawWindowHandle>,
     active: bool,
+}
+
+impl RegisteredOverlay {
+    /// Returns the native `RawWindowHandle` if present so callers can dismiss
+    /// it on the main thread **before** GPUI removes the window.
+    #[must_use]
+    pub const fn raw_handle(&self) -> Option<RawWindowHandle> {
+        self.raw
+    }
 }
 
 /// Idle timeout after which hidden pooled overlay windows are destroyed via
@@ -95,35 +104,41 @@ impl OverlayWindowRegistry {
                 return;
             }
 
-            let mut pruned_raw = Vec::new();
-            let mut evicted_count = 0usize;
-            cx.update(|cx| {
+            let stale = {
                 if registry.eviction_gen.load(Ordering::Acquire) != my_gen
                     || registry.is_open()
                     || registry.snapshot_in_flight.load(Ordering::Acquire)
                 {
                     return;
                 }
-                evicted_count = registry
-                    .handles
-                    .lock()
-                    .map_or(0, |list| list.iter().filter(|e| !e.active).count());
-                pruned_raw = registry.prune_inactive(cx);
-            });
+                registry.take_inactive()
+            };
 
-            if evicted_count > 0 {
-                let ext = registry.overlay_ext.lock().ok().and_then(|g| g.clone());
-                if let Some(ext) = ext {
-                    for raw in pruned_raw {
+            if stale.is_empty() {
+                return;
+            }
+            let evicted_count = stale.len();
+
+            // Dismiss native windows BEFORE `window.remove_window()` so the
+            // `NSView*` raw handle is guaranteed live and outside `cx.update`.
+            let ext = registry.overlay_ext.lock().ok().and_then(|g| g.clone());
+            if let Some(ext) = ext {
+                for entry in &stale {
+                    if let Some(raw) = entry.raw_handle() {
                         let _ = ext.dismiss_window(raw);
                     }
                 }
-                tracing::info!(
-                    evicted = evicted_count,
-                    idle_secs = delay.as_secs(),
-                    "evicted idle pooled overlay windows to reclaim Metal swapchain & SpriteAtlas"
-                );
             }
+
+            cx.update(|cx| {
+                registry.remove_inactive(stale, cx);
+            });
+
+            tracing::info!(
+                evicted = evicted_count,
+                idle_secs = delay.as_secs(),
+                "evicted idle pooled overlay windows to reclaim Metal swapchain & SpriteAtlas"
+            );
         })
         .detach();
     }
@@ -273,13 +288,15 @@ impl OverlayWindowRegistry {
         }
     }
 
-    /// Removes and tears down any inactive pooled windows that were not claimed
-    /// by the current capture session (e.g. after monitor hot-plug or resize).
+    /// Extracts all inactive pooled overlay entries from the registry without
+    /// removing their GPUI windows yet.
     ///
-    /// Returns the raw handles of pruned windows so the caller can invoke
-    /// `WindowOverlayExt::dismiss_window` **outside** any `App` RefCell borrow.
-    pub fn prune_inactive(&self, cx: &mut App) -> Vec<RawWindowHandle> {
-        let stale: Vec<RegisteredOverlay> = match self.handles.lock() {
+    /// Callers MUST invoke `WindowOverlayExt::dismiss_window` on each entry's
+    /// [`RegisteredOverlay::raw_handle`] **before** calling [`Self::remove_inactive`]
+    /// so the `NSView*` pointer is guaranteed live and outside `cx.update`.
+    #[must_use]
+    pub fn take_inactive(&self) -> Vec<RegisteredOverlay> {
+        match self.handles.lock() {
             Ok(mut list) => {
                 let mut removed = Vec::new();
                 let mut idx = 0;
@@ -292,16 +309,23 @@ impl OverlayWindowRegistry {
                 }
                 removed
             }
-            Err(_) => return Vec::new(),
-        };
+            Err(_) => Vec::new(),
+        }
+    }
 
-        let raw_handles: Vec<RawWindowHandle> = stale.iter().filter_map(|e| e.raw).collect();
+    /// Releases session resources and removes the GPUI windows for previously
+    /// extracted inactive entries (see [`Self::take_inactive`]).
+    pub fn remove_inactive(&self, stale: Vec<RegisteredOverlay>, cx: &mut App) {
         for entry in stale {
-            let _ = entry.window.update(cx, |_, window, _| {
+            let _ = entry.window.update(cx, |_, window, cx| {
+                if let Some(view) = entry.view.and_then(|w| w.upgrade()) {
+                    view.update(cx, |overlay, cx| {
+                        overlay.clear_session_resources(window, cx);
+                    });
+                }
                 window.remove_window();
             });
         }
-        raw_handles
     }
 
     /// Returns `true` if any capture overlay window is currently active.
@@ -452,7 +476,12 @@ impl OverlayWindowRegistry {
             }
         }
         for entry in to_remove {
-            let _ = entry.window.update(cx, |_, window, _| {
+            let _ = entry.window.update(cx, |_, window, cx| {
+                if let Some(view) = entry.view.and_then(|w| w.upgrade()) {
+                    view.update(cx, |overlay, cx| {
+                        overlay.clear_session_resources(window, cx);
+                    });
+                }
                 window.remove_window();
             });
         }

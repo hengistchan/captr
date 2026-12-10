@@ -127,14 +127,13 @@ impl MacScreenCapturer {
             pending.push((*info, physical, rx));
         }
 
+        let deadline = Instant::now() + CAPTURE_TIMEOUT;
         let mut captured_images = Vec::with_capacity(pending.len());
         for (info, physical, rx) in pending {
-            let cg_image = rx
-                .recv_timeout(CAPTURE_TIMEOUT)
-                .map_err(|_| {
-                    PlatformError::Backend("timed out waiting for SCScreenshotManager".to_string())
-                })?
-                .map_err(PlatformError::Backend)?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let cg_image = rx.recv_timeout(remaining).map_err(|_| {
+                PlatformError::Backend("timed out waiting for SCScreenshotManager".to_string())
+            })??;
             captured_images.push((info, physical, cg_image));
         }
         Ok(captured_images)
@@ -236,6 +235,10 @@ impl MacScreenCapturer {
         let sc_started = Instant::now();
         let captured_images = match Self::capture_with_shareable(&display_infos, &shareable) {
             Ok(images) if !images.is_empty() => images,
+            Err(PlatformError::PermissionDenied(perm)) => {
+                self.invalidate_cache();
+                return Err(PlatformError::PermissionDenied(perm));
+            }
             Ok(_) | Err(_) if cache_hit => {
                 // Self-heal if cached `SCDisplay` became stale (e.g. sleep/wake
                 // or monitor hot-plug between captures).
@@ -325,17 +328,8 @@ impl MacScreenCapturer {
             .copied()
             .ok_or_else(|| PlatformError::Backend(format!("display {display_id} not found")))?;
         let signature = compute_display_signature(&displays)?;
-        let (shareable, _) = self.get_or_fetch_shareable(&signature, false)?;
+        let (shareable, cache_hit) = self.get_or_fetch_shareable(&signature, false)?;
 
-        // SAFETY: `SCShareableContent::displays` returns a valid `NSArray<SCDisplay>`.
-        let sc_displays = unsafe { shareable.displays() };
-        let sc_display = sc_displays
-            .iter()
-            // SAFETY: `SCDisplay::displayID` is a read-only getter.
-            .find(|d| unsafe { d.displayID() } == display_id)
-            .ok_or_else(|| PlatformError::Backend(format!("SCDisplay {display_id} not found")))?;
-
-        let excluding = excluding_windows_for_pid(&shareable, Some(std::process::id() as i32));
         let scale = info.scale_factor.max(1.0);
         let source_rect = CGRect::new(
             CGPoint::new(
@@ -348,11 +342,37 @@ impl MacScreenCapturer {
             ),
         );
         let region_size = PhysicalSize::new(phys_rect.width, phys_rect.height);
-        let rx = dispatch_region_capture(&sc_display, &excluding, source_rect, region_size);
-        let cg_image = rx
-            .recv_timeout(CAPTURE_TIMEOUT)
-            .map_err(|_| PlatformError::Backend("region capture timed out".to_string()))?
-            .map_err(PlatformError::Backend)?;
+
+        let capture_once =
+            |content: &SCShareableContent| -> Result<CFRetained<CGImage>, PlatformError> {
+                // SAFETY: `SCShareableContent::displays` returns a valid `NSArray<SCDisplay>`.
+                let sc_displays = unsafe { content.displays() };
+                let sc_display = sc_displays
+                    .iter()
+                    // SAFETY: `SCDisplay::displayID` is a read-only getter.
+                    .find(|d| unsafe { d.displayID() } == display_id)
+                    .ok_or_else(|| {
+                        PlatformError::Backend(format!("SCDisplay {display_id} not found"))
+                    })?;
+                let excluding = excluding_windows_for_pid(content, Some(std::process::id() as i32));
+                let rx = dispatch_region_capture(&sc_display, &excluding, source_rect, region_size);
+                rx.recv_timeout(CAPTURE_TIMEOUT)
+                    .map_err(|_| PlatformError::Backend("region capture timed out".to_string()))?
+            };
+
+        let cg_image = match capture_once(&shareable) {
+            Ok(img) => img,
+            Err(PlatformError::PermissionDenied(perm)) => {
+                self.invalidate_cache();
+                return Err(PlatformError::PermissionDenied(perm));
+            }
+            Err(_) if cache_hit => {
+                self.invalidate_cache();
+                let (fresh, _) = self.get_or_fetch_shareable(&signature, true)?;
+                capture_once(&fresh)?
+            }
+            Err(err) => return Err(err),
+        };
         let (mut pixels, _) = cg_image_to_bgra(&cg_image, region_size)?;
         swap_red_blue_in_place(&mut pixels);
         Ok(RgbaImageData {
@@ -421,12 +441,22 @@ pub(crate) fn excluding_windows_for_pid(
     }
 }
 
+/// `SCStreamErrorUserDeclined` (-3801): macOS ScreenCaptureKit TCC denial.
+const SC_STREAM_ERROR_USER_DECLINED: isize = -3801;
+
+fn classify_sck_error(err: &NSError) -> PlatformError {
+    if err.code() == SC_STREAM_ERROR_USER_DECLINED {
+        return PlatformError::PermissionDenied("Screen Recording");
+    }
+    PlatformError::Backend(err.localizedDescription().to_string())
+}
+
 fn dispatch_region_capture(
     display: &SCDisplay,
     excluding_windows: &NSArray<SCWindow>,
     source_rect: CGRect,
     physical: PhysicalSize,
-) -> mpsc::Receiver<Result<CFRetained<CGImage>, String>> {
+) -> mpsc::Receiver<Result<CFRetained<CGImage>, PlatformError>> {
     // SAFETY: `SCContentFilter` and `SCStreamConfiguration` are initialized with
     // valid Objective-C objects and positive pixel dimensions.
     let (filter, config) = unsafe {
@@ -446,21 +476,25 @@ fn dispatch_region_capture(
         (filter, config)
     };
 
-    let (tx, rx) = mpsc::channel::<Result<CFRetained<CGImage>, String>>();
+    let (tx, rx) = mpsc::channel::<Result<CFRetained<CGImage>, PlatformError>>();
     let block = RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
         let result = if !error.is_null() {
             // SAFETY: `error` is non-null and valid for this completion callback.
             let err_ref = unsafe { &*error };
-            Err(err_ref.localizedDescription().to_string())
+            Err(classify_sck_error(err_ref))
         } else if !image.is_null() {
             // SAFETY: `image` is a valid non-null `CGImageRef`; retain it.
             let non_null = std::ptr::NonNull::new(image);
             match non_null.map(|ptr| unsafe { CFRetained::retain(ptr) }) {
                 Some(retained) => Ok(retained),
-                None => Err("CGImage pointer was null".to_string()),
+                None => Err(PlatformError::Backend(
+                    "CGImage pointer was null".to_string(),
+                )),
             }
         } else {
-            Err("SCScreenshotManager returned neither CGImage nor error".to_string())
+            Err(PlatformError::Backend(
+                "SCScreenshotManager returned neither CGImage nor error".to_string(),
+            ))
         };
         let _ = tx.send(result);
     });
@@ -522,22 +556,26 @@ fn find_sc_display(
 }
 
 fn fetch_shareable_content() -> Result<Retained<SCShareableContent>, PlatformError> {
-    let (tx, rx) = mpsc::channel::<Result<Retained<SCShareableContent>, String>>();
+    let (tx, rx) = mpsc::channel::<Result<Retained<SCShareableContent>, PlatformError>>();
 
     let block = RcBlock::new(
         move |content: *mut SCShareableContent, error: *mut NSError| {
             let result = if !error.is_null() {
                 // SAFETY: `error` is non-null and valid for the duration of this completion callback.
                 let err_ref = unsafe { &*error };
-                Err(err_ref.localizedDescription().to_string())
+                Err(classify_sck_error(err_ref))
             } else if !content.is_null() {
                 // SAFETY: `content` is a valid Objective-C object pointer; `retain` increments its refcount.
                 match unsafe { Retained::retain(content) } {
                     Some(retained) => Ok(retained),
-                    None => Err("failed to retain SCShareableContent".to_string()),
+                    None => Err(PlatformError::Backend(
+                        "failed to retain SCShareableContent".to_string(),
+                    )),
                 }
             } else {
-                Err("SCShareableContent callback returned neither content nor error".to_string())
+                Err(PlatformError::Backend(
+                    "SCShareableContent callback returned neither content nor error".to_string(),
+                ))
             };
             let _ = tx.send(result);
         },
@@ -548,18 +586,16 @@ fn fetch_shareable_content() -> Result<Retained<SCShareableContent>, PlatformErr
         SCShareableContent::getShareableContentWithCompletionHandler(&block);
     }
 
-    rx.recv_timeout(CAPTURE_TIMEOUT)
-        .map_err(|_| {
-            PlatformError::Backend("timed out waiting for SCShareableContent".to_string())
-        })?
-        .map_err(PlatformError::Backend)
+    rx.recv_timeout(CAPTURE_TIMEOUT).map_err(|_| {
+        PlatformError::Backend("timed out waiting for SCShareableContent".to_string())
+    })?
 }
 
 fn dispatch_display_capture(
     display: &SCDisplay,
     excluding_windows: &NSArray<SCWindow>,
     physical: PhysicalSize,
-) -> mpsc::Receiver<Result<CFRetained<CGImage>, String>> {
+) -> mpsc::Receiver<Result<CFRetained<CGImage>, PlatformError>> {
     // SAFETY: `SCContentFilter` and `SCStreamConfiguration` are initialized with
     // valid Objective-C objects and positive pixel dimensions.
     let (filter, config) = unsafe {
@@ -581,23 +617,27 @@ fn dispatch_display_capture(
         (filter, config)
     };
 
-    let (tx, rx) = mpsc::channel::<Result<CFRetained<CGImage>, String>>();
+    let (tx, rx) = mpsc::channel::<Result<CFRetained<CGImage>, PlatformError>>();
 
     let block = RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
         let result = if !error.is_null() {
             // SAFETY: `error` is non-null and valid for the duration of this completion callback.
             let err_ref = unsafe { &*error };
-            Err(err_ref.localizedDescription().to_string())
+            Err(classify_sck_error(err_ref))
         } else if !image.is_null() {
             // SAFETY: `image` is a valid non-null `CGImageRef` owned by the caller;
             // we retain it so it outlives the completion handler.
             let non_null = std::ptr::NonNull::new(image);
             match non_null.map(|ptr| unsafe { CFRetained::retain(ptr) }) {
                 Some(retained) => Ok(retained),
-                None => Err("CGImage pointer was null".to_string()),
+                None => Err(PlatformError::Backend(
+                    "CGImage pointer was null".to_string(),
+                )),
             }
         } else {
-            Err("SCScreenshotManager returned neither CGImage nor error".to_string())
+            Err(PlatformError::Backend(
+                "SCScreenshotManager returned neither CGImage nor error".to_string(),
+            ))
         };
         let _ = tx.send(result);
     });

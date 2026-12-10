@@ -23,12 +23,33 @@ use raw_window_handle::RawWindowHandle;
 use crate::error::PlatformError;
 use crate::traits::NativeVideoPlayer;
 
-/// macOS `AVPlayer` + `AVPlayerLayer` subview player.
-pub struct MacNativeVideoPlayer {
+struct MainThreadPlayer {
     host_view: Retained<NSView>,
     container: Retained<NSView>,
     player_layer: Retained<AVPlayerLayer>,
     player: Retained<AVPlayer>,
+}
+
+// SAFETY: `MainThreadPlayer` is constructed on the macOS main thread and only
+// ever accessed or dropped on the main thread (via `DispatchQueue::main()`).
+unsafe impl Send for MainThreadPlayer {}
+
+impl MainThreadPlayer {
+    fn teardown(&self) {
+        // SAFETY: Tears down playback, releases media decoder resources, and
+        // detaches the native subview on the main thread.
+        unsafe {
+            self.player.pause();
+            self.player.replaceCurrentItemWithPlayerItem(None);
+            self.player_layer.removeFromSuperlayer();
+            self.container.removeFromSuperview();
+        }
+    }
+}
+
+/// macOS `AVPlayer` + `AVPlayerLayer` subview player.
+pub struct MacNativeVideoPlayer {
+    inner: std::sync::Mutex<Option<MainThreadPlayer>>,
     duration_ms: u64,
     last_bounds: Cell<LogicalRect>,
     detached: Cell<bool>,
@@ -100,10 +121,12 @@ pub fn attach_native_video_player(
         player.play();
 
         Ok(Box::new(MacNativeVideoPlayer {
-            host_view,
-            container,
-            player_layer,
-            player,
+            inner: std::sync::Mutex::new(Some(MainThreadPlayer {
+                host_view,
+                container,
+                player_layer,
+                player,
+            })),
             duration_ms,
             last_bounds: Cell::new(initial_bounds),
             detached: Cell::new(false),
@@ -129,11 +152,17 @@ impl NativeVideoPlayer for MacNativeVideoPlayer {
         if MainThreadMarker::new().is_none() {
             return;
         }
-        let frame = to_appkit_view_rect(&self.host_view, bounds);
+        let Ok(guard) = self.inner.lock() else {
+            return;
+        };
+        let Some(inner) = guard.as_ref() else {
+            return;
+        };
+        let frame = to_appkit_view_rect(&inner.host_view, bounds);
         CATransaction::begin();
         CATransaction::setDisableActions(true);
-        self.container.setFrame(frame);
-        self.player_layer.setFrame(CGRect::new(
+        inner.container.setFrame(frame);
+        inner.player_layer.setFrame(CGRect::new(
             CGPoint::new(0.0, 0.0),
             CGSize::new(frame.size.width.max(1.0), frame.size.height.max(1.0)),
         ));
@@ -144,9 +173,13 @@ impl NativeVideoPlayer for MacNativeVideoPlayer {
         if self.detached.get() || MainThreadMarker::new().is_none() {
             return;
         }
-        // SAFETY: `self.player` is a live `AVPlayer` on the main thread.
-        unsafe {
-            self.player.play();
+        if let Ok(guard) = self.inner.lock()
+            && let Some(inner) = guard.as_ref()
+        {
+            // SAFETY: `inner.player` is a live `AVPlayer` on the main thread.
+            unsafe {
+                inner.player.play();
+            }
         }
     }
 
@@ -154,9 +187,13 @@ impl NativeVideoPlayer for MacNativeVideoPlayer {
         if self.detached.get() || MainThreadMarker::new().is_none() {
             return;
         }
-        // SAFETY: `self.player` is a live `AVPlayer` on the main thread.
-        unsafe {
-            self.player.pause();
+        if let Ok(guard) = self.inner.lock()
+            && let Some(inner) = guard.as_ref()
+        {
+            // SAFETY: `inner.player` is a live `AVPlayer` on the main thread.
+            unsafe {
+                inner.player.pause();
+            }
         }
     }
 
@@ -176,11 +213,16 @@ impl NativeVideoPlayer for MacNativeVideoPlayer {
             flags: CMTimeFlags::Valid,
             epoch: 0,
         };
-        // SAFETY: `seekToTime:toleranceBefore:toleranceAfter:` with zero
-        // tolerance gives frame-accurate scrubbing and trim-loop restarts.
-        unsafe {
-            self.player
-                .seekToTime_toleranceBefore_toleranceAfter(target, zero, zero);
+        if let Ok(guard) = self.inner.lock()
+            && let Some(inner) = guard.as_ref()
+        {
+            // SAFETY: `seekToTime:toleranceBefore:toleranceAfter:` with zero
+            // tolerance gives frame-accurate scrubbing and trim-loop restarts.
+            unsafe {
+                inner
+                    .player
+                    .seekToTime_toleranceBefore_toleranceAfter(target, zero, zero);
+            }
         }
     }
 
@@ -188,8 +230,14 @@ impl NativeVideoPlayer for MacNativeVideoPlayer {
         if self.detached.get() || MainThreadMarker::new().is_none() {
             return 0;
         }
+        let Ok(guard) = self.inner.lock() else {
+            return 0;
+        };
+        let Some(inner) = guard.as_ref() else {
+            return 0;
+        };
         // SAFETY: `currentTime` is a safe read-only getter on `AVPlayer`.
-        let cm = unsafe { self.player.currentTime() };
+        let cm = unsafe { inner.player.currentTime() };
         cmtime_to_ms(cm).min(self.duration_ms)
     }
 
@@ -201,16 +249,17 @@ impl NativeVideoPlayer for MacNativeVideoPlayer {
         if self.detached.replace(true) {
             return;
         }
-        if MainThreadMarker::new().is_none() {
-            return;
-        }
-        // SAFETY: Tears down playback, releases media decoder resources, and
-        // detaches the native subview on the main thread.
-        unsafe {
-            self.player.pause();
-            self.player.replaceCurrentItemWithPlayerItem(None);
-            self.player_layer.removeFromSuperlayer();
-            self.container.removeFromSuperview();
+        let taken = self.inner.lock().ok().and_then(|mut g| g.take());
+        if let Some(player) = taken {
+            if MainThreadMarker::new().is_some() {
+                player.teardown();
+                drop(player);
+            } else {
+                dispatch2::DispatchQueue::main().exec_async(move || {
+                    player.teardown();
+                    drop(player);
+                });
+            }
         }
     }
 }

@@ -35,7 +35,9 @@ use captr_core::pin::PinState;
 use captr_core::settings::ResolvedLanguage;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
-use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::{
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
+};
 use objc2_app_kit::{
     NSApplication, NSAutoresizingMaskOptions, NSBezierPath, NSColor, NSCursor, NSEvent,
     NSEventModifierFlags, NSFloatingWindowLevel, NSFont, NSFontAttributeName, NSFontWeightMedium,
@@ -190,7 +192,7 @@ struct NativePinViewIvars {
     ocr_loading: Cell<bool>,
     ocr_seq: Cell<u64>,
     ocr_dragging: Cell<bool>,
-    drag_pending_origin: Cell<Option<LogicalPoint>>,
+    drag_pending: RefCell<Option<(LogicalPoint, Retained<NSEvent>)>>,
     hovered: Cell<bool>,
     menu_open: Cell<bool>,
     hovered_chrome: Cell<Option<ChromeHit>>,
@@ -241,10 +243,14 @@ define_class!(
             for existing in self.trackingAreas() {
                 self.removeTrackingArea(&existing);
             }
-            let options = NSTrackingAreaOptions::MouseEnteredAndExited
+            let pointer_inside = self.sync_hover_from_mouse_location();
+            let mut options = NSTrackingAreaOptions::MouseEnteredAndExited
                 | NSTrackingAreaOptions::MouseMoved
                 | NSTrackingAreaOptions::ActiveAlways
                 | NSTrackingAreaOptions::InVisibleRect;
+            if pointer_inside {
+                options |= NSTrackingAreaOptions::AssumeInside;
+            }
             // SAFETY: `self` is the owner of the tracking area removed in `close_internal`
             // and replaced on every `updateTrackingAreas`.
             let area = unsafe {
@@ -320,7 +326,17 @@ define_class!(
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
             let pos = self.local_point_from_event(event);
-            if self.update_hover_state(pos) {
+            let bounds = self.bounds();
+            let inside = pos.x >= 0.0
+                && pos.y >= 0.0
+                && pos.x <= bounds.size.width
+                && pos.y <= bounds.size.height;
+            let mut changed = false;
+            if inside && !self.ivars().hovered.get() {
+                self.ivars().hovered.set(true);
+                changed = true;
+            }
+            if self.update_hover_state(pos) || changed {
                 self.setNeedsDisplay(true);
             }
         }
@@ -331,6 +347,16 @@ define_class!(
             let ivars = self.ivars();
             self.clear_toast();
             let pos = self.local_point_from_event(event);
+            let bounds = self.bounds();
+            if pos.x >= 0.0
+                && pos.y >= 0.0
+                && pos.x <= bounds.size.width
+                && pos.y <= bounds.size.height
+                && !ivars.hovered.get()
+            {
+                ivars.hovered.set(true);
+                self.setNeedsDisplay(true);
+            }
 
             if let Some(hit) = self.hit_test_chrome(pos) {
                 ivars.pressed_chrome.set(Some(hit));
@@ -381,12 +407,12 @@ define_class!(
             }
 
             if event.clickCount() >= 2 {
-                ivars.drag_pending_origin.set(None);
+                *ivars.drag_pending.borrow_mut() = None;
                 self.close_internal();
                 return;
             }
 
-            ivars.drag_pending_origin.set(Some(pos));
+            *ivars.drag_pending.borrow_mut() = Some((pos, event.retain()));
         }
 
         // SAFETY: Overrides `-[NSResponder mouseDragged:]`.
@@ -404,12 +430,16 @@ define_class!(
                 return;
             }
 
-            if let Some(origin) = ivars.drag_pending_origin.get() {
+            let pending_origin = ivars.drag_pending.borrow().as_ref().map(|(origin, _)| *origin);
+            if let Some(origin) = pending_origin {
                 let dist = ((pos.x - origin.x).powi(2) + (pos.y - origin.y).powi(2)).sqrt();
                 if dist >= WINDOW_DRAG_THRESHOLD_PX {
-                    ivars.drag_pending_origin.set(None);
-                    if let Some(window) = self.window() {
-                        window.performWindowDragWithEvent(event);
+                    let down_event = ivars.drag_pending.borrow_mut().take().map(|(_, ev)| ev);
+                    if let (Some(window), Some(down_event)) = (self.window(), down_event) {
+                        // AppKit requires the initiating `NSLeftMouseDown` event
+                        // (not `NSLeftMouseDragged`) for `performWindowDragWithEvent:`.
+                        window.performWindowDragWithEvent(&down_event);
+                        self.sync_hover_from_mouse_location();
                     }
                 }
             }
@@ -419,7 +449,7 @@ define_class!(
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {
             let ivars = self.ivars();
-            ivars.drag_pending_origin.set(None);
+            *ivars.drag_pending.borrow_mut() = None;
             if ivars.pressed_chrome.take().is_some() {
                 self.setNeedsDisplay(true);
             }
@@ -539,6 +569,46 @@ impl NativePinView {
     fn local_point_from_event(&self, event: &NSEvent) -> LogicalPoint {
         let pt = self.convertPoint_fromView(event.locationInWindow(), None);
         LogicalPoint::new(pt.x, pt.y)
+    }
+
+    /// Re-synchronizes `hovered` and chrome hit state against the live global
+    /// pointer position so the top-right `⋯` trigger never goes missing after
+    /// initial spawn, `performWindowDragWithEvent:`, or space switches.
+    fn sync_hover_from_mouse_location(&self) -> bool {
+        let Some(window) = self.window() else {
+            return false;
+        };
+        let screen_pt = NSEvent::mouseLocation();
+        let win_pt = window.convertPointFromScreen(screen_pt);
+        let local = self.convertPoint_fromView(win_pt, None);
+        let bounds = self.bounds();
+        let inside = local.x >= 0.0
+            && local.y >= 0.0
+            && local.x <= bounds.size.width
+            && local.y <= bounds.size.height;
+        let ivars = self.ivars();
+        let prev = ivars.hovered.replace(inside);
+        let mut changed = prev != inside;
+        if inside {
+            if self.update_hover_state(LogicalPoint::new(local.x, local.y)) {
+                changed = true;
+            }
+        } else {
+            if ivars.menu_open.replace(false) {
+                changed = true;
+            }
+            if ivars.hovered_chrome.replace(None).is_some() {
+                changed = true;
+            }
+            if ivars.pressed_chrome.replace(None).is_some() {
+                changed = true;
+            }
+            NSCursor::arrowCursor().set();
+        }
+        if changed {
+            self.setNeedsDisplay(true);
+        }
+        inside
     }
 
     fn is_transformed(&self) -> bool {
@@ -706,17 +776,16 @@ impl NativePinView {
         self.setNeedsDisplay(true);
 
         let pin_id = ivars.pin_id;
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(TOAST_AUTO_DISMISS_MS));
-            dispatch2::DispatchQueue::main().exec_async(move || {
-                ACTIVE_PINS.with(|map| {
-                    if let Some(view) = map.borrow().get(&pin_id)
-                        && view.ivars().toast_seq.get() == next_seq
-                    {
-                        *view.ivars().status_toast.borrow_mut() = None;
-                        view.setNeedsDisplay(true);
-                    }
-                });
+        let deadline = dispatch2::DispatchTime::NOW
+            .time(i64::try_from(TOAST_AUTO_DISMISS_MS).unwrap_or(1_600) * 1_000_000);
+        let _ = dispatch2::DispatchQueue::main().after(deadline, move || {
+            ACTIVE_PINS.with(|map| {
+                if let Some(view) = map.borrow().get(&pin_id)
+                    && view.ivars().toast_seq.get() == next_seq
+                {
+                    *view.ivars().status_toast.borrow_mut() = None;
+                    view.setNeedsDisplay(true);
+                }
             });
         });
     }
@@ -939,6 +1008,7 @@ impl NativePinView {
         *ivars.cg_image.borrow_mut() = None;
         *ivars.ocr_layer.borrow_mut() = None;
         *ivars.status_toast.borrow_mut() = None;
+        *ivars.drag_pending.borrow_mut() = None;
         let pin_id = ivars.pin_id;
         ACTIVE_PINS.with(|map| {
             map.borrow_mut().remove(&pin_id);
@@ -1404,7 +1474,7 @@ pub fn spawn_native_pin_window(
             ocr_loading: Cell::new(false),
             ocr_seq: Cell::new(0),
             ocr_dragging: Cell::new(false),
-            drag_pending_origin: Cell::new(None),
+            drag_pending: RefCell::new(None),
             hovered: Cell::new(false),
             menu_open: Cell::new(false),
             hovered_chrome: Cell::new(None),
@@ -1429,6 +1499,7 @@ pub fn spawn_native_pin_window(
     panel.makeFirstResponder(Some(&overlay_view));
     NSApplication::sharedApplication(mtm).activate();
     panel.makeKeyAndOrderFront(None);
+    overlay_view.sync_hover_from_mouse_location();
 
     Ok(Box::new(MacNativePinWindow {
         inner: std::sync::Mutex::new(Some(MainThreadPin {

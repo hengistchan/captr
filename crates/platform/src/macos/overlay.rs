@@ -389,38 +389,46 @@ impl WindowOverlayExt for MacWindowOverlayExt {
             return Ok(());
         };
 
+        // Defer AppKit styleMask / level / firstResponder mutations off the
+        // current GPUI `App` borrow so synchronous delegate callbacks never
+        // re-enter GPUI with `RefCell already borrowed`.
         if enabled {
-            // Temporarily drop `NonactivatingPanel` and activate Captr so macOS
-            // routes input-source switches (Caps Lock / Ctrl+Space / Globe) to
-            // this overlay's `NSTextInputContext`. Lower the level to just above
-            // the menu bar / status bar (`NSStatusWindowLevel + 1`) so the system
-            // IME candidate bar and input-source HUD render above the overlay.
-            let desired_mask = NSWindowStyleMask::Borderless;
-            if window.styleMask() != desired_mask {
-                window.setStyleMask(desired_mask);
-            }
-            window.setLevel(NSStatusWindowLevel + 1);
-            window.makeFirstResponder(Some(ns_view));
             defer_window_op(window, |win, mtm| {
-                if win.alphaValue() > 0.0 {
-                    let app = NSApplication::sharedApplication(mtm);
-                    app.activate();
-                    win.makeKeyAndOrderFront(None);
+                if win.alphaValue() <= 0.0 {
+                    return;
                 }
+                // Temporarily drop `NonactivatingPanel` and activate Captr so macOS
+                // routes input-source switches (Caps Lock / Ctrl+Space / Globe) to
+                // this overlay's `NSTextInputContext`. Lower the level to just above
+                // the menu bar / status bar (`NSStatusWindowLevel + 1`) so the system
+                // IME candidate bar and input-source HUD render above the overlay.
+                let desired_mask = NSWindowStyleMask::Borderless;
+                if win.styleMask() != desired_mask {
+                    win.setStyleMask(desired_mask);
+                }
+                win.setLevel(NSStatusWindowLevel + 1);
+                if let Some(content) = win.contentView() {
+                    win.makeFirstResponder(Some(&content));
+                }
+                let app = NSApplication::sharedApplication(mtm);
+                app.activate();
+                win.makeKeyAndOrderFront(None);
             });
         } else {
-            let desired_mask =
-                NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
-            if window.styleMask() != desired_mask {
-                window.setStyleMask(desired_mask);
-            }
-            if let Some(panel) = window.downcast_ref::<NSPanel>() {
-                panel.setBecomesKeyOnlyIfNeeded(false);
-            }
-            window.setLevel(NSScreenSaverWindowLevel);
-            window.makeFirstResponder(Some(ns_view));
             defer_window_op(window, |win, _| {
+                let desired_mask =
+                    NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
+                if win.styleMask() != desired_mask {
+                    win.setStyleMask(desired_mask);
+                }
+                if let Some(panel) = win.downcast_ref::<NSPanel>() {
+                    panel.setBecomesKeyOnlyIfNeeded(false);
+                }
+                win.setLevel(NSScreenSaverWindowLevel);
                 if win.isVisible() && win.alphaValue() > 0.0 {
+                    if let Some(content) = win.contentView() {
+                        win.makeFirstResponder(Some(&content));
+                    }
                     win.makeKeyAndOrderFront(None);
                 }
             });

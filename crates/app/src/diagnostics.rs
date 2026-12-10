@@ -93,6 +93,14 @@ pub fn init(initial_enabled: bool) -> DiagnosticsGuard {
             if !DIAGNOSTICS_ENABLED.load(Ordering::Acquire) {
                 return None;
             }
+            // Drop benign GPUI window-teardown noise when AppKit fires a late
+            // `windowDidResignKey:` after GPUI already removed the `WindowId`.
+            if event.message.as_deref().is_some_and(|m| {
+                m.contains("handling active status change for window")
+                    && m.contains("window not found")
+            }) {
+                return None;
+            }
             if let Some(msg) = event.message.take() {
                 event.message = Some(scrub_user_paths(&msg));
             }

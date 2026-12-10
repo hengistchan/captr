@@ -224,14 +224,30 @@ impl MacRegionStream {
             stream.startCaptureWithCompletionHandler(Some(&start_block));
         }
 
-        start_rx
+        let start_res = start_rx
             .recv_timeout(Duration::from_secs(3))
             .map_err(|_| {
                 PlatformError::Backend("SCStream startCapture timed out after 3s".to_string())
-            })?
-            .map_err(|msg| {
-                PlatformError::Backend(format!("SCStream startCapture failed: {msg}"))
-            })?;
+            })
+            .and_then(|res| {
+                res.map_err(|msg| {
+                    PlatformError::Backend(format!("SCStream startCapture failed: {msg}"))
+                })
+            });
+        if let Err(err) = start_res {
+            stopped.store(true, Ordering::Relaxed);
+            // Tear down any late-starting `SCStream` so it cannot stay active
+            // in the background after timeout or failure.
+            // SAFETY: `stream` and `output` are valid objects on this error path.
+            unsafe {
+                let output_proto: &ProtocolObject<dyn SCStreamOutput> =
+                    ProtocolObject::from_ref(&*output);
+                let _ =
+                    stream.removeStreamOutput_type_error(output_proto, SCStreamOutputType::Screen);
+                stream.stopCaptureWithCompletionHandler(None);
+            }
+            return Err(err);
+        }
 
         Ok(Self {
             stream,

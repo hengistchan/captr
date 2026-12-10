@@ -22,9 +22,9 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::theme::{ActiveTheme, Theme, ThemeMode};
 use gpui_kit::component::{Disableable, Icon, Selectable, Sizable};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, Bounds, BoxShadow, ClickEvent, Context, Entity, FocusHandle,
+    AnyWindowHandle, App, AppContext, Bounds, BoxShadow, ClickEvent, Context, FocusHandle,
     Focusable, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions,
-    Render, StatefulInteractiveElement, Styled, TitlebarOptions, Window, WindowBounds,
+    Render, StatefulInteractiveElement, Styled, TitlebarOptions, WeakEntity, Window, WindowBounds,
     WindowOptions, div, point, px, rems, rgba, size, svg,
 };
 
@@ -306,7 +306,7 @@ pub fn apply_theme_preference(pref: ThemePreference, window: Option<&mut Window>
     });
 }
 
-type PreferencesWindowSlot = Option<(AnyWindowHandle, Entity<PreferencesView>)>;
+type PreferencesWindowSlot = Option<(AnyWindowHandle, WeakEntity<PreferencesView>)>;
 
 /// Ensures at most one Preferences window is open at a time.
 #[derive(Clone, Default)]
@@ -344,24 +344,27 @@ impl PreferencesWindowRegistry {
         cx: &mut App,
     ) {
         let existing = self.handle.lock().ok().and_then(|g| g.clone());
-        if let Some((window_handle, view)) = existing
-            && window_handle
-                .update(cx, |_, window, cx| {
-                    // Menu-bar (Accessory) apps stay behind the frontmost app
-                    // unless the process is activated. `makeKeyAndOrderFront`
-                    // alone does not raise an already-open Preferences window.
-                    cx.activate(true);
-                    window.activate_window();
-                    if trigger_update_check {
-                        view.update(cx, |prefs, cx| {
-                            prefs.active_tab = PreferencesTab::General;
-                            prefs.trigger_update_check(cx);
-                        });
-                    }
-                })
-                .is_ok()
-        {
-            return;
+        if let Some((window_handle, weak_view)) = existing {
+            if let Some(view) = weak_view.upgrade()
+                && window_handle
+                    .update(cx, |_, window, cx| {
+                        // Menu-bar (Accessory) apps stay behind the frontmost app
+                        // unless the process is activated. `makeKeyAndOrderFront`
+                        // alone does not raise an already-open Preferences window.
+                        cx.activate(true);
+                        window.activate_window();
+                        if trigger_update_check {
+                            view.update(cx, |prefs, cx| {
+                                prefs.active_tab = PreferencesTab::General;
+                                prefs.trigger_update_check(cx);
+                            });
+                        }
+                    })
+                    .is_ok()
+            {
+                return;
+            }
+            self.clear();
         }
 
         let lang = resolve_language(settings.get().language);
@@ -399,7 +402,7 @@ impl PreferencesWindowRegistry {
         }) {
             Ok((handle, view)) => {
                 if let Ok(mut guard) = self.handle.lock() {
-                    *guard = Some((handle, view));
+                    *guard = Some((handle, view.downgrade()));
                 }
             }
             Err(err) => {
@@ -470,6 +473,16 @@ impl PreferencesView {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+        let weak_self = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = weak_self.update(cx, |prefs, _| {
+                if prefs.recording_target.take().is_some() {
+                    let _ = prefs.services.overlay.set_hotkeys_suspended(false);
+                }
+                prefs.registry.clear();
+            });
+            true
+        });
         let tab_focus_handles = [
             cx.focus_handle().tab_stop(true),
             cx.focus_handle().tab_stop(true),

@@ -358,12 +358,23 @@ fn start_mp4_recording(
         stream.startCaptureWithCompletionHandler(Some(&start_block));
     }
 
-    start_rx
+    let start_res = start_rx
         .recv_timeout(Duration::from_secs(4))
-        .map_err(|_| PlatformError::Backend("MP4 recording startCapture timed out".to_string()))?
-        .map_err(|msg| {
-            PlatformError::Backend(format!("MP4 recording startCapture failed: {msg}"))
-        })?;
+        .map_err(|_| PlatformError::Backend("MP4 recording startCapture timed out".to_string()))
+        .and_then(|res| {
+            res.map_err(|msg| {
+                PlatformError::Backend(format!("MP4 recording startCapture failed: {msg}"))
+            })
+        });
+    if let Err(err) = start_res {
+        // Ensure a late-starting `SCStream` cannot remain orphaned and keep
+        // recording to disk after timeout or failure.
+        // SAFETY: `stream` is a valid `SCStream`; passing `None` requests async stop.
+        unsafe {
+            stream.stopCaptureWithCompletionHandler(None);
+        }
+        return Err(err);
+    }
 
     Ok(MacMp4Recording {
         stream,
@@ -397,10 +408,17 @@ impl MacMp4Recording {
             self.stream
                 .stopCaptureWithCompletionHandler(Some(&stop_block));
         }
-        let _ = stop_rx.recv_timeout(Duration::from_secs(3));
+        let stop_succeeded = matches!(stop_rx.recv_timeout(Duration::from_secs(3)), Ok(Ok(())));
         // Wait for `SCRecordingOutputDelegate::recordingOutputDidFinishRecording:`
-        // so the MP4 moov atom is completely flushed to disk.
-        match self.finished_rx.recv_timeout(Duration::from_secs(20)) {
+        // so the MP4 moov atom is completely flushed to disk. When `stopCapture`
+        // already reported an error (e.g. stream terminated by sleep or TCC),
+        // wait only briefly so teardown never stalls for 20s on a dead stream.
+        let flush_timeout = if stop_succeeded {
+            Duration::from_secs(20)
+        } else {
+            Duration::from_secs(1)
+        };
+        match self.finished_rx.recv_timeout(flush_timeout) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(msg)) => Err(PlatformError::Backend(format!(
                 "MP4 recording failed to finalize: {msg}"
@@ -427,7 +445,17 @@ impl ActiveRecording for MacMp4Recording {
 impl Drop for MacMp4Recording {
     fn drop(&mut self) {
         if !self.stopped {
-            let _ = self.stop_stream_internal();
+            if objc2::MainThreadMarker::new().is_some() {
+                // Never block the macOS main thread for up to 23s in `Drop`;
+                // issue an asynchronous stop instead.
+                self.stopped = true;
+                // SAFETY: `self.stream` is a valid `SCStream`.
+                unsafe {
+                    self.stream.stopCaptureWithCompletionHandler(None);
+                }
+            } else {
+                let _ = self.stop_stream_internal();
+            }
         }
     }
 }
@@ -1058,8 +1086,10 @@ fn trim_mp4_inner(
             #[allow(deprecated)]
             session.exportAsynchronouslyWithCompletionHandler(&block);
 
-            rx.recv_timeout(Duration::from_secs(60))
-                .map_err(|_| PlatformError::Backend("MP4 trim export timed out".into()))?;
+            if rx.recv_timeout(Duration::from_secs(60)).is_err() {
+                session.cancelExport();
+                return Err(PlatformError::Backend("MP4 trim export timed out".into()));
+            }
 
             let status = session.status();
             if status == AVAssetExportSessionStatus::Completed {

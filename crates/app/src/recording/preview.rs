@@ -721,6 +721,7 @@ impl RecordingPreviewView {
             .map_or(0, |d| d.as_secs());
         let trimmed_path = std::env::temp_dir().join(format!("captr-trimmed-{ts}.mp4"));
         let clipboard = Arc::clone(&self.services.clipboard);
+        let alive = Arc::clone(&self.alive);
         let win_handle = Window::window_handle(window);
         cx.spawn(async move |weak, cx| {
             let trimmed_bg = trimmed_path.clone();
@@ -738,7 +739,14 @@ impl RecordingPreviewView {
                 .await;
             match res {
                 Ok(()) => {
+                    if !alive.load(Ordering::Acquire) {
+                        let _ = std::fs::remove_file(&trimmed_path);
+                        return;
+                    }
                     let clip_res = clipboard.write_file_url(&trimmed_path);
+                    if clip_res.is_err() {
+                        let _ = std::fs::remove_file(&trimmed_path);
+                    }
                     let _ = win_handle.update(cx, |_, win, cx| {
                         let _ = weak.update(cx, |view, cx| {
                             view.exporting = false;
@@ -753,6 +761,7 @@ impl RecordingPreviewView {
                     });
                 }
                 Err(err) => {
+                    let _ = std::fs::remove_file(&trimmed_path);
                     let _ = weak.update(cx, |view, cx| {
                         view.exporting = false;
                         view.status_note = Some(err.to_string());

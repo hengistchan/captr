@@ -616,17 +616,19 @@ impl RecordingHudView {
         let settings = self.settings.clone();
         let lang = self.lang;
         cx.spawn(async move |weak, cx| {
+            // Wait briefly if the user pressed Stop while `start_recording`
+            // was still completing async ScreenCaptureKit setup.
+            let wait_start = Instant::now();
+            while !startup_done.load(Ordering::Acquire)
+                && wait_start.elapsed() < Duration::from_secs(3)
+            {
+                cx.background_executor()
+                    .timer(Duration::from_millis(40))
+                    .await;
+            }
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    // Wait briefly if the user pressed Stop while `start_recording`
-                    // was still completing async ScreenCaptureKit setup.
-                    let wait_start = Instant::now();
-                    while !startup_done.load(Ordering::Acquire)
-                        && wait_start.elapsed() < Duration::from_secs(3)
-                    {
-                        std::thread::sleep(Duration::from_millis(40));
-                    }
                     active_flag.store(false, Ordering::SeqCst);
                     let handle = rec_slot.lock().ok().and_then(|mut g| g.take());
                     match handle {
