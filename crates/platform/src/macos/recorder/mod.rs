@@ -368,10 +368,22 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn write_synthetic_mp4(path: &Path, width: u32, height: u32, frames: u32, fps: i32) {
+        write_synthetic_mp4_with_fragment_secs(path, width, height, frames, fps, None);
+    }
+
+    pub(crate) fn write_synthetic_mp4_with_fragment_secs(
+        path: &Path,
+        width: u32,
+        height: u32,
+        frames: u32,
+        fps: i32,
+        fragment_secs: Option<i64>,
+    ) {
         use objc2_av_foundation::{
             AVAssetWriter, AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor,
-            AVAssetWriterStatus, AVFileTypeMPEG4, AVVideoCodecKey, AVVideoHeightKey,
-            AVVideoWidthKey,
+            AVAssetWriterStatus, AVFileTypeMPEG4, AVVideoAllowFrameReorderingKey, AVVideoCodecKey,
+            AVVideoCompressionPropertiesKey, AVVideoExpectedSourceFrameRateKey, AVVideoHeightKey,
+            AVVideoMaxKeyFrameIntervalKey, AVVideoWidthKey,
         };
         use objc2_core_foundation::CFRetained;
         use objc2_core_video::CVPixelBufferPool;
@@ -390,19 +402,46 @@ pub(crate) mod tests {
                 AVFileTypeMPEG4.expect("AVFileTypeMPEG4"),
             )
             .expect("AVAssetWriter should initialize");
+            if let Some(secs) = fragment_secs {
+                writer.setMovieFragmentInterval(CMTime {
+                    value: secs,
+                    timescale: 1,
+                    flags: CMTimeFlags::Valid,
+                    epoch: 0,
+                });
+            }
 
             let codec_key = AVVideoCodecKey.expect("AVVideoCodecKey");
             let width_key = AVVideoWidthKey.expect("AVVideoWidthKey");
             let height_key = AVVideoHeightKey.expect("AVVideoHeightKey");
+            let comp_key =
+                AVVideoCompressionPropertiesKey.expect("AVVideoCompressionPropertiesKey");
+            let kf_key = AVVideoMaxKeyFrameIntervalKey.expect("AVVideoMaxKeyFrameIntervalKey");
+            let fps_key =
+                AVVideoExpectedSourceFrameRateKey.expect("AVVideoExpectedSourceFrameRateKey");
+            let reorder_key =
+                AVVideoAllowFrameReorderingKey.expect("AVVideoAllowFrameReorderingKey");
             let w_num = NSNumber::new_u32(width);
             let h_num = NSNumber::new_u32(height);
+            let kf_num = NSNumber::new_i32(fps.max(1));
+            let fps_num = NSNumber::new_i32(fps.max(1));
+            let no_reorder = NSNumber::new_bool(false);
+            let comp_dict = NSDictionary::from_slices(
+                &[kf_key, fps_key, reorder_key],
+                &[
+                    &kf_num as &AnyObject,
+                    &fps_num as &AnyObject,
+                    &no_reorder as &AnyObject,
+                ],
+            );
             let codec_str = AVVideoCodecTypeH264.expect("AVVideoCodecTypeH264");
             let codec_val: &AnyObject = codec_str;
             let w_val: &AnyObject = &w_num;
             let h_val: &AnyObject = &h_num;
+            let comp_val: &AnyObject = &comp_dict;
             let output_settings = NSDictionary::from_slices(
-                &[codec_key, width_key, height_key],
-                &[codec_val, w_val, h_val],
+                &[codec_key, width_key, height_key, comp_key],
+                &[codec_val, w_val, h_val, comp_val],
             );
 
             let input = AVAssetWriterInput::assetWriterInputWithMediaType_outputSettings(
@@ -581,5 +620,84 @@ pub(crate) mod tests {
             has_different_frame,
             "expected preview stream frames to change visually over time"
         );
+    }
+
+    fn top_level_mp4_boxes(bytes: &[u8]) -> Vec<String> {
+        let mut boxes = Vec::new();
+        let mut offset = 0usize;
+        while let Some(header) = bytes.get(offset..offset.saturating_add(8)) {
+            let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+            let fourcc = String::from_utf8_lossy(&header[4..8]).into_owned();
+            boxes.push(format!("{fourcc}({size32})"));
+            let next = match size32 {
+                0 => bytes.len(),
+                1 => {
+                    let Some(ext) = bytes.get(offset + 8..offset + 16) else {
+                        break;
+                    };
+                    let size64 = u64::from_be_bytes([
+                        ext[0], ext[1], ext[2], ext[3], ext[4], ext[5], ext[6], ext[7],
+                    ]);
+                    let Ok(len) = usize::try_from(size64) else {
+                        break;
+                    };
+                    if len < 16 {
+                        break;
+                    }
+                    let Some(end) = offset.checked_add(len) else {
+                        break;
+                    };
+                    if end > bytes.len() {
+                        break;
+                    }
+                    end
+                }
+                n if n < 8 => break,
+                n => {
+                    let Some(end) = offset.checked_add(n as usize) else {
+                        break;
+                    };
+                    if end > bytes.len() {
+                        break;
+                    }
+                    end
+                }
+            };
+            offset = next;
+        }
+        boxes
+    }
+
+    #[test]
+    fn fragmented_mp4_contains_moof_and_trims_cleanly() {
+        let pid = std::process::id();
+        let dir = std::env::temp_dir();
+        let src_mp4 = dir.join(format!("apus-fmp4-src-{pid}.mp4"));
+        let trimmed_mp4 = dir.join(format!("apus-fmp4-trimmed-{pid}.mp4"));
+
+        // 45 frames @ 15fps = 3.0s with 1s keyframes and 1s movie fragment interval -> >= 2 moof fragments.
+        write_synthetic_mp4_with_fragment_secs(&src_mp4, 320, 180, 45, 15, Some(1));
+
+        let bytes = std::fs::read(&src_mp4).expect("read fragmented mp4");
+        assert!(
+            apus_core::recording::mp4_contains_moof_box(&bytes),
+            "expected fragmented MP4 to contain at least one moof box (len={}, boxes={:?})",
+            bytes.len(),
+            top_level_mp4_boxes(&bytes)
+        );
+
+        trim_recording(
+            &src_mp4,
+            &trimmed_mp4,
+            apus_core::recording::RecordingFormat::Mp4,
+            200,
+            1_800,
+        )
+        .expect("trim_recording should handle fragmented MP4 inputs");
+        let trimmed_meta = std::fs::metadata(&trimmed_mp4).expect("trimmed mp4 metadata");
+        assert!(trimmed_meta.len() > 0, "trimmed mp4 should be non-empty");
+
+        let _ = std::fs::remove_file(&src_mp4);
+        let _ = std::fs::remove_file(&trimmed_mp4);
     }
 }
